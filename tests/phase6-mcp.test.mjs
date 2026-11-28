@@ -350,3 +350,24 @@ test('retry_run stops at the same chain depth limit as send_task', async t => {
   assert.deepEqual(hub.db.listRuns(worker.id).map(run => run.id), [failed.id]);
   assert.equal(hub.scheduler.activeRuns.has(worker.id), false);
 });
+
+test('GM can update only its own system_prompt while other self fields and managers stay forbidden', async t => {
+  const hub = await testHub(t);
+  const [gm] = hub.db.listAgents();
+  const otherGm = agent(hub, { name: '另一总经理', role: 'gm' });
+  const manager = agent(hub, { name: '主管', role: 'manager', parent_agent_id: gm.id });
+  const gmMcp = await connect(t, hub, gm);
+  const managerMcp = await connect(t, hub, manager);
+
+  const updated = await gmMcp.call('update_agent', { agentId: gm.id, system_prompt: '新版总经理章程' });
+  assert.equal(updated.system_prompt, '新版总经理章程');
+  assert.equal(hub.db.getAgent(gm.id).system_prompt, '新版总经理章程');
+  const cleared = await gmMcp.call('update_agent', { agentId: gm.id, system_prompt: null });
+  assert.equal(cleared.system_prompt, null);
+
+  await gmMcp.expectError('update_agent', { agentId: gm.id }, 403, 'FORBIDDEN');
+  await gmMcp.expectError('update_agent', { agentId: gm.id, permission_mode: 'full' }, 403, 'FORBIDDEN');
+  await gmMcp.expectError('update_agent', { agentId: gm.id, system_prompt: 'ok', name: '改名' }, 403, 'FORBIDDEN');
+  await gmMcp.expectError('update_agent', { agentId: otherGm.id, system_prompt: '越权' }, 403, 'FORBIDDEN');
+  await managerMcp.expectError('update_agent', { agentId: manager.id, system_prompt: '主管自改' }, 403, 'FORBIDDEN');
+});

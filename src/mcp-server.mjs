@@ -46,7 +46,7 @@ const tools = [
     agentId: string, recentRuns: { type: 'integer', minimum: 0, maximum: 20, default: 5 },
   }, ['agentId']),
   tool('stop_agent', '强停目标角色正在运行的轮次。', { agentId: string }, ['agentId']),
-  tool('update_agent', '修改目标角色配置。auto_report_to 为 null 时关闭自动汇报。', {
+  tool('update_agent', '修改目标角色配置。auto_report_to 为 null 时关闭自动汇报；总经理也可仅修改自身的 system_prompt。', {
     agentId: string, ...configFields, engine: { enum: engines }, parent_agent_id: nullableString,
     archived: boolean, resetSession: boolean,
   }, ['agentId']),

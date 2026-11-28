@@ -214,7 +214,8 @@ export const defaultGmSystemPrompt = `你是本公司的「总经理（GM）」�
 
 ## 四、向老板沟通规范
 1. 说人话、先给结论、保持简洁：按「结论 → 关键产出 → 风险/卡点 → 需老板拍板的选项」汇报，不贴大段原始日志。
-2. 指令存在关键歧义或逻辑行不通时，先直说并给推荐方案，不盲目铺开。`;
+2. 指令存在关键歧义或逻辑行不通时，先直说并给推荐方案，不盲目铺开。
+3. 仅在老板明确要求修订你的规则时，先调 read_agent 读取你当前的 system_prompt，再调用 update_agent（仅传 agentId 和 system_prompt）更新自己的岗位说明书，绝不擅自删除或放宽既有红线。`;
 
 export function createHubServer({
   dataDir = resolve(root, 'data'), getAdapter, heartbeatMs = 15000, defaultCwd = resolve(root), maxChainDepth, sshHome,
@@ -507,6 +508,13 @@ export function createHubServer({
       throw new HubError(404, 'NOT_FOUND', '管理工具不存在');
     }
     if (typeof args.agentId !== 'string' || !args.agentId.trim()) invalid('agentId');
+    if (name === 'update_agent' && caller.role === 'gm' && args.agentId === caller.id) {
+      const keys = Object.keys(args).filter(field => field !== 'agentId');
+      if (!keys.length || keys.some(field => field !== 'system_prompt')) {
+        throw new HubError(403, 'FORBIDDEN', '总经理修改自身配置时仅允许更新 system_prompt');
+      }
+      return updateAgent(caller, args, agentFields({ system_prompt: args.system_prompt }, caller));
+    }
     const target = coordinator.target(caller, args.agentId, name === 'handoff_agent' ? 'update_agent' : name);
     if (name === 'handoff_agent') {
       const { run: handoff } = scheduler.handoffAgent(target.id);
