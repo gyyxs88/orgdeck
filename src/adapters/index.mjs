@@ -1,0 +1,19 @@
+import { AgyAcpAdapter } from './agy-acp.mjs';
+import { ClaudeAdapter } from './claude.mjs';
+import { CodexAppServerAdapter } from './codex-app-server.mjs';
+import { OpenCodeAdapter } from './opencode.mjs';
+import { OpenCodeSshAdapter } from './opencode-ssh.mjs';
+
+const defaultAdapters = {
+  claude: new ClaudeAdapter(),
+  opencode: new OpenCodeAdapter(), 'opencode-ssh': new OpenCodeSshAdapter(),
+};
+export const engines = Object.freeze(['agy', 'codex', 'claude', 'opencode', 'opencode-ssh']);
+
+export function createAdapterFactory(overrides = {}) {
+  const adapters = new Map(Object.entries({ ...defaultAdapters, agy: new AgyAcpAdapter(), codex: new CodexAppServerAdapter(), ...overrides }));
+  return engine => {
+    if (!adapters.has(engine)) throw new Error('Unknown engine: ' + engine);
+    return adapters.get(engine);
+  };
+}

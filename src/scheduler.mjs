@@ -1,0 +1,686 @@
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { closeSync, mkdirSync, openSync, writeSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { createAdapterFactory } from './adapters/index.mjs';
+import { killProcessTree, readLines, readNdjson, settlesWithin } from './adapters/process-utils.mjs';
+import { approvalRouting } from './approval-router.mjs';
+import { HubError } from './hub-error.mjs';
+import { findUpload } from './uploads.mjs';
+
+export const sessionModes = ['continue', 'fresh', 'handoff', 'ephemeral'];
+const handoffPrompt = '请用 800 字以内输出结构化《工作交接单》，包括：①当前目标与最新状态；' +
+  '②已修改的关键文件与结论；③踩过的坑与硬性约束；④明确未完成的下一步。不要贴大段历史日志。';
+const noActiveSession = '当前角色尚未建立会话，无需换班';
+
+export function normalizeUsage(usage) {
+  if (!usage || typeof usage !== 'object') {
+    return { input_tokens: null, output_tokens: null, total_tokens: null };
+  }
+  const num = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
+  const input_tokens = num(usage.input_tokens) ?? num(usage.inputTokens) ?? num(usage.input) ??
+    num(usage.last?.inputTokens) ?? num(usage.last?.input_tokens);
+  const output_tokens = num(usage.output_tokens) ?? num(usage.outputTokens) ?? num(usage.output) ??
+    num(usage.last?.outputTokens) ?? num(usage.last?.output_tokens);
+  const explicitTotal = num(usage.total_tokens) ?? num(usage.totalTokens) ?? num(usage.total) ??
+    num(usage.last?.totalTokens) ?? num(usage.last?.total_tokens);
+  const total_tokens = explicitTotal ?? (
+    input_tokens != null || output_tokens != null ? (input_tokens ?? 0) + (output_tokens ?? 0) : null
+  );
+  return { input_tokens, output_tokens, total_tokens };
+}
+
+export class AgentScheduler {
+  activeRuns = new Map();
+  pendingInteractions = new Map();
+  #interactiveAdapters = new Set();
+  #pausedEngines = new Set();
+  #idleTimeoutMs;
+  #stream = new EventEmitter().setMaxListeners(0);
+  #closing = false;
+  #approvalHooks = {};
+  #autoHandoffTokens = 100000;
+  #autoHandoffTurns = 20;
+  #handoffAttempted = new Set();
+
+  constructor(db, { logDir, uploadDir = resolve(logDir, '../uploads'), getAdapter = createAdapterFactory(), getHubContext }) {
+    this.db = db;
+    this.logDir = resolve(logDir);
+    this.getAdapter = engine => {
+      const adapter = getAdapter(engine);
+      if (adapter.interactive === true && typeof adapter.runTurn === 'function' && !this.#interactiveAdapters.has(adapter)) {
+        if (this.#idleTimeoutMs !== undefined) this.#setAdapterIdleTimeout(adapter, this.#idleTimeoutMs);
+        this.#interactiveAdapters.add(adapter);
+      }
+      return adapter;
+    };
+    this.getHubContext = getHubContext;
+    this.uploadDir = resolve(uploadDir);
+    mkdirSync(this.logDir, { recursive: true });
+    db.recoverInterrupted();
+  }
+
+  subscribe(handler) {
+    this.#stream.on('event', handler);
+    return () => this.#stream.off('event', handler);
+  }
+
+  onRunFinished(handler, { includeStopAll = true } = {}) {
+    let subscribed = true;
+    const listener = (run, stoppedByStopAll) => {
+      if (includeStopAll || !stoppedByStopAll) Promise.resolve().then(() => {
+        if (subscribed) return handler(run);
+      }).catch(console.error);
+    };
+    this.#stream.on('finished', listener);
+    return () => {
+      subscribed = false;
+      this.#stream.off('finished', listener);
+    };
+  }
+
+  getActiveState() {
+    return [...this.activeRuns].map(([agentId, active]) => ({
+      agentId, runId: active.run.id, status: active.stopping ? 'stopping' : 'running',
+      pid: (active.control?.child ?? active.child)?.pid ?? null,
+    }));
+  }
+
+  canSteer(agentId) {
+    const active = this.activeRuns.get(agentId);
+    return Boolean(!active?.stopping && active?.steer && (active.control.canSteer?.() ?? true));
+  }
+
+  evictSession(agentId) {
+    return Promise.all([...this.#interactiveAdapters].map(adapter => adapter.evictSession?.(agentId)));
+  }
+
+  hasActiveEngine(engine) {
+    return [...this.activeRuns.values()].some(active => active.engine === engine);
+  }
+
+  async evictEngineSessions(engine) {
+    for (const agent of this.db.listAgents(true).filter(agent => agent.engine === engine)) {
+      await this.evictSession(agent.id);
+    }
+  }
+
+  setIdleTimeoutMs(ms) {
+    this.#idleTimeoutMs = ms;
+    for (const adapter of this.#interactiveAdapters) this.#setAdapterIdleTimeout(adapter, ms);
+  }
+
+  setAutoHandoff({ tokens, turns }) {
+    this.#autoHandoffTokens = tokens;
+    this.#autoHandoffTurns = turns;
+  }
+
+  #needsAutoHandoff(agent) {
+    return (this.#autoHandoffTokens > 0 && (agent.session_input_tokens ?? 0) >= this.#autoHandoffTokens) ||
+      (this.#autoHandoffTurns > 0 && (agent.session_turns ?? 0) >= this.#autoHandoffTurns);
+  }
+
+  #setAdapterIdleTimeout(adapter, ms) {
+    if (typeof adapter.setIdleTimeoutMs === 'function') adapter.setIdleTimeoutMs(ms);
+    else adapter.idleTimeoutMs = ms;
+  }
+
+  isEnginePaused(engine) {
+    return this.#pausedEngines.has(engine);
+  }
+
+  pauseEngine(engine) {
+    this.#requireOpen();
+    this.#requireEngineAvailable(engine);
+    this.#pausedEngines.add(engine);
+  }
+
+  resumeEngine(engine) {
+    if (!this.#pausedEngines.delete(engine) || this.#closing) return;
+    for (const agent of this.db.listAgents()) {
+      if (agent.engine === engine && agent.queued_runs) this.#startNext(agent.id);
+    }
+  }
+
+  setApprovalHooks(hooks) {
+    this.#approvalHooks = hooks;
+  }
+
+  listPendingInteractions(agentId = null, { assigneeAgentId, onlyHuman } = {}) {
+    return [...this.pendingInteractions.values()].map(entry => entry.info)
+      .filter(info => (agentId === null || info.agent_id === agentId) &&
+        (assigneeAgentId === undefined || info.assignee_agent_id === assigneeAgentId) &&
+        (!onlyHuman || info.assignee_type !== 'agent'));
+  }
+
+  getPendingInteraction(id) {
+    return this.pendingInteractions.get(id);
+  }
+
+  updateInteractionRouting(id, patch) {
+    const entry = this.getPendingInteraction(id);
+    if (entry) entry.info = { ...entry.info, ...patch };
+  }
+
+  publishEvent(event) {
+    this.#publish(event);
+  }
+
+  recordRunEvent(run, type, payload) {
+    const active = this.activeRuns.get(run.agent_id);
+    if (active?.run.id === run.id) this.#record(active, type, payload);
+    else this.publishEvent(this.db.appendEvent(run, this.db.nextEventSeq(run.id), type, payload));
+  }
+
+  respondInteraction(id, response) {
+    const entry = this.pendingInteractions.get(id);
+    if (!entry) throw new HubError(404, 'NOT_FOUND', '交互请求不存在或已处理');
+    try {
+      if (response == null) throw new TypeError('response');
+      if (entry.validateResponse) entry.validateResponse(response);
+      else if (typeof response !== 'object' || Array.isArray(response)) throw new TypeError('response');
+    } catch (error) {
+      throw new HubError(400, 'INVALID_INPUT', '无效字段：' + error.message);
+    }
+    this.#resolveInteraction(entry, response);
+    return { id, status: 'resolved' };
+  }
+
+  #registerInteraction(agent, active, { kind, method, params }, { signal, validateResponse } = {}) {
+    if (active.stopping || signal?.aborted || this.activeRuns.get(agent.id) !== active) return Promise.resolve(null);
+    // An approval or question means the model has already requested a tool interaction.
+    active.hasModelActivity = true;
+    const info = {
+      id: randomUUID(), agent_id: agent.id, agent_name: agent.name, agent_role: agent.role, agent_engine: agent.engine,
+      run_id: active.run.id, kind, method, params, created_at: new Date().toISOString(),
+      ...approvalRouting(this.#approvalHooks.resolveInteractionAssignee?.(agent, kind, params)),
+    };
+    const { promise, resolve } = Promise.withResolvers();
+    const entry = { info, active, resolve, signal, validateResponse };
+    entry.cancel = () => this.#resolveInteraction(entry, null);
+    this.pendingInteractions.set(info.id, entry);
+    signal?.addEventListener('abort', entry.cancel, { once: true });
+    this.#record(active, 'interaction_required', info);
+    this.#approvalHooks.onInteractionRegistered?.(info);
+    return promise;
+  }
+
+  #resolveInteraction({ info, active, resolve, signal, cancel }, response) {
+    if (!this.pendingInteractions.delete(info.id)) return;
+    signal?.removeEventListener('abort', cancel);
+    resolve(response);
+    this.#approvalHooks.onInteractionResolved?.(info.id);
+    this.#record(active, 'interaction_resolved', { id: info.id, kind: info.kind, ...(response === null && { cancelled: true }) });
+  }
+
+  #cancelInteractions(active) {
+    for (const entry of this.pendingInteractions.values()) if (entry.active === active) entry.cancel();
+  }
+
+  async steerAgent(agentId, prompt, attachmentIds = []) {
+    if (!this.db.getAgent(agentId)) throw new HubError(404, 'NOT_FOUND', '角色不存在');
+    const notRunning = () => new HubError(409, 'NOT_RUNNING', '角色没有运行中的轮次');
+    const active = this.activeRuns.get(agentId);
+    if (!active || active.stopping) throw notRunning();
+    if (!active.steer) throw new HubError(400, 'STEER_UNSUPPORTED', '当前引擎不支持中途插话');
+    const paths = this.#attachmentPaths(attachmentIds);
+    try {
+      await active.steer(prompt, paths);
+    } catch (error) {
+      if (active.stopping || this.activeRuns.get(agentId) !== active) throw notRunning();
+      throw new HubError(502, 'STEER_FAILED', error.message);
+    }
+    this.#record(active, 'steer', { text: prompt, attachments: attachmentIds });
+    return { ok: true, runId: active.run.id };
+  }
+
+  sendTask(agentId, prompt, options) {
+    this.#requireOpen();
+    return this.#launchAccepted(this.db.transaction(() => this.#acceptTask(agentId, prompt, options)));
+  }
+
+  handoffAgent(agentId, { source = 'handoff', priority = 15 } = {}) {
+    this.#requireOpen();
+    const agent = this.db.getAgent(agentId);
+    if (!agent) throw new HubError(404, 'NOT_FOUND', '角色不存在');
+    if (agent.archived) throw new HubError(409, 'ARCHIVED', '请先取消归档');
+    this.#requireEngineAvailable(agent.engine);
+    if (!agent.session_id) throw new HubError(409, 'NO_ACTIVE_SESSION', noActiveSession);
+    const { run } = this.sendTask(agentId, handoffPrompt, { source, priority, sessionMode: 'continue', queue: true });
+    return { run };
+  }
+
+  #requireOpen() {
+    if (this.#closing) throw new HubError(503, 'SHUTTING_DOWN', '服务正在关闭');
+  }
+
+  #requireEngineAvailable(engine) {
+    if (this.isEnginePaused(engine)) throw new HubError(409, 'BUSY', '该引擎正在升级，请稍候或勾选忙时排队');
+  }
+
+  #acceptTask(agentId, prompt, {
+    idempotencyKey, queue = false, source = 'user', parentRunId = null, chainDepth = 0, attachmentIds = [], priority = 0,
+    sessionMode = 'continue',
+  } = {}) {
+    const agent = this.db.getAgent(agentId);
+    if (!agent) throw new HubError(404, 'NOT_FOUND', '角色不存在');
+    if (!sessionModes.includes(sessionMode)) throw new HubError(400, 'INVALID_INPUT', '无效字段：sessionMode');
+    if (agent.engine === 'opencode-ssh' && attachmentIds.length) {
+      throw new HubError(400, 'REMOTE_ATTACHMENTS_UNSUPPORTED', 'opencode-ssh 无法接收本机图片附件');
+    }
+    const attachments_json = attachmentIds.length ? JSON.stringify(attachmentIds) : null;
+    if (idempotencyKey) {
+      const existing = this.db.findRunByKey(idempotencyKey);
+      if (existing) {
+        if (existing.agent_id !== agentId || existing.prompt !== prompt || existing.source !== source ||
+            existing.attachments_json !== attachments_json || existing.session_mode !== sessionMode) {
+          throw new HubError(409, 'IDEMPOTENCY_CONFLICT', '幂等键已用于另一条消息');
+        }
+        return { run: existing, duplicate: true };
+      }
+    }
+    if (agent.archived) throw new HubError(409, 'ARCHIVED', '请先取消归档');
+    const paused = this.isEnginePaused(agent.engine);
+    if (!queue) this.#requireEngineAvailable(agent.engine);
+    const needsApproval = agent.require_approval === 1 && (source === 'gm' || source === 'manager');
+    const busy = this.activeRuns.has(agentId);
+    if (busy && !queue && !needsApproval) throw new HubError(409, 'BUSY', '角色正在运行');
+    const routing = needsApproval
+      ? approvalRouting(this.#approvalHooks.resolveApprovalAssignee?.(agentId, parentRunId)) : null;
+    const run = this.db.createRun({
+      agent_id: agentId, prompt, source, idempotency_key: idempotencyKey,
+      parent_run_id: parentRunId, chain_depth: chainDepth, attachments_json, priority, session_mode: sessionMode,
+      status: needsApproval ? 'pending_approval' : 'queued',
+      ...(routing && { approval_assignee_id: routing.assignee_agent_id, escalation_trail_json: '[]' }),
+    });
+    const events = [];
+    if (needsApproval) {
+      events.push(this.db.appendEvent(run, 1, 'approval_required', {
+        runId: run.id, agentId, agentName: agent.name, source, fromAgentId: this.#fromAgentId(run),
+        promptSummary: [...prompt.slice(0, 600)].slice(0, 300).join(''),
+        ...routing,
+      }));
+    }
+    if (needsApproval || busy || paused) events.push(this.#appendStatus(run, agent.status));
+    return { run, duplicate: false, events };
+  }
+
+  #launchAccepted({ run, duplicate, events }) {
+    if (duplicate) return { run, duplicate };
+    for (const event of events) this.#publish(event);
+    if (run.status === 'queued') this.#startNext(run.agent_id);
+    if (run.status === 'pending_approval') this.#approvalHooks.onDispatchRegistered?.(run);
+    return { run: this.db.getRun(run.id), duplicate: false };
+  }
+
+  approveRun(runId, reason = null) {
+    this.#requireOpen();
+    const run = this.#requireRunStatus(runId, ['pending_approval']);
+    const agent = this.db.getAgent(run.agent_id);
+    if (agent.archived) throw new HubError(409, 'ARCHIVED', '请先取消归档');
+    this.#requireEngineAvailable(agent.engine);
+    if (!this.activeRuns.has(agent.id)) {
+      const started = this.#start(agent, run, { approval_reason: reason });
+      this.#approvalHooks.onDispatchResolved?.(runId);
+      return started;
+    }
+    const { updated, event } = this.db.transaction(() => {
+      const updated = this.db.updateRun(runId, { status: 'queued', approval_reason: reason });
+      return { updated, event: this.#appendStatus(updated, agent.status) };
+    });
+    this.#approvalHooks.onDispatchResolved?.(runId);
+    this.#publish(event);
+    return updated;
+  }
+
+  rejectRun(runId, reason, rejectionCallback) {
+    this.#requireOpen();
+    const { run, event, accepted } = this.db.transaction(() => {
+      this.#requireRunStatus(runId, ['pending_approval']);
+      const run = this.db.updateRun(runId, {
+        status: 'rejected', approval_reason: reason, finished_at: new Date().toISOString(),
+      });
+      const event = this.#appendStatus(run, this.db.getAgent(run.agent_id).status);
+      const callback = rejectionCallback(run);
+      // Save the decision and the callback together, before publishing or starting the callback.
+      const accepted = callback && this.#acceptTask(callback.agentId, callback.prompt, callback.options);
+      return { run, event, accepted };
+    });
+    this.#approvalHooks.onDispatchResolved?.(runId);
+    this.#publish(event);
+    if (accepted) this.#launchAccepted(accepted);
+    return run;
+  }
+
+  retryRun(runId, queue, { source = 'user', parentRunId, chainDepth } = {}) {
+    const run = this.#requireRunStatus(runId, ['failed', 'stopped', 'rejected']);
+    const attachmentIds = JSON.parse(run.attachments_json ?? '[]');
+    this.#attachmentPaths(attachmentIds);
+    return this.sendTask(run.agent_id, run.prompt, {
+      source, parentRunId, chainDepth, queue, attachmentIds, sessionMode: run.session_mode,
+    }).run;
+  }
+
+  #requireRunStatus(runId, allowed) {
+    const run = this.db.getRun(runId);
+    if (!run) throw new HubError(404, 'NOT_FOUND', '轮次不存在');
+    if (!allowed.includes(run.status)) throw new HubError(409, 'INVALID_STATE', '当前轮次状态不允许此操作');
+    return run;
+  }
+
+  async stopAgent(agentId) {
+    if (!this.db.getAgent(agentId)) throw new HubError(404, 'NOT_FOUND', '角色不存在');
+    const active = this.activeRuns.get(agentId);
+    if (!active) throw new HubError(409, 'NOT_RUNNING', '角色没有运行中的轮次');
+    if (active.stopRequest) return active.stopRequest;
+    if (active.stopping) return active.run;
+    active.stopRequest = this.#stopActive(agentId, active);
+    try {
+      return await active.stopRequest;
+    } finally {
+      active.stopRequest = undefined;
+    }
+  }
+
+  async #stopActive(agentId, active) {
+    active.stopping = true;
+    this.db.updateAgent(agentId, { status: 'stopping' });
+    this.#record(active, 'status', { status: 'running', agentStatus: 'stopping' });
+    try {
+      if (active.interrupt) {
+        const interrupted = active.interrupt();
+        this.#cancelInteractions(active);
+        await interrupted;
+      } else if (active.child?.pid) await killProcessTree(active.child.pid);
+    } catch (error) {
+      if (active.abandoned) return active.run;
+      if (this.activeRuns.get(agentId) !== active) return this.db.getRun(active.run.id);
+      active.stopping = false;
+      this.db.updateAgent(agentId, { status: 'running' });
+      this.#record(active, 'status', { status: 'running', agentStatus: 'running' });
+      throw error;
+    }
+    return active.abandoned ? active.run : this.db.getRun(active.run.id);
+  }
+
+  async stopAll({ includeQueued = true } = {}) {
+    let cancelledQueued = 0;
+    if (includeQueued) {
+      const { cancelledRuns, events } = this.db.cancelQueuedRuns();
+      cancelledQueued = cancelledRuns.length;
+      for (const run of cancelledRuns) this.#handoffAttempted.delete(run.id);
+      for (const event of events) this.#publish(event);
+    }
+
+    const activeRuns = [...this.activeRuns];
+    const results = await Promise.allSettled(activeRuns.map(async ([agentId, active]) => {
+      active.stopAll = true;
+      try {
+        await this.stopAgent(agentId);
+        await active.done;
+      } catch (error) {
+        active.stopAll = false;
+        throw error;
+      }
+    }));
+    let stoppedRunning = 0;
+    const errors = [];
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'fulfilled') stoppedRunning++;
+      else if (result.reason.code !== 'NOT_RUNNING') {
+        errors.push({ agentId: activeRuns[index][0], message: result.reason.message });
+      }
+    }
+    return { stoppedRunning, cancelledQueued, total: stoppedRunning + cancelledQueued, errors };
+  }
+
+  async close() {
+    this.#closing = true;
+    const active = [...this.activeRuns];
+    await Promise.all(active.map(async ([agentId, turn]) => {
+      const stopping = this.stopAgent(agentId).catch(console.error);
+      if (!await settlesWithin(Promise.all([stopping, turn.done]), 5000)) {
+        turn.abandon();
+      }
+    }));
+    await Promise.all([...this.#interactiveAdapters].map(adapter => adapter.close?.()));
+  }
+
+  warnRun(run, code, message) {
+    const event = this.db.appendEvent(run, this.db.nextEventSeq(run.id), 'error', { code, message });
+    this.#publish(event);
+  }
+
+  #publish(event) {
+    this.#stream.emit('event', { ...event, payload: event.payload ?? JSON.parse(event.payload_json) });
+  }
+
+  #record(active, type, payload) {
+    if (active.abandoned) return;
+    this.#publish(this.db.appendEvent(active.run, ++active.seq, type, payload));
+  }
+
+  #fromAgentId(run) {
+    return run.parent_run_id ? this.db.getRun(run.parent_run_id)?.agent_id ?? null : null;
+  }
+
+  #appendStatus(run, agentStatus) {
+    return this.db.appendEvent(run, this.db.nextEventSeq(run.id), 'status', {
+      status: run.status, agentStatus, source: run.source, fromAgentId: this.#fromAgentId(run),
+      ...(run.approval_reason !== null ? { approvalReason: run.approval_reason } : {}),
+    });
+  }
+
+  #startNext(agentId, deferredRunId) {
+    if (this.#closing || this.activeRuns.has(agentId)) return;
+    const agent = this.db.getAgent(agentId);
+    if (!agent || agent.archived || this.isEnginePaused(agent.engine)) return;
+    const deferred = deferredRunId && this.db.getRun(deferredRunId);
+    const next = deferred?.status === 'queued' ? deferred : this.db.nextQueued(agentId);
+    if (next) this.#start(agent, next);
+  }
+
+  #start(agent, run, fields) {
+    const needsHandoff = run.source !== 'handoff' && agent.session_id && !this.#handoffAttempted.has(run.id) &&
+      (run.session_mode === 'handoff' || (run.session_mode === 'continue' && this.#needsAutoHandoff(agent)));
+    const { started, runningAgent, event, queued, queuedEvent } = this.db.transaction(() => {
+      let next = run;
+      let queued;
+      let queuedEvent;
+      if (needsHandoff) {
+        queued = fields ? this.db.updateRun(run.id, { ...fields, status: 'queued' }) : run;
+        queuedEvent = this.#appendStatus(queued, agent.status);
+        next = this.db.createRun({ agent_id: agent.id, source: 'handoff', prompt: handoffPrompt, priority: 20 });
+      }
+      const started = this.db.updateRun(next.id, {
+        ...(needsHandoff ? undefined : fields),
+        status: 'running', model_used: agent.model, effort_used: agent.effort, permission_used: agent.permission_mode,
+        started_at: new Date().toISOString(), log_path: join(this.logDir, next.id + '.jsonl'),
+      });
+      const runningAgent = this.db.updateAgent(agent.id, {
+        status: 'running', last_error: null,
+        ...(started.session_mode === 'fresh' && {
+          session_id: null, session_turns: 0, session_input_tokens: 0, handoff_pending: 0,
+        }),
+      });
+      return { started, runningAgent, event: this.#appendStatus(started, 'running'), queued, queuedEvent };
+    });
+    if (queued) this.#handoffAttempted.add(queued.id);
+    const effectiveAgent = started.session_mode === 'ephemeral' ? { ...runningAgent, session_id: null } : runningAgent;
+    const active = { engine: agent.engine, run: started, seq: event.seq, stopping: false, deferredRunId: queued?.id };
+    this.activeRuns.set(agent.id, active);
+    active.done = this.#execute(effectiveAgent, active, started.log_path);
+    if (queuedEvent) this.#publish(queuedEvent);
+    this.#publish(event);
+    return queued ?? started;
+  }
+
+  #attachmentPaths(ids) {
+    return ids.map(id => {
+      const image = findUpload(this.uploadDir, id);
+      if (!image) throw new HubError(400, 'MISSING_ATTACHMENT', '附件不存在：' + id);
+      return image.path;
+    });
+  }
+
+  async #execute(agent, active, logPath) {
+    // Let sendTask return the running row even if opening the log or starting the CLI fails.
+    await Promise.resolve();
+    let fd;
+    let exitCode = null;
+    let sessionId;
+    let failure;
+    let lastDiagnostic;
+    let lastStderr;
+    let final;
+    let interrupted;
+    const logWrite = line => {
+      if (fd !== undefined) writeSync(fd, line + '\n');
+    };
+    const closeLog = () => {
+      if (fd === undefined) return;
+      closeSync(fd);
+      fd = undefined;
+    };
+    active.abandon = () => {
+      active.abandoned = true;
+      closeLog();
+      this.#finish(agent.id, active, { exitCode, sessionId, interrupted: true });
+    };
+    try {
+      fd = openSync(logPath, 'w');
+      if (!active.stopping) {
+        if (active.run.source === 'handoff' && !agent.session_id) throw new Error(noActiveSession);
+        const adapter = this.getAdapter(agent.engine);
+        const interactive = adapter.interactive === true && typeof adapter.runTurn === 'function';
+        const hubContext = agent.role === 'gm' || agent.role === 'manager'
+          ? this.getHubContext?.(agent, active.run, { persistent: interactive }) : undefined;
+        const attachments = this.#attachmentPaths(JSON.parse(active.run.attachments_json ?? '[]'));
+        const promptSections = [];
+        if (!agent.session_id) {
+          const systemPrompt = agent.system_prompt?.trim();
+          if (systemPrompt) promptSections.push('【角色岗位说明书（请严格遵守）】\n' + systemPrompt);
+          if (active.run.session_mode !== 'ephemeral' && active.run.session_mode !== 'fresh' && agent.handoff_pending === 1) {
+            const summary = agent.handoff_summary?.trim();
+            if (summary) promptSections.push('【上一班次工作交接单（请无缝衔接）】\n' + summary);
+          }
+        }
+        const effectivePrompt = promptSections.length
+          ? [...promptSections, '【本轮任务】\n' + active.run.prompt].join('\n\n') : active.run.prompt;
+        if (interactive) {
+          const onEvent = ({ type, payload }) => {
+            if (active.abandoned) return;
+            if (type === 'steer_ready') {
+              this.#publish({ id: 0, run_id: active.run.id, agent_id: agent.id, seq: active.seq,
+                type, payload, created_at: new Date().toISOString() });
+              return;
+            }
+            if (type === 'session') sessionId = payload.sessionId;
+            if (['text', 'thought', 'tool_call', 'tool_result'].includes(type)) active.hasModelActivity = true;
+            this.#record(active, type, payload);
+          };
+          const control = active.control = adapter.runTurn(agent, effectivePrompt, {
+            hubContext, attachments, onEvent,
+            onInteraction: (info, options) => this.#registerInteraction(agent, active, info, options),
+            logWrite,
+          });
+          active.steer = control.steer;
+          active.interrupt = control.interrupt;
+          const result = await control.done;
+          ({ exitCode, failure, final, interrupted } = result);
+          sessionId = result.sessionId ?? sessionId;
+        } else {
+          const parse = adapter.createParser();
+          const child = active.child = adapter.start(agent, effectivePrompt, { hubContext, attachments });
+          let spawnError;
+          child.on('error', error => { spawnError = error; });
+          const closed = new Promise(resolve => child.once('close', resolve));
+          const stdout = async () => {
+            for await (const { line, value } of readNdjson(child.stdout)) {
+              logWrite(line);
+              for (const { type, payload } of parse(value)) {
+                if (type === 'session') sessionId = payload.sessionId;
+                if (type === 'error') {
+                  lastDiagnostic = payload.message || lastDiagnostic;
+                  if (payload.fatal) failure = payload.message || 'CLI turn failed';
+                }
+                if (type === 'final') final = payload;
+                else this.#record(active, type, payload);
+              }
+            }
+          };
+          const stderr = async () => {
+            for await (const line of readLines(child.stderr)) {
+              logWrite(JSON.stringify({ stream: 'stderr', line }));
+              if (line.trim()) lastStderr = line;
+            }
+          };
+          const readOutput = async read => {
+            try { await read(); } catch (error) {
+              failure = error.message;
+              if (child.pid) await killProcessTree(child.pid).catch(console.error);
+            }
+          };
+          [exitCode] = await Promise.all([closed, readOutput(stdout), readOutput(stderr)]);
+          if (spawnError) failure = spawnError.message;
+          if ((!final || exitCode !== 0) && !failure) {
+            failure = lastDiagnostic || lastStderr || child.inputError?.message ||
+              (exitCode === 0 ? 'CLI exited without a final event' : 'CLI exit code: ' + exitCode);
+          }
+        }
+      }
+    } catch (error) {
+      failure = error.message;
+    } finally {
+      closeLog();
+    }
+    this.#finish(agent.id, active, { exitCode, failure, sessionId, final, interrupted });
+  }
+
+  #finish(agentId, active, { exitCode = null, failure, sessionId, final, interrupted }) {
+    if (this.activeRuns.get(agentId) !== active) return;
+    this.#cancelInteractions(active);
+    const status = active.stopping || interrupted ? 'stopped' : failure ? 'failed' : 'completed';
+    const agentStatus = status === 'failed' ? 'error' : 'idle';
+    const errorMessage = status === 'failed' ? failure : null;
+    const written = [];
+    const usage = status === 'completed' ? normalizeUsage(final?.usage) : {};
+    const saveSession = status === 'completed' || (status === 'stopped' && active.hasModelActivity);
+    const finishedAt = new Date().toISOString();
+    const run = this.db.transaction(() => {
+      const updated = this.db.updateRun(active.run.id, {
+        status, exit_code: exitCode, final_text: status === 'completed' ? final?.text ?? null : null,
+        error_message: errorMessage, finished_at: finishedAt,
+        ...usage,
+      });
+      const agentPatch = { status: agentStatus, last_error: errorMessage };
+      if (updated.source === 'handoff') {
+        const summary = status === 'completed' && final?.text?.trim();
+        if (summary) Object.assign(agentPatch, {
+          handoff_summary: summary, handoff_updated_at: finishedAt, handoff_pending: 1,
+          session_id: null, session_turns: 0, session_input_tokens: 0,
+        });
+      } else if (updated.session_mode !== 'ephemeral' && saveSession) {
+        const latestAgent = this.db.getAgent(agentId);
+        Object.assign(agentPatch, {
+          session_id: sessionId, session_turns: (latestAgent.session_turns ?? 0) + 1,
+          session_input_tokens: usage.input_tokens ?? undefined, handoff_pending: 0,
+        });
+      }
+      this.db.updateAgent(agentId, agentPatch);
+      if (status === 'completed' && final) {
+        written.push(this.db.appendEvent(updated, ++active.seq, 'final', final));
+      } else if (errorMessage) {
+        written.push(this.db.appendEvent(updated, ++active.seq, 'error', { message: errorMessage, fatal: true }));
+      }
+      written.push(this.db.appendEvent(updated, ++active.seq, 'status', { status, agentStatus }));
+      return updated;
+    });
+    active.run = run;
+    this.#handoffAttempted.delete(run.id);
+    for (const event of written) this.#publish(event);
+    this.activeRuns.delete(agentId);
+    if (!active.stopAll || !active.deferredRunId) this.#startNext(agentId, active.deferredRunId);
+    this.#stream.emit('finished', run, status === 'stopped' && active.stopAll);
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "orgdeck",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "OrgDeck — Local multi-CLI virtual AI company orchestration platform (GM -> Manager -> Worker)",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node -e \"process.env.PORT ||= '18801'; await import('./src/server.mjs')\"",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  }
+}

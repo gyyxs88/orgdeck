@@ -1,0 +1,412 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+const now = () => new Date().toISOString();
+const agentFields = [
+  'name', 'role', 'parent_agent_id', 'auto_report_to', 'engine', 'cwd', 'session_id', 'model',
+  'effort', 'service_tier', 'permission_mode', 'extra_config_json', 'system_prompt', 'require_approval',
+  'status', 'pinned', 'archived', 'last_error',
+  'session_turns', 'session_input_tokens', 'handoff_summary', 'handoff_updated_at', 'handoff_pending',
+];
+const runFields = [
+  'status', 'model_used', 'effort_used', 'permission_used', 'exit_code', 'final_text',
+  'error_message', 'approval_reason', 'input_tokens', 'output_tokens', 'total_tokens',
+  'log_path', 'started_at', 'finished_at', 'priority', 'approval_assignee_id', 'escalation_trail_json', 'session_mode',
+];
+const scheduleFields = [
+  'agent_id', 'name', 'cron_expr', 'prompt', 'enabled', 'next_run_at', 'last_run_at', 'last_run_id', 'last_error',
+  'session_mode',
+];
+const runSources = `
+  JOIN agents AS agent ON agent.id = run.agent_id
+  LEFT JOIN runs AS parent ON parent.id = run.parent_run_id
+  LEFT JOIN agents AS sender ON sender.id = parent.agent_id
+`;
+const runAgentNames = `
+  agent.name AS agent_name, agent.role AS agent_role, agent.engine AS agent_engine,
+  parent.agent_id AS from_agent_id, sender.name AS from_agent_name
+`;
+
+export class HubDatabase {
+  constructor(filename) {
+    if (filename !== ':memory:') mkdirSync(dirname(filename), { recursive: true });
+    this.sqlite = new DatabaseSync(filename);
+    this.sqlite.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE IF NOT EXISTS agents (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        parent_agent_id TEXT,
+        auto_report_to TEXT,
+        engine TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        session_id TEXT,
+        session_turns INTEGER NOT NULL DEFAULT 0,
+        session_input_tokens INTEGER NOT NULL DEFAULT 0,
+        handoff_summary TEXT,
+        handoff_updated_at TEXT,
+        handoff_pending INTEGER NOT NULL DEFAULT 0,
+        model TEXT,
+        effort TEXT,
+        service_tier TEXT,
+        permission_mode TEXT NOT NULL,
+        extra_config_json TEXT,
+        system_prompt TEXT,
+        require_approval INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'idle',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        idempotency_key TEXT UNIQUE,
+        source TEXT NOT NULL,
+        session_mode TEXT NOT NULL DEFAULT 'continue',
+        parent_run_id TEXT,
+        chain_depth INTEGER NOT NULL DEFAULT 0,
+        prompt TEXT NOT NULL,
+        attachments_json TEXT,
+        status TEXT NOT NULL,
+        model_used TEXT,
+        effort_used TEXT,
+        permission_used TEXT,
+        exit_code INTEGER,
+        final_text TEXT,
+        error_message TEXT,
+        approval_reason TEXT,
+        priority INTEGER NOT NULL DEFAULT 0,
+        approval_assignee_id TEXT,
+        escalation_trail_json TEXT,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        total_tokens INTEGER,
+        log_path TEXT,
+        started_at TEXT,
+        finished_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (run_id, seq)
+      );
+      CREATE TABLE IF NOT EXISTS schedules (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        cron_expr TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        session_mode TEXT NOT NULL DEFAULT 'ephemeral',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        next_run_at TEXT,
+        last_run_at TEXT,
+        last_run_id TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS runs_by_agent ON runs(agent_id, created_at);
+      CREATE INDEX IF NOT EXISTS runs_by_created ON runs(created_at);
+      CREATE INDEX IF NOT EXISTS schedules_by_agent ON schedules(agent_id);
+    `);
+    this.transaction(() => {
+      this.#addColumns('agents', {
+        system_prompt: 'TEXT', require_approval: 'INTEGER NOT NULL DEFAULT 0',
+        session_turns: 'INTEGER NOT NULL DEFAULT 0', session_input_tokens: 'INTEGER NOT NULL DEFAULT 0',
+        handoff_summary: 'TEXT', handoff_updated_at: 'TEXT', handoff_pending: 'INTEGER NOT NULL DEFAULT 0',
+      });
+      this.#addColumns('runs', {
+        parent_run_id: 'TEXT', chain_depth: 'INTEGER NOT NULL DEFAULT 0', attachments_json: 'TEXT', approval_reason: 'TEXT',
+        input_tokens: 'INTEGER', output_tokens: 'INTEGER', total_tokens: 'INTEGER',
+        priority: 'INTEGER NOT NULL DEFAULT 0', approval_assignee_id: 'TEXT', escalation_trail_json: 'TEXT',
+        session_mode: "TEXT NOT NULL DEFAULT 'continue'",
+      });
+      this.#addColumns('schedules', { session_mode: "TEXT NOT NULL DEFAULT 'ephemeral'" });
+    });
+  }
+
+  close() { this.sqlite.close(); }
+
+  #addColumns(table, definitions) {
+    const columns = new Set(this.sqlite.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name));
+    for (const [column, definition] of Object.entries(definitions)) {
+      if (!columns.has(column)) this.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+
+  transaction(work) {
+    this.sqlite.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.sqlite.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.sqlite.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  getSettings() {
+    return Object.fromEntries(this.sqlite.prepare('SELECT key, value FROM settings').all()
+      .map(({ key, value }) => [key, JSON.parse(value)]));
+  }
+
+  setSettings(patch) {
+    return this.transaction(() => {
+      const upsert = this.sqlite.prepare(`
+        INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      `);
+      const timestamp = now();
+      for (const [key, value] of Object.entries(patch)) {
+        if (value !== undefined) upsert.run(key, JSON.stringify(value), timestamp);
+      }
+      return this.getSettings();
+    });
+  }
+
+  insert(table, record) {
+    const fields = Object.keys(record);
+    const placeholders = fields.map(() => '?').join(', ');
+    return this.sqlite.prepare(`INSERT INTO ${table} (${fields.join(', ')}) VALUES (${placeholders})`)
+      .run(...Object.values(record));
+  }
+
+  update(table, id, record) {
+    const assignments = Object.keys(record).map(field => `${field} = ?`).join(', ');
+    if (assignments) {
+      this.sqlite.prepare(`UPDATE ${table} SET ${assignments} WHERE id = ?`).run(...Object.values(record), id);
+    }
+  }
+
+  createAgent(fields) {
+    const timestamp = now();
+    const id = randomUUID();
+    this.insert('agents', {
+      id, permission_mode: 'workspace', ...pick(fields, agentFields), created_at: timestamp, updated_at: timestamp,
+    });
+    return this.getAgent(id);
+  }
+
+  getAgent(id) { return this.sqlite.prepare('SELECT * FROM agents WHERE id = ?').get(id); }
+
+  listAgents(includeArchived = false) {
+    return this.sqlite.prepare(`
+      SELECT agents.*,
+        (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'pending_approval' AND approval_assignee_id IS NULL) AS pending_approvals,
+        (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'pending_approval' AND approval_assignee_id IS NOT NULL) AS internal_approvals,
+        (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'queued') AS queued_runs,
+        (SELECT count(*) FROM schedules WHERE agent_id = agents.id AND enabled = 1) AS active_schedules,
+        (SELECT started_at FROM runs WHERE agent_id = agents.id AND status = 'running' ORDER BY created_at DESC, rowid DESC LIMIT 1) AS active_started_at,
+        (SELECT coalesce(sum(input_tokens), 0) FROM runs WHERE agent_id = agents.id) AS input_tokens,
+        (SELECT coalesce(sum(output_tokens), 0) FROM runs WHERE agent_id = agents.id) AS output_tokens,
+        (SELECT coalesce(sum(total_tokens), 0) FROM runs WHERE agent_id = agents.id) AS total_tokens
+      FROM agents WHERE (? = 1 OR archived = 0)
+      ORDER BY pinned DESC, created_at, rowid
+    `).all(Number(includeArchived));
+  }
+
+  updateAgent(id, fields) {
+    this.update('agents', id, { ...pick(fields, agentFields), updated_at: now() });
+    return this.getAgent(id);
+  }
+
+  deleteAgent(id) {
+    return this.transaction(() => {
+      this.sqlite.prepare('UPDATE agents SET parent_agent_id = NULL WHERE parent_agent_id = ?').run(id);
+      this.sqlite.prepare('UPDATE agents SET auto_report_to = NULL WHERE auto_report_to = ?').run(id);
+      this.sqlite.prepare('UPDATE runs SET approval_assignee_id = NULL WHERE approval_assignee_id = ?').run(id);
+      return this.sqlite.prepare('DELETE FROM agents WHERE id = ?').run(id).changes > 0;
+    });
+  }
+
+  createSchedule(fields) {
+    const timestamp = now();
+    const id = randomUUID();
+    this.insert('schedules', {
+      id, ...pick(fields, scheduleFields), created_at: timestamp, updated_at: timestamp,
+    });
+    return this.getSchedule(id);
+  }
+
+  getSchedule(id) { return this.sqlite.prepare('SELECT * FROM schedules WHERE id = ?').get(id); }
+
+  listSchedules(agentId = null) {
+    return this.sqlite.prepare(`
+      SELECT schedules.*, agent.name AS agent_name, agent.role AS agent_role,
+        agent.engine AS agent_engine, agent.archived AS agent_archived
+      FROM schedules JOIN agents AS agent ON agent.id = schedules.agent_id
+      WHERE (? IS NULL OR schedules.agent_id = ?)
+      ORDER BY schedules.created_at, schedules.rowid
+    `).all(agentId, agentId);
+  }
+
+  listEnabledSchedules() {
+    return this.sqlite.prepare('SELECT * FROM schedules WHERE enabled = 1').all();
+  }
+
+  updateSchedule(id, fields) {
+    this.update('schedules', id, { ...pick(fields, scheduleFields), updated_at: now() });
+    return this.getSchedule(id);
+  }
+
+  deleteSchedule(id) { return this.sqlite.prepare('DELETE FROM schedules WHERE id = ?').run(id).changes > 0; }
+
+  createRun({
+    agent_id, idempotency_key = null, source = 'user', session_mode = 'continue',
+    parent_run_id = null, chain_depth = 0, prompt, status = 'queued',
+    attachments_json = null, priority = 0, approval_assignee_id = null, escalation_trail_json = null,
+  }) {
+    const id = randomUUID();
+    this.insert('runs', {
+      id, agent_id, idempotency_key, source, session_mode, parent_run_id, chain_depth, prompt, attachments_json, status,
+      priority, approval_assignee_id, escalation_trail_json, created_at: now(),
+    });
+    return this.getRun(id);
+  }
+
+  getRun(id) { return this.sqlite.prepare('SELECT * FROM runs WHERE id = ?').get(id); }
+
+  findRunByKey(key) {
+    return this.sqlite.prepare('SELECT * FROM runs WHERE idempotency_key = ?').get(key);
+  }
+
+  listRuns(agentId) {
+    return this.sqlite.prepare('SELECT * FROM runs WHERE agent_id = ? ORDER BY created_at, rowid').all(agentId);
+  }
+
+  recentRuns(agentId, limit) {
+    return this.sqlite.prepare(`
+      SELECT * FROM runs WHERE agent_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+    `).all(agentId, limit);
+  }
+
+  latestMainRun(agentId) {
+    return this.sqlite.prepare(`
+      SELECT * FROM runs
+      WHERE agent_id = ? AND session_mode != 'ephemeral' AND source NOT IN ('approval', 'handoff')
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).get(agentId);
+  }
+
+  listApprovals() {
+    return this.sqlite.prepare(`
+      SELECT run.*, ${runAgentNames}, assignee.name AS assignee_name, assignee.role AS assignee_role
+      FROM runs AS run ${runSources}
+      LEFT JOIN agents AS assignee ON assignee.id = run.approval_assignee_id
+      WHERE run.status = 'pending_approval' ORDER BY run.created_at, run.rowid
+    `).all();
+  }
+
+  listActivity({ limit, agentId, status }) {
+    return this.sqlite.prepare(`
+      SELECT run.id, run.agent_id, ${runAgentNames}, agent.cwd AS agent_cwd,
+        run.source, run.parent_run_id, run.chain_depth, run.status,
+        run.prompt, substr(run.prompt, 1, 300) AS prompt_summary, substr(run.final_text, 1, 300) AS final_text,
+        run.error_message, run.approval_reason, run.model_used, run.effort_used,
+        run.input_tokens, run.output_tokens, run.total_tokens,
+        run.started_at, run.finished_at, run.created_at,
+        round((unixepoch(run.finished_at, 'subsec') - unixepoch(run.started_at, 'subsec')) * 1000) AS duration_ms,
+        run.session_mode
+      FROM runs AS run ${runSources}
+      WHERE (? IS NULL OR run.agent_id = ?) AND (? IS NULL OR run.status = ?)
+      ORDER BY run.created_at DESC, run.rowid DESC LIMIT ?
+    `).all(agentId, agentId, status, status, limit);
+  }
+
+  nextQueued(agentId) {
+    return this.sqlite.prepare(`
+      SELECT * FROM runs WHERE agent_id = ? AND status = 'queued' ORDER BY priority DESC, created_at, rowid LIMIT 1
+    `).get(agentId);
+  }
+
+  cancelQueuedRun(id, reason = 'resolved') {
+    return this.transaction(() => {
+      const run = this.sqlite.prepare(`
+        UPDATE runs SET status = 'stopped', finished_at = ? WHERE id = ? AND status = 'queued' RETURNING *
+      `).get(now(), id);
+      if (!run) return null;
+      const event = this.appendEvent(run, this.nextEventSeq(run.id), 'status', {
+        status: run.status, agentStatus: this.getAgent(run.agent_id).status, source: run.source, reason,
+      });
+      return { run, event };
+    });
+  }
+
+  cancelQueuedRuns() {
+    return this.transaction(() => {
+      const cancelledRuns = this.sqlite.prepare(`
+        UPDATE runs SET status = 'stopped', finished_at = ? WHERE status = 'queued' RETURNING *
+      `).all(now());
+      const events = cancelledRuns.map(run => this.appendEvent(run, this.nextEventSeq(run.id), 'status', {
+        status: run.status, agentStatus: this.getAgent(run.agent_id).status, source: run.source, reason: 'stop_all',
+      }));
+      return { cancelledRuns, events };
+    });
+  }
+
+  updateRun(id, fields) {
+    this.update('runs', id, pick(fields, runFields));
+    return this.getRun(id);
+  }
+
+  appendEvent(run, seq, type, payload) {
+    const event = {
+      run_id: run.id, agent_id: run.agent_id, seq, type, payload_json: JSON.stringify(payload), created_at: now(),
+    };
+    const { lastInsertRowid } = this.insert('events', event);
+    return { id: lastInsertRowid, ...event };
+  }
+
+  listEvents(runId) {
+    return this.sqlite.prepare('SELECT * FROM events WHERE run_id = ? ORDER BY seq').all(runId);
+  }
+
+  nextEventSeq(runId) {
+    return this.sqlite.prepare('SELECT coalesce(max(seq), 0) + 1 AS seq FROM events WHERE run_id = ?').get(runId).seq;
+  }
+
+  recoverInterrupted() {
+    return this.transaction(() => {
+      const timestamp = now();
+      const message = 'interrupted_by_restart';
+      const interrupted = this.sqlite.prepare(`
+        UPDATE runs SET status = 'failed', error_message = ?, finished_at = ?
+        WHERE status IN ('running', 'queued') RETURNING *
+      `).all(message, timestamp);
+      for (const run of interrupted) {
+        const seq = this.nextEventSeq(run.id);
+        this.appendEvent(run, seq, 'error', { message });
+        this.appendEvent(run, seq + 1, 'status', { status: 'failed', agentStatus: 'idle' });
+      }
+      this.sqlite.prepare(`
+        UPDATE agents SET status = 'idle', last_error = ?, updated_at = ?
+        WHERE status IN ('running', 'stopping')
+      `).run(message, timestamp);
+      return interrupted.length;
+    });
+  }
+}
+
+function pick(fields, allowed) {
+  return Object.fromEntries(allowed.filter(key => fields[key] !== undefined).map(key => [key, fields[key]]));
+}

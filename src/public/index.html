@@ -1,0 +1,681 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Hub · 无限画布多智能体指挥中心</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <!-- Floating Top HUD -->
+  <header class="hud-top hud-control">
+    <div class="hud-left">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>Agent Hub</h1>
+          <span class="brand-sub">总经理 → 项目主管 → 员工</span>
+        </div>
+      </div>
+      <button id="open-search" class="search-trigger" type="button" title="搜索并快速定位节点 (Ctrl+K)">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <span>搜索节点</span>
+        <kbd>Ctrl+K</kbd>
+      </button>
+    </div>
+
+    <div class="hud-center">
+      <div id="overview" class="hud-stats" aria-label="运行概览"></div>
+      <span id="connection" class="conn-pill" data-state="stopping">正在连接</span>
+    </div>
+
+    <div class="hud-right">
+      <button id="stop-all" class="btn btn-stop-all" type="button" title="当前没有运行中或排队中的任务" disabled>
+        <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>
+        <span>全局急停</span>
+      </button>
+      <button id="toggle-schedules" class="btn btn-ghost schedule-toggle" type="button" title="管理定时任务 (Cron)">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+        <span>定时</span>
+        <span id="schedule-badge" class="nav-badge is-cron" hidden>0</span>
+      </button>
+      <button id="toggle-activity" class="btn btn-ghost activity-toggle" type="button" title="查看全公司调度动态与待审批任务">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        <span>动态</span>
+        <span id="activity-badge" class="nav-badge" hidden>0</span>
+      </button>
+      <button id="desktop-notify-btn" class="icon-btn notify-btn" type="button" title="开启桌面完成提醒" aria-label="切换桌面提醒">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+      </button>
+      <button id="open-settings" class="icon-btn notify-btn settings-btn" type="button" title="平台设置与 CLI 引擎版本升级" aria-label="平台设置">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span id="settings-update-dot" class="update-dot" hidden></span>
+      </button>
+      <label class="toggle-label">
+        <input id="show-archived" type="checkbox">
+        <span class="toggle-track" aria-hidden="true"></span>
+        <span>显示归档</span>
+      </label>
+      <button id="new-agent" class="btn btn-primary" type="button">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        <span>新建角色</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Global Alert Toast (Top-Layer Popover so it stays visible above modals) -->
+  <p id="global-notice" class="global-toast" role="status" popover="manual"></p>
+
+  <!-- Infinite Canvas Viewport -->
+  <main id="canvas-viewport" class="canvas-viewport" aria-label="智能体编排画布">
+    <div id="canvas-world" class="canvas-world">
+      <svg id="edges-layer" class="canvas-svg" width="8000" height="8000" aria-hidden="true">
+        <defs>
+          <linearGradient id="grad-dispatch" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#f59e0b"/>
+            <stop offset="100%" stop-color="#818cf8"/>
+          </linearGradient>
+          <linearGradient id="grad-worker" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#6366f1"/>
+            <stop offset="100%" stop-color="#38bdf8"/>
+          </linearGradient>
+          <linearGradient id="grad-callback" x1="100%" y1="0%" x2="0%" y2="0%">
+            <stop offset="0%" stop-color="#34d399"/>
+            <stop offset="100%" stop-color="#38bdf8"/>
+          </linearGradient>
+          <filter id="signal-glow" x="-80%" y="-80%" width="260%" height="260%">
+            <feGaussianBlur stdDeviation="3.5" result="blur"/>
+            <feMerge>
+              <feMergeNode in="blur"/>
+              <feMergeNode in="SourceGraphic"/>
+            </feMerge>
+          </filter>
+        </defs>
+      </svg>
+      <svg id="pulses-layer" class="canvas-svg pulses-svg" width="8000" height="8000" aria-hidden="true"></svg>
+      <div id="nodes-layer" class="nodes-layer"></div>
+    </div>
+
+    <!-- Bottom-left Legend -->
+    <div class="hud-legend hud-control">
+      <span class="legend-item"><i class="dot-gold"></i> 派发指令</span>
+      <span class="legend-item"><i class="dot-emerald"></i> 自动汇报 / 运行中</span>
+      <span class="legend-sep">·</span>
+      <span class="legend-tip">点击方块沟通 · 拖拽节点端口改连线 · 拖动画布平移 · 滚轮缩放</span>
+    </div>
+
+    <!-- Bottom-right Canvas Controls -->
+    <div class="hud-dock hud-control" aria-label="画布控制">
+      <button id="zoom-out" class="dock-btn" type="button" title="缩小">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg>
+      </button>
+      <span id="zoom-readout" class="zoom-readout">100%</span>
+      <button id="zoom-in" class="dock-btn" type="button" title="放大">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <span class="dock-divider"></span>
+      <button id="fit-view" class="dock-btn dock-text-btn" type="button" title="居中适配所有节点">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+        <span>适配</span>
+      </button>
+      <button id="auto-layout" class="dock-btn dock-text-btn" type="button" title="一键恢复三列流程图排版">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4M10 6.5c2 0 2 11 4 11"/></svg>
+        <span>整理排版</span>
+      </button>
+    </div>
+
+    <!-- Right Sliding Activity & Approval Drawer -->
+    <aside id="activity-drawer" class="activity-drawer hud-control" aria-label="调度动态与审批中心" aria-hidden="true">
+      <div class="drawer-header">
+        <div class="drawer-tabs" role="tablist">
+          <button id="tab-all" class="drawer-tab is-active" type="button" role="tab" aria-selected="true">全部动态</button>
+          <button id="tab-approvals" class="drawer-tab" type="button" role="tab" aria-selected="false">
+            <span>待审批</span>
+            <span id="drawer-approval-count" class="tab-count" hidden>0</span>
+          </button>
+          <button id="tab-schedules" class="drawer-tab" type="button" role="tab" aria-selected="false">
+            <span>定时任务</span>
+            <span id="drawer-schedule-count" class="tab-count is-cron" hidden>0</span>
+          </button>
+        </div>
+        <div class="drawer-tools">
+          <button id="refresh-activity" class="icon-btn" type="button" title="刷新动态" aria-label="刷新动态">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          </button>
+          <button id="close-activity" class="icon-btn" type="button" title="收起抽屉" aria-label="收起抽屉">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="activity-list" class="drawer-body"></div>
+    </aside>
+  </main>
+
+  <!-- Chat Modal (Opened by clicking any Agent node) -->
+  <dialog id="chat-dialog" class="chat-modal" aria-labelledby="agent-name">
+    <div class="chat-modal-shell">
+      <header class="chat-header">
+        <div class="chat-header-top">
+          <div class="agent-identity">
+            <div id="agent-avatar" class="agent-avatar" data-role="gm" aria-hidden="true">总</div>
+            <div class="agent-heading-text">
+              <div class="agent-title-row">
+                <h2 id="agent-name">角色对话</h2>
+                <span id="agent-role-badge" class="pill pill-role"></span>
+                <span id="agent-engine-badge" class="pill pill-engine"></span>
+                <span id="agent-status-pill" class="pill pill-status"></span>
+              </div>
+              <p id="agent-directory" class="agent-path"></p>
+            </div>
+          </div>
+
+          <div class="chat-header-actions">
+            <div id="session-bar" class="session-pill">
+              <span class="session-label">会话</span>
+              <code id="session-id">尚未建立</code>
+              <span id="session-health" class="session-health" hidden></span>
+              <button id="copy-session" class="icon-btn" type="button" title="复制会话 ID" aria-label="复制会话 ID" disabled>
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              </button>
+              <button id="handoff-session" class="session-action-btn" type="button" title="生成工作交接单并换新干净会话，消除长会话变笨" disabled>换班</button>
+              <button id="view-handoff" class="session-action-btn" type="button" title="查看或编辑工作交接单">交接单</button>
+              <button id="reset-session" class="icon-btn" type="button" title="清空会话（不写交接单，保留历史）" aria-label="重置会话" disabled>
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+              </button>
+            </div>
+            <button id="edit-agent" class="btn btn-ghost" type="button">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span>设置</span>
+            </button>
+            <button id="close-chat" class="icon-btn close-chat-btn" type="button" aria-label="关闭对话窗口" title="返回画布 (Esc)">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="quick-settings" class="config-strip">
+          <div class="config-item config-model">
+            <span class="config-label">模型</span>
+            <div class="select-group">
+              <select id="model" aria-label="模型"><option value="">默认</option></select>
+              <button id="refresh-models" class="icon-btn" type="button" title="刷新模型列表" aria-label="刷新模型列表">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <label class="config-item" id="effort-wrap">
+            <span class="config-label">思考强度</span>
+            <select id="effort"><option value="">默认</option></select>
+          </label>
+
+          <label class="config-item" id="speed-wrap">
+            <span class="config-label">速度档位</span>
+            <select id="service_tier"><option value="">默认</option></select>
+          </label>
+
+          <label class="config-item">
+            <span class="config-label">权限模式</span>
+            <select id="permission_mode">
+              <option value="readonly">只读</option>
+              <option value="workspace">工作区</option>
+              <option value="auto">自动</option>
+              <option value="full">完全访问</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <section id="history" class="chat-feed" aria-label="对话历史"></section>
+
+      <div class="composer-shell">
+        <p id="notice" class="notice-banner" role="status"></p>
+        <form id="composer" class="composer-card">
+          <div class="drop-overlay" aria-hidden="true">释放鼠标以添加图片附件</div>
+          <div id="draft-images" class="images draft-images" hidden></div>
+          <textarea id="prompt" aria-label="消息输入" placeholder="输入指令或消息… 支持 Ctrl+V 粘贴截图、拖拽图片" rows="2"></textarea>
+          <div class="composer-bar">
+            <div class="composer-tools">
+              <button id="add-images" class="btn btn-subtle" type="button" title="上传图片（支持粘贴或拖拽）">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>
+                <span>图片</span>
+              </button>
+              <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+              <label class="toggle-label">
+                <input id="queue" type="checkbox">
+                <span class="toggle-track" aria-hidden="true"></span>
+                <span>忙时排队</span>
+              </label>
+            </div>
+            <div class="composer-submit">
+              <button id="stop" class="btn btn-danger" type="button" hidden>
+                <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+                <span>停止</span>
+              </button>
+              <button id="steer" class="btn btn-steer" type="button" title="在 Codex 运行中途实时发送补充指令纠偏" hidden>
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span>插话纠偏</span>
+                <kbd>Ctrl+↵</kbd>
+              </button>
+              <button id="send" class="btn btn-primary" type="submit">
+                <span>发送</span>
+                <kbd>Ctrl+↵</kbd>
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Create / Edit Agent Modal -->
+  <dialog id="agent-dialog" class="modal">
+    <form id="agent-form" class="modal-form">
+      <div class="modal-header">
+        <h2 id="dialog-title">新建角色</h2>
+        <button id="close-agent-x" class="icon-btn" type="button" aria-label="关闭">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="form-section">
+          <label class="field">
+            <span>角色名称</span>
+            <input name="name" placeholder="例如：内容平台｜项目主管" required>
+          </label>
+          <div class="field-grid two">
+            <label class="field">
+              <span>层级角色</span>
+              <select name="role">
+                <option value="manager">项目主管</option>
+                <option value="worker">员工</option>
+                <option value="gm">总经理</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>CLI 引擎</span>
+              <select name="engine">
+                <option value="agy">agy</option>
+                <option value="codex">codex</option>
+                <option value="claude">claude</option>
+                <option value="opencode">opencode</option>
+                <option value="opencode-ssh">opencode-ssh</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <div class="field-grid two">
+            <label class="field">
+              <span>模型</span>
+              <select name="model"></select>
+            </label>
+            <label class="field">
+              <span>思考强度</span>
+              <select name="effort"></select>
+            </label>
+            <label class="field">
+              <span>速度档位</span>
+              <select name="service_tier"></select>
+            </label>
+            <label class="field">
+              <span>权限模式</span>
+              <select name="permission_mode">
+                <option value="readonly">只读</option>
+                <option value="workspace" selected>工作区</option>
+                <option value="auto">自动</option>
+                <option value="full">完全访问</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <div class="field">
+            <span>工作目录</span>
+            <div class="dir-input-row">
+              <input name="cwd" placeholder="D:\Project\..." required>
+              <button id="pick-directory" class="btn btn-subtle" type="button">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                <span>系统选择</span>
+              </button>
+              <button id="browse-directory" class="btn btn-subtle" type="button">浏览目录</button>
+            </div>
+          </div>
+
+          <div id="ssh-fields" class="ssh-block" hidden>
+            <label class="field">
+              <span>从 ~/.ssh/config 快捷选择</span>
+              <select id="ssh-host-picker"><option value="">手动输入或选择已有 SSH 主机…</option></select>
+            </label>
+            <div class="field-grid two">
+              <label class="field">
+                <span>SSH 主机别名</span>
+                <input name="sshHost" placeholder="project-server" pattern="[a-zA-Z0-9._\-]+" disabled>
+              </label>
+              <label class="field">
+                <span>远端命令路径（可选）</span>
+                <input name="remoteBin" placeholder="opencode" disabled>
+              </label>
+            </div>
+          </div>
+
+          <div id="codex-slim-fields" class="codex-slim-block" hidden>
+            <div class="codex-slim-head">
+              <span class="pill pill-engine" data-engine="codex">Codex 交互模式</span>
+              <span class="field-hint">默认已屏蔽桌面专属插件与外部 thread-control MCP，保留 Gmail / Stripe 等云端连接器</span>
+            </div>
+            <div class="switch-row">
+              <label class="toggle-label" title="开启后传 --disable apps，关闭 Gmail/Stripe 等云端连接器，适合纯代码员工极致省 Token">
+                <input name="disableApps" type="checkbox">
+                <span class="toggle-track" aria-hidden="true"></span>
+                <span>关闭云端连接器（极简纯代码）</span>
+              </label>
+              <label class="toggle-label" title="默认屏蔽 computer-use / browser / node_repl 等桌面管道插件；仅在确实需要时开启">
+                <input name="keepDesktopPlugins" type="checkbox">
+                <span class="toggle-track" aria-hidden="true"></span>
+                <span>保留桌面端插件</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="field-grid two">
+            <label class="field">
+              <span>直属上级（决定画布连线）</span>
+              <select name="parent_agent_id"></select>
+            </label>
+            <label class="field">
+              <span>终态自动汇报给</span>
+              <select name="auto_report_to"></select>
+            </label>
+          </div>
+
+          <label class="field">
+            <span>岗位说明书（可选，新会话首轮自动注入）</span>
+            <textarea name="system_prompt" class="field-textarea" rows="3" placeholder="例如：你是公司总控，先阅读规则索引；向主管派发任务时写清目录、验收标准和停止点…"></textarea>
+          </label>
+
+          <div class="switch-row">
+            <label class="toggle-label" title="开启后，总经理或主管派发给此角色的任务会先等待你批准再执行（人工直发不受限制）">
+              <input name="require_approval" type="checkbox">
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>上级派发需人工审批</span>
+            </label>
+            <label class="toggle-label">
+              <input name="pinned" type="checkbox">
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>置顶标记</span>
+            </label>
+            <label class="toggle-label">
+              <input name="archived" type="checkbox">
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>归档隐藏</span>
+            </label>
+          </div>
+        </div>
+
+        <p id="dialog-notice" class="dialog-error" role="status"></p>
+      </div>
+
+      <div class="modal-footer">
+        <button id="delete-agent" class="btn btn-danger-ghost" type="button" hidden>删除角色</button>
+        <div class="modal-footer-right">
+          <button id="cancel-dialog" class="btn btn-ghost" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">保存</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Create / Edit Cron Schedule Modal -->
+  <dialog id="schedule-dialog" class="modal" aria-labelledby="schedule-dialog-title">
+    <form id="schedule-form" class="modal-form">
+      <div class="modal-header">
+        <h2 id="schedule-dialog-title">新建定时任务</h2>
+        <button id="close-schedule-x" class="icon-btn" type="button" aria-label="关闭">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="form-section">
+          <label class="field">
+            <span>任务名称</span>
+            <input name="name" placeholder="例如：每日 9 点进度巡检" required>
+          </label>
+          <label class="field">
+            <span>执行角色</span>
+            <select name="agent_id" required></select>
+          </label>
+        </div>
+        <div class="form-section">
+          <div class="field">
+            <span>快捷周期模板</span>
+            <div class="cron-presets" id="cron-presets">
+              <button class="cron-preset-btn" type="button" data-cron="*/15 * * * *">每 15 分钟</button>
+              <button class="cron-preset-btn" type="button" data-cron="0 * * * *">每小时</button>
+              <button class="cron-preset-btn" type="button" data-cron="0 9 * * *">每天 09:00</button>
+              <button class="cron-preset-btn" type="button" data-cron="30 9 * * 1-5">工作日 09:30</button>
+              <button class="cron-preset-btn" type="button" data-cron="0 10 * * 1">每周一 10:00</button>
+            </div>
+          </div>
+          <label class="field">
+            <span>Cron 表达式（本机时间）</span>
+            <input name="cron_expr" class="mono-input" placeholder="0 9 * * 1-5" required>
+            <small class="field-hint">5 段格式：分(0-59) 时(0-23) 日(1-31) 月(1-12) 周(0-7)，支持 */n、a-b、@daily、@hourly</small>
+          </label>
+          <label class="field">
+            <span>会话模式</span>
+            <select name="session_mode">
+              <option value="ephemeral">独立临时会话（推荐 · 不滚雪球、不覆盖主会话）</option>
+              <option value="fresh">每次清空主会话重开</option>
+              <option value="continue">沿用当前主会话</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>到点发送的指令</span>
+            <textarea name="prompt" class="field-textarea" rows="4" placeholder="请巡检各项目最新进展，如有阻塞直接汇总并汇报。" required></textarea>
+          </label>
+          <div class="switch-row">
+            <label class="toggle-label">
+              <input name="enabled" type="checkbox" checked>
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>启用定时调度</span>
+            </label>
+          </div>
+        </div>
+        <p id="schedule-dialog-notice" class="dialog-error" role="status"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="delete-schedule" class="btn btn-danger-ghost" type="button" hidden>删除任务</button>
+        <div class="modal-footer-right">
+          <button id="cancel-schedule" class="btn btn-ghost" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">保存</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Handoff Summary View / Edit Modal -->
+  <dialog id="handoff-dialog" class="modal" aria-labelledby="handoff-dialog-title">
+    <form id="handoff-form" class="modal-form">
+      <div class="modal-header">
+        <h2 id="handoff-dialog-title">工作交接单</h2>
+        <button id="close-handoff-x" class="icon-btn" type="button" aria-label="关闭">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="form-section">
+          <div id="handoff-meta" class="field-hint"></div>
+          <label class="field">
+            <span>交接摘要（新会话首轮自动注入，可随时手动修订）</span>
+            <textarea name="handoff_summary" class="field-textarea" rows="10" maxlength="16000" placeholder="尚未生成交接单。点击对话顶栏「换班」，或由系统达到上下文水位后自动生成。"></textarea>
+          </label>
+        </div>
+        <p id="handoff-dialog-notice" class="dialog-error" role="status"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="clear-handoff" class="btn btn-danger-ghost" type="button">清空交接单</button>
+        <div class="modal-footer-right">
+          <button id="cancel-handoff" class="btn btn-ghost" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">保存交接单</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Directory Browser Modal -->
+  <dialog id="directory-dialog" class="modal modal-dir" aria-labelledby="directory-title">
+    <div class="modal-header">
+      <h2 id="directory-title">浏览本机目录</h2>
+      <button id="close-dir-x" class="icon-btn" type="button" aria-label="关闭">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="dir-toolbar">
+        <button id="directory-roots" class="btn btn-subtle" type="button">本机盘符</button>
+        <button id="directory-up" class="btn btn-subtle" type="button" disabled>上一级</button>
+        <code id="directory-path" class="dir-breadcrumb">本机盘符</code>
+      </div>
+      <div id="directory-list" class="dir-list" aria-label="子目录列表"></div>
+      <p id="directory-notice" class="dialog-error" role="status"></p>
+    </div>
+    <div class="modal-footer">
+      <div></div>
+      <div class="modal-footer-right">
+        <button id="directory-cancel" class="btn btn-ghost" type="button">取消</button>
+        <button id="directory-choose" class="btn btn-primary" type="button" disabled>选用此目录</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Command Palette Node Search Modal (Ctrl+K) -->
+  <dialog id="search-dialog" class="search-modal" aria-label="快捷搜索节点">
+    <div class="search-shell">
+      <div class="search-head">
+        <svg class="icon search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="search-input" type="search" placeholder="输入名称、引擎、模型、目录或状态（如 运行中 / 待审）…" autocomplete="off">
+        <kbd class="search-esc">Esc</kbd>
+      </div>
+      <div id="search-results" class="search-results" role="listbox"></div>
+      <div class="search-foot">
+        <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+        <span><kbd>Enter</kbd> 定位节点</span>
+        <span><kbd>Shift+Enter</kbd> 直接对话</span>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Platform Settings & CLI Engine Updates Modal -->
+  <dialog id="settings-dialog" class="modal modal-settings" aria-labelledby="settings-title">
+    <div class="modal-header settings-header">
+      <div class="settings-title-group">
+        <h2 id="settings-title">平台设置</h2>
+        <div class="drawer-tabs" role="tablist">
+          <button id="settings-tab-engines" class="drawer-tab is-active" type="button" role="tab" aria-selected="true">
+            <span>引擎版本与升级</span>
+            <span id="settings-updates-count" class="tab-count is-cron" hidden>0</span>
+          </button>
+          <button id="settings-tab-general" class="drawer-tab" type="button" role="tab" aria-selected="false">平台基本配置</button>
+        </div>
+      </div>
+      <button id="close-settings-x" class="icon-btn" type="button" aria-label="关闭">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <div id="settings-panel-engines" class="modal-body">
+      <div class="settings-bar">
+        <span id="engine-version-summary" class="field-hint">正在检查本机原生 CLI 版本…</span>
+        <button id="check-engine-versions" class="btn btn-subtle" type="button">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+          <span>重新检查</span>
+        </button>
+      </div>
+      <div id="engine-version-list" class="engine-version-list"></div>
+      <p class="field-hint">提示：升级前会自动检查该引擎无运行中任务并释放空闲常驻会话；<code>opencode-ssh</code> 跑在远端服务器，需登录对应主机执行 <code>opencode upgrade</code>。</p>
+    </div>
+
+    <form id="platform-settings-form" class="modal-form" hidden>
+      <div class="modal-body">
+        <div class="form-section">
+          <div class="field-grid two">
+            <label class="field">
+              <span>自动调度链深熔断上限（0–30）</span>
+              <input name="max_chain_depth" type="number" min="0" max="30" required>
+              <small class="field-hint">防止上下级无限来回自动汇报消耗额度，默认 6</small>
+            </label>
+            <label class="field">
+              <span>交互式常驻会话空闲回收（分钟）</span>
+              <input name="idle_session_minutes" type="number" min="1" max="120" required>
+              <small class="field-hint">Codex / Agy 常驻进程空闲超过此时长自动释放内存</small>
+            </label>
+          </div>
+          <label class="field">
+            <span>逐级审批排队超时自动升级（分钟，0 为关闭）</span>
+            <input name="approval_escalation_minutes" type="number" min="0" max="120" required>
+            <small class="field-hint">默认 0（仅插队等待直属上级审理，不乱越级打扰）；若上级报错或未表态，仍会立刻自动升级</small>
+          </label>
+          <div class="field-grid two">
+            <label class="field">
+              <span>自动换班单轮输入阈值（Token，0 关闭）</span>
+              <input name="auto_handoff_tokens" type="number" min="0" max="2000000" step="1000" required>
+              <small class="field-hint">默认 100000；来新延续任务时超阈值自动写交接单并换新会话</small>
+            </label>
+            <label class="field">
+              <span>自动换班单会话轮次阈值（轮，0 关闭）</span>
+              <input name="auto_handoff_turns" type="number" min="0" max="500" required>
+              <small class="field-hint">默认 20；防止长项目越跑越笨，新任务切 fresh 时不浪费换班</small>
+            </label>
+          </div>
+          <div class="field">
+            <span>新建角色默认工作目录</span>
+            <div class="dir-input-row">
+              <input name="default_cwd" placeholder="D:\agent-hub" required>
+              <button id="settings-pick-dir" class="btn btn-subtle" type="button">系统选择</button>
+              <button id="settings-browse-dir" class="btn btn-subtle" type="button">浏览目录</button>
+            </div>
+          </div>
+        </div>
+        <div class="form-section">
+          <div class="field">
+            <span>企业微信群机器人 Webhook URL（可选）</span>
+            <div class="dir-input-row">
+              <input name="wecom_webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...">
+              <button id="test-wecom" class="btn btn-subtle" type="button">测试发送</button>
+            </div>
+            <small class="field-hint">配置后，任务完成、异常、待审批及链深熔断将自动推送到企微群，保存即热生效</small>
+          </div>
+        </div>
+        <div id="platform-runtime-info" class="runtime-info-box"></div>
+        <p id="settings-notice" class="dialog-error" role="status"></p>
+      </div>
+      <div class="modal-footer">
+        <div></div>
+        <div class="modal-footer-right">
+          <button id="cancel-settings" class="btn btn-ghost" type="button">关闭</button>
+          <button class="btn btn-primary" type="submit">保存配置</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Image Lightbox Modal -->
+  <dialog id="lightbox-dialog" class="lightbox" aria-label="图片预览">
+    <button id="lightbox-close" class="icon-btn lightbox-close" type="button" aria-label="关闭预览">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+    </button>
+    <img id="lightbox-img" alt="图片大图预览">
+  </dialog>
+</body>
+</html>

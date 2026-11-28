@@ -1,0 +1,9 @@
+data/
+backups/
+*.log
+.env
+.env.*
+config.cmd
+VERSION.json
+.DS_Store
+Thumbs.db

@@ -1,0 +1,149 @@
+import { createInterface } from 'node:readline';
+import { engines } from './adapters/index.mjs';
+
+const string = { type: 'string' };
+const boolean = { type: 'boolean' };
+const nullableString = { type: ['string', 'null'] };
+const approvalTargetType = { enum: ['interaction', 'dispatch'] };
+const configFields = {
+  name: string, cwd: string, model: nullableString, service_tier: nullableString,
+  effort: { enum: ['low', 'medium', 'high', 'xhigh', 'max', null] },
+  permission_mode: { enum: ['readonly', 'workspace', 'auto', 'full'] },
+  auto_report_to: nullableString, pinned: boolean,
+  system_prompt: { type: ['string', 'null'], maxLength: 16000 },
+  handoff_summary: { type: ['string', 'null'], maxLength: 16000, description: '上一班次工作交接单摘要。' },
+  require_approval: { type: 'boolean', description: '开启后，来自总经理或部门经理的派发必须人工批准。' },
+  extra_config_json: { type: ['object', 'null'], description: 'opencode-ssh 需要 sshHost，可选 remoteBin。' },
+};
+const scheduleFields = {
+  agentId: string, name: string, cron_expr: string, prompt: string, enabled: boolean,
+  session_mode: {
+    enum: ['ephemeral', 'fresh', 'continue'],
+    description: '定时任务会话模式：ephemeral 独立临时不污染主会话（默认）、fresh 清空主会话重开、continue 沿用主会话。',
+  },
+};
+
+function tool(name, description, properties, required = []) {
+  return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } };
+}
+
+const tools = [
+  tool('list_agents', '列出当前角色有权查看的角色。', { includeArchived: boolean }),
+  tool('create_agent', '创建下属并绑定项目目录。默认向直属上级汇报，无直属上级时向创建者汇报。', {
+    ...configFields, role: { enum: ['manager', 'worker'] }, engine: { enum: engines }, parent_agent_id: nullableString,
+  }, ['name', 'role', 'engine', 'cwd']),
+  tool('send_task', '派发任务并立即返回轮次 ID 和状态。pending_approval 表示等待人工审批。派发完成后结束本轮待命。', {
+    agentId: string, prompt: string, queue: boolean, idempotencyKey: string,
+    sessionMode: {
+      enum: ['continue', 'fresh', 'handoff', 'ephemeral'],
+      description: '会话模式：continue 沿用当前会话（默认）；fresh 直接清空旧会话接全新无关项目；handoff 先写工作交接单再换干净新会话接同项目下一阶段；ephemeral 独立临时跑一轮，不读也不覆盖原主会话。',
+    },
+  }, ['agentId', 'prompt']),
+  tool('handoff_agent', '让指定下属立即用当前会话写一份精炼工作交接单并换新干净会话，消除长会话上下文变笨。', {
+    agentId: string,
+  }, ['agentId']),
+  tool('read_agent', '读取角色及最近几轮摘要。', {
+    agentId: string, recentRuns: { type: 'integer', minimum: 0, maximum: 20, default: 5 },
+  }, ['agentId']),
+  tool('stop_agent', '强停目标角色正在运行的轮次。', { agentId: string }, ['agentId']),
+  tool('update_agent', '修改目标角色配置。auto_report_to 为 null 时关闭自动汇报。', {
+    agentId: string, ...configFields, engine: { enum: engines }, parent_agent_id: nullableString,
+    archived: boolean, resetSession: boolean,
+  }, ['agentId']),
+  tool('delete_agent', '删除有权管理的下属角色。运行中的角色无法删除。', { agentId: string }, ['agentId']),
+  tool('list_engine_options', '查询各引擎的模型、思考强度和速度档位。', { refresh: boolean }),
+  tool('list_ssh_hosts', '查询本机 SSH 配置中的主机别名。', {}),
+  tool('list_schedules', '列出有权管理的定时任务，可按角色筛选。', { agentId: string }),
+  tool('create_schedule', '为指定角色创建定时任务。', scheduleFields, ['agentId', 'name', 'cron_expr', 'prompt']),
+  tool('update_schedule', '更新定时任务。可通过 agentId 更改执行角色。', {
+    scheduleId: string, ...scheduleFields,
+  }, ['scheduleId']),
+  tool('delete_schedule', '删除指定定时任务。', { scheduleId: string }, ['scheduleId']),
+  tool('run_schedule', '立即触发指定定时任务。', { scheduleId: string }, ['scheduleId']),
+  tool('read_run', '读取指定轮次的完整信息，可附带事件明细。', {
+    runId: string, includeEvents: boolean,
+  }, ['runId']),
+  tool('retry_run', '重试失败、已停止或已驳回的轮次。', { runId: string, queue: boolean }, ['runId']),
+  tool('list_pending_approvals', '列出当前分配给你审理的待审批事项（包含下属运行中权限/提问交互与高危派发审批）。', {
+    includeSubordinateReviews: boolean,
+  }),
+  tool('decide_approval', '直接拍板处理分配给你的审批请求（同意/拒绝/回答下属问题）。对于常规安全命令或文件操作，建议优先选 acceptForSession 减少重复打扰。', {
+    targetType: approvalTargetType, id: string, decision: { enum: ['approve', 'reject'] }, reason: string,
+    response: { type: 'object' },
+  }, ['targetType', 'id']),
+  tool('escalate_approval', '当你无法自行决断（涉及高风险操作、生产改动、外部费用或需要更高层拍板）时，附上你的分析与建议，将审批请求升级给直属上级（项目主管升级给总经理，总经理升级给人工老板）。', {
+    targetType: approvalTargetType, id: string, note: string,
+  }, ['targetType', 'id', 'note']),
+];
+const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const instructions = '总经理负责派发、验收与决定后续安排，部门经理负责本项目和直属员工。派发任务给下属后立即结束本轮待命，禁止轮询等待，下属完成后平台会自动回调通知你。' +
+  '派活前可查看下属 session_input_tokens 与 session_turns，切无关新项目用 sessionMode: "fresh"，同项目进入下一阶段或上下文偏满时用 sessionMode: "handoff"，临时独立查询用 "ephemeral"。' +
+  '收到逐级审批（独立临时会话）时，常规安全操作可直接拍板，需要核对项目前因后果时再按提示里的 runId/agentId 调用 read_run 或 read_agent 按需查阅。' +
+  '收到逐级审批任务时，能自行决断的直接调用 decide_approval 放行或驳回；涉及高风险或拿不准的，附清晰建议调用 escalate_approval 升级给上级，处理完立即结束本轮。';
+const respond = (id, payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\n');
+const error = (id, code, message) => respond(id, { error: { code, message } });
+
+async function call(name, args) {
+  const { AGENT_HUB_URL, AGENT_HUB_TOKEN, AGENT_HUB_CALLER_ID, AGENT_HUB_CALLER_RUN_ID } = process.env;
+  let data;
+  let status;
+  try {
+    const response = await fetch(new URL('/api/internal/mcp', AGENT_HUB_URL), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json', 'x-hub-token': AGENT_HUB_TOKEN,
+        'x-hub-caller-id': AGENT_HUB_CALLER_ID, 'x-hub-caller-run-id': AGENT_HUB_CALLER_RUN_ID,
+      },
+      body: JSON.stringify({ name, arguments: args }),
+      signal: AbortSignal.timeout(10000),
+      redirect: 'error',
+    });
+    data = await response.json();
+    if (!response.ok) status = response.status;
+  } catch {
+    status = 503;
+    data = { error: 'HUB_UNAVAILABLE', message: '无法连接 Agent Hub 内部接口' };
+  }
+  return {
+    content: [{ type: 'text', text: JSON.stringify(status ? { ...data, status } : data) }],
+    ...(status ? { isError: true } : {}),
+  };
+}
+
+async function handle(line) {
+  let request;
+  try { request = JSON.parse(line); } catch { return error(null, -32700, 'Parse error'); }
+  if (request?.jsonrpc !== '2.0' || typeof request.method !== 'string') {
+    return error(request?.id ?? null, -32600, 'Invalid request');
+  }
+  if (!Object.hasOwn(request, 'id')) return;
+  const { id, method, params } = request;
+  let result;
+  switch (method) {
+    case 'initialize':
+      result = {
+        protocolVersion: protocolVersions.includes(params?.protocolVersion) ? params.protocolVersion : protocolVersions[0],
+        capabilities: { tools: {} },
+        serverInfo: { name: 'agent_hub', version: '0.2.0' },
+        instructions,
+      };
+      break;
+    case 'ping':
+      result = {};
+      break;
+    case 'tools/list':
+      result = { tools };
+      break;
+    case 'tools/call':
+      if (!tools.some(tool => tool.name === params?.name)) return error(id, -32602, 'Unknown tool');
+      result = await call(params.name, params.arguments ?? {});
+      break;
+    default:
+      return error(id, -32601, 'Method not found');
+  }
+  respond(id, { result });
+}
+
+for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+  if (line.trim()) await handle(line);
+}

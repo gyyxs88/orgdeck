@@ -1,0 +1,13 @@
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000003"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll call the ping tool once."}}
+{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"phase1","tool":"phase1_ping","arguments":{},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"phase1","tool":"phase1_ping","arguments":{},"result":{"content":[{"type":"text","text":"PHASE1-TOOL-OK"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"READY"}}
+{"type":"turn.completed","usage":{"input_tokens":53830,"cached_input_tokens":40960,"cache_write_input_tokens":0,"output_tokens":84,"reasoning_output_tokens":0}}
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000004"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `hub-phase1-invalid-model` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+{"type":"turn.started"}
+{"type":"error","message":"The 'hub-phase1-invalid-model' model is not supported when using Codex with a ChatGPT account."}
+{"type":"turn.failed","error":{"message":"The 'hub-phase1-invalid-model' model is not supported when using Codex with a ChatGPT account."}}
+{"type":"turn.completed","usage":{"input_tokens":63195,"cached_input_tokens":55680,"cache_write_input_tokens":0,"output_tokens":526,"reasoning_output_tokens":335}}

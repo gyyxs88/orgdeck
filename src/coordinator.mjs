@@ -1,0 +1,192 @@
+import { HubError } from './hub-error.mjs';
+
+const listFields = [
+  'id', 'name', 'role', 'engine', 'cwd', 'model', 'effort', 'permission_mode', 'status',
+  'auto_report_to', 'parent_agent_id', 'last_error', 'session_turns', 'session_input_tokens', 'handoff_updated_at',
+];
+const subordinate = (caller, target) => target.role === 'worker' && target.parent_agent_id === caller.id;
+const canManageSchedules = (caller, target) => target.id === caller.id ||
+  (caller.role === 'gm' ? target.role !== 'gm' : subordinate(caller, target));
+const summarize = (text, limit = 1000) => text?.length > limit ? text.slice(0, limit) + '…' : text ?? null;
+
+function forbidden() {
+  throw new HubError(403, 'FORBIDDEN', '当前角色没有此操作的权限');
+}
+
+export class HubCoordinator {
+  constructor(db, scheduler, {
+    maxChainDepth = Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 6), onChainDepthExceeded,
+  } = {}) {
+    if (!Number.isSafeInteger(maxChainDepth) || maxChainDepth < 0) {
+      throw new RangeError('AGENT_HUB_MAX_CHAIN_DEPTH 必须是非负整数');
+    }
+    this.db = db;
+    this.scheduler = scheduler;
+    this.maxChainDepth = maxChainDepth;
+    this.onChainDepthExceeded = onChainDepthExceeded;
+    this.unsubscribe = scheduler.onRunFinished(run => this.report(run), { includeStopAll: false });
+  }
+
+  caller(callerId, runId) {
+    const agent = this.db.getAgent(callerId);
+    const active = this.scheduler.activeRuns.get(callerId);
+    if (!agent || agent.archived || (agent.role !== 'gm' && agent.role !== 'manager') ||
+        !active || active.stopping || (runId !== 'active' && active.run.id !== runId)) forbidden();
+    return { agent, run: active.run };
+  }
+
+  list(caller, includeArchived) {
+    return this.db.listAgents(includeArchived)
+      .filter(agent => caller.role === 'gm' || agent.id === caller.id || subordinate(caller, agent))
+      .map(agent => Object.fromEntries(listFields.map(key => [key, agent[key]])));
+  }
+
+  create(caller, fields) {
+    if (fields.role !== 'worker' && (caller.role !== 'gm' || fields.role !== 'manager')) forbidden();
+    if (fields.parent_agent_id === undefined) fields.parent_agent_id = caller.id;
+    this.checkParentTarget(caller, fields.parent_agent_id);
+    this.validateParent(fields.role, fields.parent_agent_id);
+    if (fields.auto_report_to === undefined) fields.auto_report_to = fields.parent_agent_id ?? caller.id;
+    this.checkReportTarget(caller, fields.auto_report_to);
+    return this.db.createAgent(fields);
+  }
+
+  checkParentTarget(caller, parentId) {
+    if (caller.role === 'manager' && parentId !== undefined && parentId !== caller.id) forbidden();
+  }
+
+  validateParent(role, parentId, selfId = null) {
+    if (parentId == null) return;
+    if (parentId === selfId) throw new HubError(400, 'INVALID_PARENT', '不能将自己设为直属上级');
+    if (role === 'gm') throw new HubError(400, 'INVALID_PARENT', '总经理不能设置直属上级');
+    const parent = this.db.getAgent(parentId);
+    if (!parent) throw new HubError(400, 'INVALID_PARENT', '指定的直属上级不存在');
+    if (role === 'manager' && parent.role !== 'gm') {
+      throw new HubError(400, 'INVALID_PARENT', '项目主管的直属上级只能是总经理');
+    }
+    if (role === 'worker' && parent.role !== 'manager' && parent.role !== 'gm') {
+      throw new HubError(400, 'INVALID_PARENT', '员工的直属上级只能是项目主管或总经理');
+    }
+  }
+
+  checkReportTarget(caller, id) {
+    if (id == null || caller.role === 'gm' || id === caller.id) return;
+    const target = this.db.getAgent(id);
+    if (!target || !subordinate(caller, target)) forbidden();
+  }
+
+  validateReportTarget(id, selfId = null) {
+    if (id == null) return;
+    if (id === selfId || !this.db.getAgent(id)) {
+      throw new HubError(400, 'INVALID_INPUT', '汇报对象必须是其他已存在的角色');
+    }
+  }
+
+  target(caller, id, action) {
+    const target = this.db.getAgent(id);
+    if (!target) throw new HubError(404, 'NOT_FOUND', '角色不存在');
+    if (action === 'read_agent' && target.id === caller.id) return target;
+    const changesAgent = action === 'update_agent' || action === 'delete_agent';
+    const allowed = caller.role === 'gm'
+      ? target.id !== caller.id && (!changesAgent || target.role !== 'gm')
+      : subordinate(caller, target);
+    if (!allowed) forbidden();
+    return target;
+  }
+
+  scheduleTarget(caller, agentId) {
+    const target = this.db.getAgent(agentId);
+    if (!target) throw new HubError(404, 'NOT_FOUND', '角色不存在');
+    if (!canManageSchedules(caller, target)) forbidden();
+    return target;
+  }
+
+  listSchedules(caller, agentId) {
+    if (agentId !== undefined) {
+      this.scheduleTarget(caller, agentId);
+      return this.db.listSchedules(agentId);
+    }
+    const allowedIds = new Set(this.db.listAgents(true)
+      .filter(agent => canManageSchedules(caller, agent)).map(agent => agent.id));
+    return this.db.listSchedules().filter(schedule => allowedIds.has(schedule.agent_id));
+  }
+
+  read(target, limit) {
+    const recentRuns = this.db.recentRuns(target.id, limit).map(run => ({
+      runId: run.id, source: run.source, status: run.status, prompt: summarize(run.prompt),
+      final_text: summarize(run.final_text), error_message: summarize(run.error_message), log_path: run.log_path,
+    }));
+    return { agent: target, recentRuns };
+  }
+
+  send(caller, parent, target, { prompt, queue, idempotencyKey, sessionMode }) {
+    const { run, duplicate } = this.scheduler.sendTask(target.id, prompt, {
+      ...this.#dispatchOptions(caller, parent), queue, sessionMode,
+      idempotencyKey: idempotencyKey === undefined ? undefined : 'mcp:' + caller.id + ':' + idempotencyKey,
+    });
+    return { runId: run.id, status: run.status, duplicate };
+  }
+
+  retry(caller, parent, run, queue) {
+    this.target(caller, run.agent_id, 'send_task');
+    const retried = this.scheduler.retryRun(run.id, queue, this.#dispatchOptions(caller, parent));
+    return { runId: retried.id, status: retried.status };
+  }
+
+  #dispatchOptions(caller, parent) {
+    const chainDepth = parent.chain_depth + 1;
+    if (chainDepth > this.maxChainDepth) {
+      const message = this.depthMessage(chainDepth);
+      this.onChainDepthExceeded?.(parent, message);
+      throw new HubError(409, 'CHAIN_DEPTH_EXCEEDED', message);
+    }
+    return { source: caller.role, parentRunId: parent.id, chainDepth };
+  }
+
+  depthMessage(depth) {
+    return '自动调度链深度 ' + depth + ' 超过上限 ' + this.maxChainDepth + '，请人工介入。';
+  }
+
+  reject(runId, reason, { byAgent } = {}) {
+    const reviewer = byAgent ? '上级「' + byAgent.name + '」' : '人工';
+    reason ??= reviewer + '驳回';
+    return this.scheduler.rejectRun(runId, reason, run => {
+      const parent = run.parent_run_id && this.db.getRun(run.parent_run_id);
+      const sender = parent && this.db.getAgent(parent.agent_id);
+      const chainDepth = run.chain_depth + 1;
+      if (!sender || sender.archived || chainDepth > this.maxChainDepth) return;
+      const target = this.db.getAgent(run.agent_id);
+      return {
+        agentId: sender.id,
+        prompt: '派发给 ' + target.name + ' 的任务被' + reviewer + '驳回（原因：' + reason + '），请调整方案或等待指示。',
+        options: { source: 'callback', queue: true, idempotencyKey: 'reject:' + run.id, parentRunId: run.id, chainDepth },
+      };
+    });
+  }
+
+  report(run) {
+    if (run.source === 'approval' || run.source === 'handoff') return;
+    const agent = this.db.getAgent(run.agent_id);
+    if (!agent?.auto_report_to || agent.auto_report_to === agent.id) return;
+    const target = this.db.getAgent(agent.auto_report_to);
+    if (!target || target.archived) return;
+
+    const idempotencyKey = 'callback:' + run.id;
+    if (this.db.findRunByKey(idempotencyKey)) return;
+    const chainDepth = run.chain_depth + 1;
+    if (chainDepth > this.maxChainDepth) {
+      const message = this.depthMessage(chainDepth);
+      this.scheduler.warnRun(run, 'CHAIN_DEPTH_EXCEEDED', message);
+      this.onChainDepthExceeded?.(run, message);
+      return;
+    }
+    const report = JSON.stringify({
+      agent_name: agent.name, agent_id: agent.id, cwd: agent.cwd, engine: agent.engine,
+      run_id: run.id, status: run.status, final_text: summarize(run.final_text, 3000),
+      error_message: summarize(run.error_message), log_path: run.log_path,
+    }, null, 2);
+    this.scheduler.sendTask(target.id, '收到下属轮次的自动汇报，请验收或决定后续安排。\n' + report, {
+      source: 'callback', queue: true, idempotencyKey, parentRunId: run.id, chainDepth,
+    });
+  }
+}

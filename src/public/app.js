@@ -1,0 +1,2525 @@
+import { FlowCanvas, formatElapsed, formatTokens } from './canvas.js';
+import { renderMarkdown } from './markdown.js';
+
+const $ = id => document.getElementById(id);
+const fields = ['model', 'effort', 'service_tier', 'permission_mode'];
+const defaultEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const maxImageSize = 15 * 1024 * 1024;
+const roleNames = { gm: '总经理', manager: '项目主管', worker: '员工' };
+const roleShort = { gm: '总', manager: '管', worker: '工' };
+const agentStates = { idle: '空闲', running: '运行中', stopping: '停止中', error: '异常' };
+const runStates = {
+  queued: '排队中', running: '运行中', completed: '已完成', failed: '失败', stopped: '已停止',
+  pending_approval: '待审批', rejected: '已驳回',
+};
+const runSources = { user: '人工', gm: '总经理派发', manager: '主管派发', callback: '自动汇报', cron: '定时任务', approval: '逐级审批', handoff: '压缩换班', system: '系统' };
+const sessionModeLabels = { ephemeral: '独立临时', fresh: '全新会话', handoff: '换班交接', continue: '沿用会话' };
+
+let allAgents = [];
+let agents = [];
+let activeChatId = null;
+let listing = 0;
+let historyVersion = 0;
+let historyFrame;
+let runs = new Map();
+let events = new Map();
+let editing;
+let sending = false;
+let pendingMessage;
+let engineOptions = {};
+let sshHosts = [];
+let draftImages = [];
+let activityTab = 'all';
+let activityItems = [];
+let approvalItems = [];
+let interactionItems = [];
+let scheduleItems = [];
+let editingScheduleId = null;
+let platformSettings = null;
+let platformRuntime = null;
+let engineVersions = [];
+let upgradeLogs = new Map();
+let settingsTab = 'engines';
+let activeDirInput = null;
+let activityVersion = 0;
+let settingsFormDirty = false;
+let historyDeferred = false;
+const draftApprovalReasons = new Map();
+const draftInteractionValues = new Map();
+
+const interactionLabels = {
+  command_approval: '命令执行审批',
+  file_approval: '文件修改审批',
+  permissions_approval: '权限提升申请',
+  mcp_elicitation: '外部连接器 / MCP 确认',
+  user_input: 'Agent 提问待回复',
+  acp_permission: 'Agy 工具权限审批',
+};
+
+let dialogEngine;
+let dialogDrafts;
+let dialogExtra;
+let directoryVersion = 0;
+let directoryListing;
+let nativeRequest;
+
+async function api(path, method = 'GET', body, signal) {
+  const res = await fetch('/api' + path, {
+    method, signal,
+    ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  });
+  if (res.status === 204) return;
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.message);
+  return data;
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function report(error, area = 'notice', tone = 'error') {
+  const box = $(area);
+  if (!box) return;
+  box.textContent = error?.message ?? '';
+  box.dataset.tone = tone;
+}
+
+function notifyGlobal(message, tone = 'error') {
+  const toast = $('global-notice');
+  toast.textContent = message;
+  toast.dataset.tone = tone;
+  clearTimeout(notifyGlobal.timer);
+  try {
+    if (toast.matches(':popover-open')) toast.hidePopover?.();
+    if (message) toast.showPopover?.();
+  } catch { /* ignore if popover API unavailable */ }
+  notifyGlobal.timer = setTimeout(() => {
+    toast.textContent = '';
+    try { if (toast.matches(':popover-open')) toast.hidePopover?.(); } catch { /* ignore */ }
+  }, 5500);
+}
+
+function captureFocusState(container) {
+  const active = document.activeElement;
+  if (!active || !container.contains(active) || !active.dataset?.draftKey) return null;
+  return {
+    key: active.dataset.draftKey,
+    start: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+    end: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+  };
+}
+
+function restoreFocusState(container, state) {
+  if (!state?.key) return;
+  const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(state.key) : state.key.replace(/"/g, '\\"');
+  const next = container.querySelector(`[data-draft-key="${escaped}"]`);
+  if (!next) return;
+  next.focus({ preventScroll: true });
+  if (state.start !== null && state.end !== null && typeof next.setSelectionRange === 'function') {
+    try { next.setSelectionRange(state.start, state.end); } catch { /* ignore */ }
+  }
+}
+
+function bindDraftInput(input, draftMap, key, defaultValue = '') {
+  input.dataset.draftKey = key;
+  input.value = draftMap.has(key) ? draftMap.get(key) : defaultValue;
+  input.addEventListener('input', () => draftMap.set(key, input.value));
+}
+
+function clearInteractionDrafts(interactionId) {
+  const prefix = interactionId + ':';
+  for (const key of draftInteractionValues.keys()) {
+    if (key.startsWith(prefix)) draftInteractionValues.delete(key);
+  }
+}
+
+function parseTrail(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
+}
+
+function buildEscalationTrail(trail) {
+  if (!trail?.length) return null;
+  const box = el('div', 'escalation-trail');
+  box.append(el('div', 'escalation-trail-title', '逐级审批意见链'));
+  for (const step of trail) {
+    const row = el('div', 'escalation-step');
+    const who = step.from_name || roleNames[step.from_role] || '上级';
+    row.append(el('strong', '', '↳ ' + who + '：'));
+    if (step.auto) row.append(el('span', 'escalation-auto-tag', '自动升级'));
+    row.append(el('span', '', step.note || step.reason || '已向上升级'));
+    box.append(row);
+  }
+  return box;
+}
+
+function buildImageThumbs(ids) {
+  const imgRow = el('div', 'images sent-images');
+  ids.forEach((id, index) => {
+    const url = '/api/uploads/' + encodeURIComponent(id);
+    const btn = el('button', 'thumb-btn');
+    btn.type = 'button';
+    btn.title = '点击查看大图';
+    btn.onclick = () => openLightbox(url);
+    const img = el('img');
+    img.src = url;
+    img.alt = '附图 ' + (index + 1);
+    btn.append(img);
+    imgRow.append(btn);
+  });
+  return imgRow;
+}
+
+function currentAgent() {
+  return allAgents.find(a => a.id === activeChatId);
+}
+
+/* ---------- Flow Canvas Instance ---------- */
+const canvas = new FlowCanvas($('canvas-viewport'), {
+  onOpenChat: agentId => openChatModal(agentId),
+  onEditAgent: agent => showDialog(agent),
+  onAddSubordinate: parent => showDialog(null, parent),
+  onOpenApprovals: () => openActivityDrawer('approvals'),
+  onOpenSchedules: () => openActivityDrawer('schedules'),
+  onReparent: async (child, boss) => {
+    const syncReport = Boolean(child.auto_report_to && child.auto_report_to === child.parent_agent_id);
+    const patch = { parent_agent_id: boss.id, ...(syncReport ? { auto_report_to: boss.id } : {}) };
+    try {
+      await api('/agents/' + child.id, 'PATCH', patch);
+      await loadAgents();
+      canvas.triggerSignal(boss.id, child.id, 'dispatch');
+      notifyGlobal(`已将「${child.name}」改挂到「${boss.name}」${syncReport ? '（并同步自动汇报对象）' : ''}`, 'success');
+    } catch (error) {
+      notifyGlobal(error.message);
+    }
+  },
+  onStopAgent: async agent => {
+    try { await api('/agents/' + agent.id + '/stop', 'POST'); }
+    catch (error) { notifyGlobal(error.message); }
+  },
+});
+
+$('zoom-in').onclick = () => canvas.zoomBy(1.18);
+$('zoom-out').onclick = () => canvas.zoomBy(1 / 1.18);
+$('fit-view').onclick = () => canvas.fitView(true);
+$('auto-layout').onclick = () => canvas.autoLayout();
+
+/* ---------- Engine Options & Smart Agy Effort Coupling ---------- */
+function bundledAgyEffort(engine, model) {
+  if (engine !== 'agy' || typeof model !== 'string') return null;
+  const match = model.trim().match(/-(low|medium|high|xhigh|max)$/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function setChoices(select, options, value = '', empty = '默认') {
+  select.replaceChildren(new Option(empty, ''));
+  for (const { id, label } of options) select.add(new Option(label, id));
+  if (value && !options.some(option => option.id === value)) select.add(new Option(value, value));
+  select.value = value;
+}
+
+function renderSettings(control, engine, values, force = true, isChatBar = false) {
+  const options = engineOptions[engine];
+  const { model, effort, service_tier, permission_mode } = values;
+  const canEdit = key => force || document.activeElement !== control(key);
+
+  if (canEdit('model')) setChoices(control('model'), options?.models ?? [], model ?? '');
+
+  const activeModel = canEdit('model') ? (model ?? '') : control('model').value;
+  const bundledEffort = bundledAgyEffort(engine, activeModel);
+  const effortSelect = control('effort');
+  effortSelect.disabled = Boolean(bundledEffort);
+  if (isChatBar) $('effort-wrap').classList.toggle('disabled-item', Boolean(bundledEffort));
+
+  if (bundledEffort) {
+    setChoices(effortSelect, [], '', '随模型 (' + bundledEffort + ')');
+  } else if (canEdit('effort')) {
+    const efforts = options?.efforts ?? defaultEfforts;
+    setChoices(effortSelect, efforts.map(id => ({ id, label: id })), effort ?? '');
+  }
+
+  const supportsTier = options?.supportsServiceTier ?? (engine === 'codex');
+  const speed = control('service_tier');
+  speed.disabled = !supportsTier;
+  if (isChatBar) $('speed-wrap').classList.toggle('disabled-item', !supportsTier);
+
+  if (!supportsTier) {
+    setChoices(speed, [], '', '仅 Codex 支持');
+  } else if (canEdit('service_tier')) {
+    const tiers = options?.serviceTiers ?? [{ id: 'fast', label: 'fast' }, { id: 'ultrafast', label: 'ultrafast' }];
+    setChoices(speed, tiers, tiers.some(tier => tier.id === service_tier) ? service_tier : '');
+  }
+
+  if (canEdit('permission_mode')) control('permission_mode').value = permission_mode ?? 'workspace';
+}
+
+async function loadEngineOptions(refresh = false) {
+  const button = $('refresh-models');
+  button.disabled = true;
+  button.classList.add('spinning');
+  try {
+    engineOptions = await api('/engines/options' + (refresh ? '?refresh=1' : ''));
+    if (currentAgent() && $('chat-dialog').open) renderSettings($, currentAgent().engine, currentAgent(), true, true);
+    if ($('agent-dialog').open) {
+      const form = $('agent-form');
+      renderSettings(key => form.elements[key], form.elements.engine.value, dialogValues(form));
+    }
+  } finally {
+    button.disabled = false;
+    button.classList.remove('spinning');
+  }
+}
+
+/* ---------- Agents & HUD Rendering ---------- */
+function renderOverview() {
+  const total = agents.length;
+  const running = allAgents.filter(a => ['running', 'stopping'].includes(a.status)).length;
+  const queued = allAgents.reduce((sum, a) => sum + (a.queued_runs ?? 0), 0);
+  const errors = allAgents.filter(a => a.status === 'error' && !a.archived).length;
+  const pending = allAgents.reduce((sum, a) => sum + (a.pending_approvals ?? 0) + (a.pending_interactions ?? 0), 0);
+  const activeSchedules = allAgents.reduce((sum, a) => sum + (a.active_schedules ?? 0), 0);
+  const totalTok = allAgents.reduce((sum, a) => sum + (a.total_tokens ?? 0), 0);
+  const inputTok = allAgents.reduce((sum, a) => sum + (a.input_tokens ?? 0), 0);
+  const outputTok = allAgents.reduce((sum, a) => sum + (a.output_tokens ?? 0), 0);
+  const box = $('overview');
+
+  const totalPill = el('span', 'hud-stat');
+  totalPill.append(el('span', '', '节点'), el('strong', '', String(total)));
+
+  const runPill = el('span', 'hud-stat' + (running ? ' is-running' : ''));
+  runPill.append(el('span', '', '运行中'), el('strong', '', String(running)));
+
+  const errPill = el('span', 'hud-stat' + (errors ? ' is-error' : ''));
+  errPill.append(el('span', '', '异常'), el('strong', '', String(errors)));
+
+  const items = [totalPill, runPill];
+  if (queued > 0) {
+    const qPill = el('span', 'hud-stat is-queued');
+    qPill.append(el('span', '', '排队'), el('strong', '', String(queued)));
+    items.push(qPill);
+  }
+  items.push(errPill);
+  if (totalTok > 0) {
+    const tokPill = el('span', 'hud-stat is-tokens');
+    tokPill.title = `全公司累计 Token：${totalTok.toLocaleString()}（输入 ${inputTok.toLocaleString()} / 输出 ${outputTok.toLocaleString()}）`;
+    tokPill.append(el('span', '', 'Token'), el('strong', '', formatTokens(totalTok)));
+    items.push(tokPill);
+  }
+  if (pending > 0) {
+    const apprPill = el('button', 'hud-stat is-approval');
+    apprPill.type = 'button';
+    apprPill.append(el('span', '', '待审批'), el('strong', '', String(pending)));
+    apprPill.onclick = () => openActivityDrawer('approvals');
+    items.push(apprPill);
+  }
+  box.replaceChildren(...items);
+  syncTimerLoop(running > 0);
+
+  const stopAllBtn = $('stop-all');
+  const activeTotal = running + queued;
+  stopAllBtn.disabled = activeTotal === 0;
+  stopAllBtn.classList.toggle('is-armed', activeTotal > 0);
+  stopAllBtn.title = activeTotal > 0
+    ? `一键急停（当前 ${running} 个运行中，${queued} 个排队中）`
+    : '当前没有运行中或排队中的任务';
+
+  const navBadge = $('activity-badge');
+  navBadge.hidden = pending === 0;
+  navBadge.textContent = String(pending);
+  const tabCount = $('drawer-approval-count');
+  tabCount.hidden = pending === 0;
+  tabCount.textContent = String(pending);
+
+  const schedBadge = $('schedule-badge');
+  schedBadge.hidden = activeSchedules === 0;
+  schedBadge.textContent = String(activeSchedules);
+  const schedTabCount = $('drawer-schedule-count');
+  schedTabCount.hidden = activeSchedules === 0;
+  schedTabCount.textContent = String(activeSchedules);
+}
+
+async function loadAgents() {
+  const version = ++listing;
+  const [result, interactions] = await Promise.all([
+    api('/agents?includeArchived=1'),
+    api('/interactions').catch(() => []),
+  ]);
+  if (version !== listing) return;
+  allAgents = result;
+  interactionItems = Array.isArray(interactions) ? interactions : [];
+  agents = $('show-archived').checked ? allAgents : allAgents.filter(a => !a.archived);
+  renderOverview();
+  canvas.setAgents(agents);
+  if (activeChatId && $('chat-dialog').open) {
+    if (!currentAgent()) closeChatModal();
+    else {
+      renderChatHeader(false);
+      scheduleHistory();
+    }
+  }
+}
+
+/* ---------- Chat Modal ---------- */
+function openChatModal(agentId) {
+  if (activeChatId !== agentId) {
+    $('prompt').value = '';
+    autoResizePrompt();
+    removeDraftImages(draftImages);
+    runs = new Map();
+    events = new Map();
+  }
+  activeChatId = agentId;
+  report();
+  renderChatHeader(true);
+  renderHistory();
+  if (!$('chat-dialog').open) $('chat-dialog').showModal();
+  loadHistory().catch(report);
+}
+
+function closeChatModal() {
+  if ($('chat-dialog').open) $('chat-dialog').close();
+}
+
+$('close-chat').onclick = closeChatModal;
+$('chat-dialog').addEventListener('click', event => {
+  if (event.target === $('chat-dialog')) closeChatModal();
+});
+
+function renderChatHeader(force = false) {
+  const agent = currentAgent();
+  if (!agent) return;
+  $('agent-name').textContent = agent.name;
+  $('agent-directory').textContent = agent.cwd;
+
+  const avatar = $('agent-avatar');
+  avatar.dataset.role = agent.role;
+  avatar.textContent = roleShort[agent.role] ?? '角';
+
+  const roleBadge = $('agent-role-badge');
+  roleBadge.textContent = roleNames[agent.role] ?? agent.role;
+  roleBadge.dataset.role = agent.role;
+
+  const engBadge = $('agent-engine-badge');
+  engBadge.textContent = agent.engine;
+  engBadge.dataset.engine = agent.engine;
+
+  const statusPill = $('agent-status-pill');
+  const busy = agent.status === 'running' || agent.status === 'stopping';
+  const baseStatus = agentStates[agent.status] ?? agent.status;
+  statusPill.textContent = (busy && agent.active_started_at) ? baseStatus + ' · ' + formatElapsed(agent.active_started_at) : baseStatus;
+  statusPill.dataset.state = agent.status;
+  $('stop').hidden = !busy;
+  $('stop').disabled = agent.status === 'stopping';
+  const canSteer = Boolean(agent.can_steer && !agent.archived);
+  const steerActive = canSteer && !$('queue').checked;
+  $('steer').hidden = !steerActive;
+  $('steer').disabled = sending;
+  $('send').hidden = steerActive;
+  $('send').disabled = sending || Boolean(agent.archived);
+  $('prompt').placeholder = canSteer
+    ? 'Codex 运行中 · 输入补充指令按 Ctrl+Enter 实时插话纠偏，或勾选「忙时排队」排入下一轮…'
+    : '输入指令或消息… 支持 Ctrl+V 粘贴截图、拖拽图片';
+
+  $('session-id').textContent = agent.session_id || '尚未建立';
+  $('session-id').title = agent.session_id || '';
+  $('copy-session').disabled = !agent.session_id;
+  $('handoff-session').disabled = !agent.session_id || busy || Boolean(agent.archived);
+  $('reset-session').disabled = !agent.session_id || busy;
+
+  const healthEl = $('session-health');
+  const turns = agent.session_turns ?? 0;
+  const inTok = agent.session_input_tokens ?? 0;
+  if (agent.session_id && (turns > 0 || inTok > 0)) {
+    const maxTok = platformSettings?.auto_handoff_tokens ?? 100000;
+    const maxTurns = platformSettings?.auto_handoff_turns ?? 20;
+    const tokRatio = maxTok > 0 ? inTok / maxTok : 0;
+    const turnRatio = maxTurns > 0 ? turns / maxTurns : 0;
+    const ratio = Math.max(tokRatio, turnRatio);
+    healthEl.hidden = false;
+    healthEl.dataset.level = ratio >= 1 ? 'high' : ratio >= 0.7 ? 'warn' : 'ok';
+    healthEl.textContent = (inTok > 0 ? formatTokens(inTok) + ' · ' : '') + turns + '轮';
+    healthEl.title = `当前会话上下文水位：最近输入 ${inTok.toLocaleString()} tok，已运行 ${turns} 轮` +
+      (maxTok > 0 || maxTurns > 0 ? `（自动换班阈值：${maxTok > 0 ? formatTokens(maxTok) + ' tok' : '不限'} / ${maxTurns > 0 ? maxTurns + '轮' : '不限'}）` : '');
+  } else {
+    healthEl.hidden = true;
+  }
+
+  const viewHandoff = $('view-handoff');
+  viewHandoff.classList.toggle('has-handoff', Boolean(agent.handoff_summary));
+  viewHandoff.textContent = agent.handoff_pending ? '交接单·待注入' : '交接单';
+  viewHandoff.title = agent.handoff_summary
+    ? '点击查看或编辑工作交接单' + (agent.handoff_pending ? '（下一轮新会话将自动注入）' : '')
+    : '点击查看或手动编写工作交接单';
+
+  renderSettings($, agent.engine, agent, force, true);
+}
+
+/* ---------- History & Live Stream ---------- */
+function remember(event) {
+  if (!events.has(event.run_id)) events.set(event.run_id, new Map());
+  events.get(event.run_id).set(event.id, event);
+}
+
+async function loadHistory() {
+  const agentId = activeChatId;
+  if (!agentId) return;
+  const version = ++historyVersion;
+  const rows = await api('/agents/' + agentId + '/runs');
+  if (activeChatId !== agentId || version !== historyVersion) return;
+  const snapshot = new Map(rows.map(run => [run.id, run]));
+  for (const [id, run] of runs) if (!snapshot.has(id)) snapshot.set(id, run);
+  runs = snapshot;
+  scheduleHistory();
+  const history = await Promise.all(rows.map(run => api('/runs/' + run.id + '/events')));
+  if (activeChatId !== agentId || version !== historyVersion) return;
+  for (const event of history.flat()) remember(event);
+  scheduleHistory();
+}
+
+function scheduleHistory() {
+  if (historyFrame) return;
+  historyFrame = requestAnimationFrame(() => {
+    historyFrame = undefined;
+    renderHistory();
+  });
+}
+
+function openLightbox(url) {
+  $('lightbox-img').src = url;
+  $('lightbox-dialog').showModal();
+}
+
+function formatTrace(payload) {
+  if (payload.text) return payload.text;
+  if (payload.tokens) return payload.tokens + ' tokens';
+  return JSON.stringify(payload, null, 2);
+}
+
+function renderEmptyState() {
+  const wrap = el('div', 'empty-state');
+  const iconWrap = el('div', 'empty-icon');
+  iconWrap.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
+  const agent = currentAgent();
+  wrap.append(
+    iconWrap,
+    el('h3', '', agent ? '向 ' + agent.name + ' 下达指令' : '暂无对话'),
+    el('p', '', '输入文字或粘贴/拖拽截图，按 Ctrl+Enter 发送。派发任务后可随时关闭窗口，在无限画布上实时观看各节点流光协同。')
+  );
+  return wrap;
+}
+
+function hasActiveSelectionIn(container) {
+  const sel = window.getSelection?.();
+  if (!sel || sel.isCollapsed || !sel.anchorNode) return false;
+  return container.contains(sel.anchorNode);
+}
+
+function flushDeferredHistory() {
+  if (!historyDeferred) return;
+  const history = $('history');
+  if (history && hasActiveSelectionIn(history)) return;
+  historyDeferred = false;
+  scheduleHistory();
+}
+
+document.addEventListener('selectionchange', flushDeferredHistory);
+document.addEventListener('mouseup', flushDeferredHistory);
+
+function renderHistory() {
+  const history = $('history');
+  if (hasActiveSelectionIn(history)) {
+    historyDeferred = true;
+    return;
+  }
+  historyDeferred = false;
+  const focusState = captureFocusState(history);
+  const openKeys = new Set([...history.querySelectorAll('details[open]')].map(d => d.dataset.key));
+  const follow = history.scrollHeight - history.scrollTop - history.clientHeight < 64;
+  const scrollPos = history.scrollTop;
+  const turns = [];
+
+  for (const run of runs.values()) {
+    const records = [...(events.get(run.id)?.values() ?? [])].sort((a, b) => a.seq - b.seq);
+    const status = records.filter(e => e.type === 'status').at(-1)?.payload.status ?? run.status;
+    const final = records.find(e => e.type === 'final')?.payload.text ?? run.final_text;
+    const parts = new Map();
+    const traceNodes = [];
+    const thoughtBlocks = new Map();
+    const steerNodes = [];
+    const failures = new Set();
+
+    for (const event of records) {
+      const payload = event.payload;
+      if (event.type === 'text') {
+        if (payload.itemId) {
+          const prev = parts.get(payload.itemId) ?? '';
+          parts.set(payload.itemId, payload.delta ? prev + (payload.text ?? '') : (payload.text ?? ''));
+        } else {
+          parts.set('delta', (parts.get('delta') ?? '') + (payload.text ?? ''));
+        }
+      } else if (event.type === 'steer') {
+        const bubble = el('div', 'steer-bubble');
+        bubble.append(el('span', 'steer-tag', '⚡ 运行中插话纠偏'));
+        if (payload.text) bubble.append(el('div', 'steer-text', payload.text));
+        if (Array.isArray(payload.attachments) && payload.attachments.length) {
+          bubble.append(buildImageThumbs(payload.attachments));
+        }
+        steerNodes.push(bubble);
+      } else if (event.type === 'thought' && payload.itemId && payload.delta) {
+        let block = thoughtBlocks.get(payload.itemId);
+        if (!block) {
+          const detail = el('details', 'trace-item');
+          detail.dataset.key = 'thought:' + payload.itemId;
+          detail.dataset.kind = 'thought';
+          detail.open = openKeys.has(detail.dataset.key);
+          const summary = el('summary');
+          summary.append(el('span', 'trace-tag', '思考'), el('span', 'trace-name', '实时推理过程'));
+          const pre = el('pre', '', '');
+          detail.append(summary, pre);
+          block = { detail, pre };
+          thoughtBlocks.set(payload.itemId, block);
+          traceNodes.push(detail);
+        }
+        block.pre.textContent += payload.text ?? '';
+      } else if (event.type === 'thought' || event.type === 'tool_call' || event.type === 'tool_result') {
+        const label = event.type === 'thought' ? '思考' : event.type === 'tool_call' ? '工具调用' : '工具结果';
+        const name = payload.tool_name ?? payload.tool_name_or_id ?? payload.command ?? payload.type ?? '';
+        const detail = el('details', 'trace-item');
+        detail.dataset.key = String(event.id);
+        detail.dataset.kind = event.type;
+        detail.open = openKeys.has(detail.dataset.key);
+
+        const summary = el('summary');
+        summary.append(el('span', 'trace-tag', label));
+        if (name) summary.append(el('span', 'trace-name', String(name).slice(0, 90)));
+        else if (payload.tokens) summary.append(el('span', 'trace-name', payload.tokens + ' tokens'));
+        detail.append(summary, el('pre', '', formatTrace(payload)));
+        traceNodes.push(detail);
+      } else if (event.type === 'error' && payload.message) {
+        failures.add(payload.message);
+      }
+    }
+
+    const article = el('article', 'turn');
+    const userBlock = el('div', 'turn-user-block');
+    const meta = el('div', 'turn-meta');
+    const srcBadge = el('span', 'source-badge', runSources[run.source] ?? run.source);
+    srcBadge.dataset.source = run.source;
+    meta.append(srcBadge);
+    if (run.session_mode && run.session_mode !== 'continue') {
+      const mTag = el('span', 'mode-tag', sessionModeLabels[run.session_mode] ?? run.session_mode);
+      mTag.dataset.mode = run.session_mode;
+      meta.append(mTag);
+    }
+    if (run.chain_depth > 0) meta.append(el('span', '', '链深 ' + run.chain_depth));
+    meta.append(el('span', '', runStates[status] ?? status));
+    if (run.started_at && run.finished_at) {
+      const ms = Date.parse(run.finished_at) - Date.parse(run.started_at);
+      if (Number.isFinite(ms) && ms >= 0) meta.append(el('span', '', formatDuration(ms)));
+    }
+    if (run.total_tokens > 0) {
+      const tokSpan = el('span', '', formatTokens(run.total_tokens) + ' tok');
+      tokSpan.title = `输入 ${(run.input_tokens ?? 0).toLocaleString()} / 输出 ${(run.output_tokens ?? 0).toLocaleString()}`;
+      meta.append(tokSpan);
+    }
+    meta.append(el('span', '', new Date(run.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })));
+    userBlock.append(meta);
+
+    if (run.prompt) userBlock.append(el('div', 'prompt-bubble', run.prompt));
+
+    const ids = JSON.parse(run.attachments_json ?? '[]');
+    if (ids.length) userBlock.append(buildImageThumbs(ids));
+    article.append(userBlock);
+
+    const assistantBlock = el('div', 'turn-assistant-block');
+    if (traceNodes.length) {
+      const traceList = el('div', 'trace-list');
+      traceList.append(...traceNodes);
+      assistantBlock.append(traceList);
+    }
+
+    if (parts.has('delta') && final?.trim().startsWith(parts.get('delta').trim())) parts.delete('delta');
+    const textParts = [...parts.values()];
+    if (final != null && textParts.at(-1)?.trim() === final.trim()) textParts.pop();
+    const combined = [...textParts, ...(final != null ? [final] : [])].filter(s => s && s.trim());
+    if (combined.length) assistantBlock.append(renderMarkdown(combined.join('\n\n')));
+    for (const steerNode of steerNodes) assistantBlock.append(steerNode);
+
+    const runInteractions = interactionItems.filter(item => item.run_id === run.id);
+    for (const item of runInteractions) assistantBlock.append(buildInteractionCard(item));
+
+    if (status === 'running' || status === 'queued') {
+      const typing = el('div', 'typing-indicator');
+      const dots = el('span', 'typing-dots');
+      dots.append(el('i'), el('i'), el('i'));
+      typing.append(dots, el('span', '', runInteractions.length
+        ? '已暂停，等待你的确认或回复…'
+        : (status === 'queued' ? '排队等待执行…' : '正在处理中…')));
+      assistantBlock.append(typing);
+    }
+
+    if (status === 'pending_approval') {
+      const trailBox = buildEscalationTrail(parseTrail(run.escalation_trail_json));
+      if (trailBox) assistantBlock.append(trailBox);
+      const bar = el('div', 'turn-action-bar');
+      const assignee = run.approval_assignee_id ? allAgents.find(a => a.id === run.approval_assignee_id) : null;
+      bar.append(el('span', '', assignee
+        ? `正由上级「${assignee.name}」审理中（你也可随时越级审批）：`
+        : '此派发任务正在等待你人工审批：'));
+      const reasonInput = el('input', 'approval-reason-input');
+      reasonInput.placeholder = '可选：填写批准备注或驳回原因';
+      bindDraftInput(reasonInput, draftApprovalReasons, 'run:' + run.id);
+      const approveBtn = el('button', 'act-btn approve', '✓ 批准执行');
+      approveBtn.type = 'button';
+      approveBtn.onclick = () => decideApproval(run.id, 'approve', reasonInput.value, [approveBtn, rejectBtn]);
+      const rejectBtn = el('button', 'act-btn reject', '✕ 驳回');
+      rejectBtn.type = 'button';
+      rejectBtn.onclick = () => decideApproval(run.id, 'reject', reasonInput.value, [approveBtn, rejectBtn]);
+      bar.append(reasonInput, approveBtn, rejectBtn);
+      assistantBlock.append(bar);
+    }
+
+    if (run.approval_reason && status === 'rejected') {
+      failures.add('已驳回：' + run.approval_reason);
+    }
+    if (run.error_message) failures.add(run.error_message);
+    for (const err of failures) assistantBlock.append(el('div', 'run-error', err));
+
+    if (['failed', 'stopped', 'rejected'].includes(status)) {
+      const retryRow = el('div', 'turn-retry-row');
+      const retryBtn = el('button', 'act-btn', '↻ 重新运行此轮');
+      retryBtn.type = 'button';
+      retryBtn.onclick = () => retryRunAction(run.id, retryBtn);
+      retryRow.append(retryBtn);
+      assistantBlock.append(retryRow);
+    }
+
+    if (assistantBlock.childNodes.length) article.append(assistantBlock);
+    turns.push(article);
+  }
+
+  history.replaceChildren(...(turns.length ? turns : [renderEmptyState()]));
+  history.scrollTop = follow ? history.scrollHeight : scrollPos;
+  restoreFocusState(history, focusState);
+}
+
+/* ---------- Optional Browser Desktop Notifications ---------- */
+const NOTIFY_KEY = 'agent_hub_desktop_notify_v1';
+let desktopNotify = localStorage.getItem(NOTIFY_KEY) === '1' && typeof Notification !== 'undefined' && Notification.permission === 'granted';
+
+function renderNotifyButton() {
+  const btn = $('desktop-notify-btn');
+  if (!btn) return;
+  btn.classList.toggle('is-on', desktopNotify);
+  btn.title = desktopNotify ? '桌面提醒已开启（点击关闭）' : '开启桌面完成/异常提醒';
+}
+
+function sendDesktopNotification(title, body, agentId) {
+  if (!desktopNotify || !document.hidden || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  try {
+    const n = new Notification(title, { body });
+    n.onclick = () => {
+      window.focus();
+      if (agentId) openChatModal(agentId);
+      n.close();
+    };
+  } catch { /* ignore */ }
+}
+
+if ($('desktop-notify-btn')) {
+  renderNotifyButton();
+  $('desktop-notify-btn').onclick = async () => {
+    if (typeof Notification === 'undefined') return notifyGlobal('当前浏览器不支持桌面通知');
+    if (desktopNotify) {
+      desktopNotify = false;
+      localStorage.setItem(NOTIFY_KEY, '0');
+      renderNotifyButton();
+      return;
+    }
+    const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+    desktopNotify = perm === 'granted';
+    localStorage.setItem(NOTIFY_KEY, desktopNotify ? '1' : '0');
+    renderNotifyButton();
+    if (!desktopNotify) notifyGlobal('浏览器未授予桌面通知权限');
+  };
+}
+
+/* ---------- SSE Real-Time Events + Canvas Signal Animation ---------- */
+const stream = new EventSource('/api/events');
+stream.onopen = () => {
+  $('connection').textContent = '实时已连';
+  $('connection').dataset.state = 'running';
+  loadAgents().then(() => { if (activeChatId && $('chat-dialog').open) return loadHistory(); }).catch(report);
+};
+stream.onerror = () => {
+  $('connection').textContent = '重连中';
+  $('connection').dataset.state = 'stopping';
+};
+stream.onmessage = ({ data }) => {
+  const event = JSON.parse(data);
+  const payload = event.payload ?? {};
+
+  if (payload.code === 'CHAIN_DEPTH_EXCEEDED') {
+    const agent = allAgents.find(a => a.id === event.agent_id);
+    const msg = (agent ? agent.name + ' · ' : '') + payload.message;
+    notifyGlobal(msg);
+    report({ message: msg });
+    sendDesktopNotification('Agent Hub · 链深熔断', msg, event.agent_id);
+  }
+
+  if (event.type === 'approval_required') {
+    if (payload.assignee_type === 'agent' && payload.assignee_agent_id) {
+      canvas.triggerSignal(payload.fromAgentId || event.agent_id, payload.assignee_agent_id, 'callback');
+      canvas.setLiveNote(event.agent_id, `派发待「${payload.assignee_name || '上级'}」审批…`);
+    } else {
+      const msg = (payload.agentName || '角色') + ' 有新派发任务等待你审批';
+      notifyGlobal(msg);
+      sendDesktopNotification('Agent Hub · 待审批任务', msg, event.agent_id);
+    }
+    loadAgents().catch(err => notifyGlobal(err.message));
+    if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
+  }
+
+  if (event.type === 'interaction_required') {
+    const label = interactionLabels[payload.kind] ?? '运行中交互确认';
+    if (payload.assignee_type === 'agent' && payload.assignee_agent_id) {
+      canvas.triggerSignal(event.agent_id, payload.assignee_agent_id, 'callback');
+      canvas.setLiveNote(event.agent_id, `已提交给「${payload.assignee_name || '上级'}」审批…`);
+    } else {
+      const msg = `${payload.agent_name || '角色'} 等待你确认：${label}`;
+      notifyGlobal(msg, 'info');
+      sendDesktopNotification('Agent Hub · ' + label, msg, event.agent_id);
+      canvas.setLiveNote(event.agent_id, '等待你确认：' + label);
+    }
+    loadAgents().catch(err => notifyGlobal(err.message));
+    if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
+  } else if (event.type === 'approval_escalated') {
+    if (payload.toHuman) {
+      const from = payload.fromAgentName || '上级';
+      const who = payload.agentName || '下属';
+      const msg = `${from} 将「${who}」的审批升级给你${payload.note ? '：' + payload.note.slice(0, 60) : ''}`;
+      notifyGlobal(msg, 'info');
+      sendDesktopNotification('Agent Hub · 审批已升级至人工', msg, payload.agentId || event.agent_id);
+      canvas.setLiveNote(payload.agentId || event.agent_id, '已升级，等待你最终拍板…');
+    } else if (payload.toAgentId) {
+      canvas.triggerSignal(payload.fromAgentId || event.agent_id, payload.toAgentId, 'callback');
+      canvas.setLiveNote(payload.agentId || event.agent_id, `审批已升级给「${payload.toAgentName || '上级'}」…`);
+    }
+    loadAgents().catch(err => notifyGlobal(err.message));
+    if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
+    if (activeChatId && $('chat-dialog').open && (activeChatId === event.agent_id || activeChatId === payload.agentId)) {
+      loadHistory().catch(() => {});
+    }
+  } else if (event.type === 'interaction_resolved') {
+    if (payload.interactionId) clearInteractionDrafts(payload.interactionId);
+    canvas.setLiveNote(event.agent_id, '继续执行中…');
+    loadAgents().catch(err => notifyGlobal(err.message));
+    if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
+  } else if (event.type === 'steer_ready') {
+    const target = allAgents.find(a => a.id === event.agent_id);
+    if (target) target.can_steer = true;
+    if (event.agent_id === activeChatId && $('chat-dialog').open) renderChatHeader(false);
+  } else if (event.type === 'steer') {
+    canvas.setLiveNote(event.agent_id, '收到插话纠偏，调整执行中…');
+  }
+
+  // Update live node activity indicator on the canvas
+  if (event.type === 'tool_call') {
+    const tool = payload.tool_name ?? payload.tool_name_or_id ?? payload.type ?? '工具';
+    canvas.setLiveNote(event.agent_id, '调用 ' + tool + '…');
+  } else if (event.type === 'thought') {
+    canvas.setLiveNote(event.agent_id, '深度思考中…');
+  } else if (event.type === 'text') {
+    canvas.setLiveNote(event.agent_id, '正在输出回复…');
+  } else if (event.type === 'status') {
+    if (payload.status === 'running' || payload.status === 'queued') {
+      const target = allAgents.find(a => a.id === event.agent_id);
+      const fromId = payload.fromAgentId || (payload.source === 'gm' ? allAgents.find(a => a.role === 'gm')?.id : target?.parent_agent_id);
+      if (fromId && fromId !== event.agent_id && ['gm', 'manager', 'callback'].includes(payload.source)) {
+        canvas.triggerSignal(fromId, event.agent_id, payload.source === 'callback' ? 'callback' : 'dispatch');
+      }
+      canvas.setLiveNote(event.agent_id, payload.status === 'queued' ? '排队中…' : '正在执行任务…');
+    } else if (['completed', 'failed', 'stopped', 'rejected'].includes(payload.status)) {
+      canvas.setLiveNote(event.agent_id, '');
+      if (payload.status === 'completed' || payload.status === 'failed') {
+        const agent = allAgents.find(a => a.id === event.agent_id);
+        sendDesktopNotification(
+          'Agent Hub · ' + (agent?.name ?? '角色') + (payload.status === 'completed' ? ' 已完成' : ' 运行异常'),
+          '点击查看执行结果',
+          event.agent_id
+        );
+      }
+    }
+    loadAgents().catch(err => notifyGlobal(err.message));
+    if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
+  }
+
+  if (event.agent_id === activeChatId && $('chat-dialog').open) {
+    remember(event);
+    if (event.type === 'status' && !runs.has(event.run_id)) loadHistory().catch(report);
+    scheduleHistory();
+  }
+};
+
+/* ---------- Chat Header Settings & Actions ---------- */
+$('show-archived').onchange = () => loadAgents().catch(err => notifyGlobal(err.message));
+$('refresh-models').onclick = () => loadEngineOptions(true).catch(report);
+
+for (const field of fields) {
+  $(field).onchange = async () => {
+    const id = activeChatId;
+    const agent = currentAgent();
+    const patch = { [field]: $(field).value || null };
+    if (field === 'model' && agent && bundledAgyEffort(agent.engine, patch.model)) {
+      patch.effort = null;
+    }
+    try {
+      await api('/agents/' + id, 'PATCH', patch);
+      await loadAgents();
+      report();
+    } catch (error) {
+      report(error);
+      if (id === activeChatId) renderChatHeader(true);
+    }
+  };
+}
+
+$('copy-session').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(currentAgent().session_id);
+    report({ message: '已复制会话 ID' }, 'notice', 'info');
+    setTimeout(() => { if ($('notice').textContent === '已复制会话 ID') report(); }, 1500);
+  } catch (error) { report(error); }
+};
+
+$('handoff-session').onclick = async () => {
+  const agent = currentAgent();
+  if (!agent?.session_id) return;
+  if (!confirm('将用当前会话生成一份精炼《工作交接单》并自动切换到全新干净会话，确认执行？')) return;
+  $('handoff-session').disabled = true;
+  try {
+    await api('/agents/' + activeChatId + '/handoff', 'POST');
+    notifyGlobal(`已为「${agent.name}」触发压缩换班`, 'info');
+    await Promise.all([loadAgents(), loadHistory()]);
+    report();
+  } catch (error) {
+    report(error);
+  } finally {
+    renderChatHeader(false);
+  }
+};
+
+function openHandoffDialog() {
+  const agent = currentAgent();
+  if (!agent) return;
+  const form = $('handoff-form');
+  $('handoff-dialog-title').textContent = `工作交接单 · ${agent.name}`;
+  const updated = agent.handoff_updated_at ? new Date(agent.handoff_updated_at).toLocaleString() : '尚未生成';
+  $('handoff-meta').textContent = `最近更新：${updated}` + (agent.handoff_pending ? ' · 已就绪（将在下次新会话首轮自动注入）' : '');
+  form.elements.handoff_summary.value = agent.handoff_summary ?? '';
+  $('clear-handoff').hidden = !agent.handoff_summary;
+  report(null, 'handoff-dialog-notice');
+  $('handoff-dialog').showModal();
+}
+
+$('view-handoff').onclick = openHandoffDialog;
+$('close-handoff-x').onclick = () => $('handoff-dialog').close();
+$('cancel-handoff').onclick = () => $('handoff-dialog').close();
+$('handoff-dialog').addEventListener('click', event => {
+  if (event.target === $('handoff-dialog')) $('handoff-dialog').close();
+});
+$('handoff-form').onsubmit = async event => {
+  event.preventDefault();
+  if (!activeChatId) return;
+  const text = event.currentTarget.elements.handoff_summary.value.trim();
+  try {
+    await api('/agents/' + activeChatId, 'PATCH', { handoff_summary: text || null });
+    await loadAgents();
+    $('handoff-dialog').close();
+    notifyGlobal('工作交接单已保存', 'success');
+  } catch (error) {
+    report(error, 'handoff-dialog-notice');
+  }
+};
+$('clear-handoff').onclick = async () => {
+  if (!activeChatId || !confirm('确认清空该角色的工作交接单？')) return;
+  try {
+    await api('/agents/' + activeChatId, 'PATCH', { handoff_summary: null });
+    await loadAgents();
+    $('handoff-dialog').close();
+    notifyGlobal('已清空工作交接单', 'info');
+  } catch (error) {
+    report(error, 'handoff-dialog-notice');
+  }
+};
+
+$('reset-session').onclick = async () => {
+  if (!confirm('重置后，下一条消息会开启全新会话（现有对话历史仍会保留）。确认重置？')) return;
+  try {
+    await api('/agents/' + activeChatId, 'PATCH', { resetSession: true });
+    await loadAgents();
+    report();
+  } catch (error) { report(error); }
+};
+
+/* ---------- Composer & Images ---------- */
+function autoResizePrompt() {
+  const box = $('prompt');
+  box.style.height = 'auto';
+  box.style.height = Math.min(box.scrollHeight, 200) + 'px';
+}
+$('prompt').oninput = autoResizePrompt;
+
+function renderDraftImages() {
+  const list = $('draft-images');
+  list.hidden = !draftImages.length;
+  list.replaceChildren(...draftImages.map(draft => {
+    const item = el('div', 'draft-image');
+    const img = el('img');
+    img.src = draft.url;
+    img.alt = draft.file.name;
+    img.title = draft.file.name;
+    img.onclick = () => openLightbox(draft.url);
+
+    const remove = el('button', 'draft-remove', '×');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', '移除 ' + draft.file.name);
+    remove.onclick = () => removeDraftImages([draft]);
+
+    item.append(img, remove);
+    return item;
+  }));
+}
+
+function removeDraftImages(removed) {
+  for (const draft of removed) URL.revokeObjectURL(draft.url);
+  draftImages = draftImages.filter(draft => !removed.includes(draft));
+  renderDraftImages();
+}
+
+function addDraftImages(files) {
+  report();
+  for (const file of files) {
+    if (!imageTypes.has(file.type)) report({ message: '仅支持 PNG、JPEG、WebP 和 GIF 图片' });
+    else if (!file.size || file.size > maxImageSize) report({ message: '请选择不超过 15 MiB 的非空图片' });
+    else draftImages.push({ file, url: URL.createObjectURL(file) });
+  }
+  renderDraftImages();
+}
+
+async function uploadDraft(draft) {
+  if (draft.id) return { id: draft.id };
+  const { file } = draft;
+  const dataBase64 = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.split(',', 2)[1]);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+  const uploaded = await api('/uploads', 'POST', { name: file.name, mime: file.type, dataBase64 });
+  draft.id = uploaded.id;
+  return { id: draft.id };
+}
+
+$('add-images').onclick = () => $('image-input').click();
+$('image-input').onchange = event => {
+  addDraftImages(event.currentTarget.files);
+  event.currentTarget.value = '';
+};
+$('prompt').onpaste = event => {
+  const images = [...event.clipboardData.files].filter(file => file.type.startsWith('image/'));
+  if (!images.length) return;
+  event.preventDefault();
+  addDraftImages(images);
+};
+
+const composer = $('composer');
+composer.ondragover = event => {
+  if (!event.dataTransfer.types.includes('Files')) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'copy';
+  composer.classList.add('dragging');
+};
+composer.ondragleave = event => {
+  if (!composer.contains(event.relatedTarget)) composer.classList.remove('dragging');
+};
+composer.ondrop = event => {
+  composer.classList.remove('dragging');
+  if (!event.dataTransfer.files.length) return;
+  event.preventDefault();
+  addDraftImages(event.dataTransfer.files);
+};
+
+async function submitPrompt(forceSteer = false) {
+  const prompt = $('prompt').value;
+  const agentId = activeChatId;
+  const agent = currentAgent();
+  const images = [...draftImages];
+  if (sending || !agentId || !agent || (!prompt.trim() && !images.length)) return;
+  const queue = $('queue').checked;
+  const doSteer = forceSteer || (Boolean(agent.can_steer) && !queue);
+  if (doSteer && !prompt.trim()) {
+    report({ message: '插话纠偏需要输入文字指令' });
+    return;
+  }
+  sending = true;
+  renderChatHeader();
+  report();
+  try {
+    const attachments = [];
+    if (images.some(draft => !draft.id)) report({ message: '正在上传图片…' }, 'notice', 'info');
+    for (const image of images) attachments.push(await uploadDraft(image));
+    if (doSteer) {
+      await api('/agents/' + agentId + '/steer', 'POST', { prompt, attachments });
+      if (agentId === activeChatId) {
+        report({ message: '已发送实时插话纠偏' }, 'notice', 'info');
+        setTimeout(() => { if ($('notice').textContent === '已发送实时插话纠偏') report(); }, 1800);
+        if ($('prompt').value === prompt) {
+          $('prompt').value = '';
+          autoResizePrompt();
+        }
+        removeDraftImages(images);
+      }
+      return;
+    }
+    const signature = JSON.stringify([agentId, prompt, attachments]);
+    if (pendingMessage?.signature !== signature) pendingMessage = { signature, key: crypto.randomUUID() };
+    const run = await api('/agents/' + agentId + '/send', 'POST', {
+      prompt, queue, attachments, idempotencyKey: pendingMessage.key,
+    });
+    pendingMessage = undefined;
+    if (agentId === activeChatId) {
+      report();
+      if ($('prompt').value === prompt) {
+        $('prompt').value = '';
+        autoResizePrompt();
+      }
+      removeDraftImages(images);
+      if (!runs.has(run.id)) runs.set(run.id, run);
+      scheduleHistory();
+    }
+  } catch (error) { report(error); }
+  finally {
+    sending = false;
+    renderChatHeader();
+  }
+}
+
+composer.onsubmit = event => {
+  event.preventDefault();
+  void submitPrompt(false);
+};
+$('steer').onclick = () => void submitPrompt(true);
+$('queue').onchange = () => renderChatHeader(false);
+
+$('prompt').onkeydown = event => {
+  if (event.key === 'Enter' && event.ctrlKey && !event.isComposing) {
+    event.preventDefault();
+    composer.requestSubmit();
+  }
+};
+$('stop').onclick = async () => {
+  try { await api('/agents/' + activeChatId + '/stop', 'POST'); } catch (error) { report(error); }
+};
+
+/* ---------- Agent Create/Edit Modal & Directory Picker ---------- */
+function dialogValues(form) {
+  return Object.fromEntries(fields.map(key => [key, form.elements[key].value]));
+}
+
+function renderSshHostPicker(currentHost = '') {
+  const picker = $('ssh-host-picker');
+  if (!picker) return;
+  picker.replaceChildren(new Option(sshHosts.length ? '从 ~/.ssh/config 选择已有主机…' : '未检测到 ~/.ssh/config 主机，请手输', ''));
+  for (const h of sshHosts) {
+    const meta = [h.user, h.hostName].filter(Boolean).join('@');
+    picker.add(new Option(meta ? `${h.alias} (${meta})` : h.alias, h.alias));
+  }
+  picker.value = sshHosts.some(h => h.alias === currentHost) ? currentHost : '';
+}
+
+async function loadSshHosts() {
+  try {
+    const res = await api('/fs/ssh-hosts');
+    sshHosts = Array.isArray(res?.hosts) ? res.hosts : [];
+    renderSshHostPicker($('agent-form')?.elements?.sshHost?.value ?? '');
+  } catch { /* ignore */ }
+}
+
+$('ssh-host-picker').onchange = event => {
+  const alias = event.currentTarget.value;
+  if (alias) $('agent-form').elements.sshHost.value = alias;
+};
+
+function updateDirectoryFields(form) {
+  const remote = form.elements.engine.value === 'opencode-ssh';
+  const isCodex = form.elements.engine.value === 'codex';
+  $('ssh-fields').hidden = !remote;
+  $('codex-slim-fields').hidden = !isCodex;
+  form.elements.sshHost.disabled = form.elements.remoteBin.disabled = !remote;
+  $('ssh-host-picker').disabled = !remote;
+  form.elements.sshHost.required = remote;
+  if (remote) nativeRequest?.abort();
+  $('pick-directory').hidden = $('browse-directory').hidden = remote;
+  $('pick-directory').disabled = remote || Boolean(nativeRequest);
+  $('browse-directory').disabled = remote;
+  form.elements.cwd.placeholder = remote ? '/home/user/project' : 'D:\\Project\\...';
+}
+
+function syncRoleParentFields(form) {
+  const isGm = form.elements.role.value === 'gm';
+  form.elements.parent_agent_id.disabled = isGm;
+  if (isGm) form.elements.parent_agent_id.value = '';
+}
+
+function showDialog(agent, defaultParent = null) {
+  editing = agent?.id;
+  const form = $('agent-form');
+  form.reset();
+  dialogExtra = JSON.parse(agent?.extra_config_json ?? 'null') ?? {};
+  form.elements.sshHost.value = dialogExtra.sshHost ?? '';
+  form.elements.remoteBin.value = dialogExtra.remoteBin ?? '';
+  form.elements.disableApps.checked = Boolean(dialogExtra.disableApps);
+  form.elements.keepDesktopPlugins.checked = Boolean(dialogExtra.keepDesktopPlugins);
+  renderSshHostPicker(dialogExtra.sshHost ?? '');
+  form.elements.system_prompt.value = agent?.system_prompt ?? '';
+  form.elements.require_approval.checked = Boolean(agent?.require_approval);
+
+  if (agent) {
+    for (const key of ['name', 'role', 'engine', 'cwd']) form.elements[key].value = agent[key];
+  } else if (defaultParent) {
+    form.elements.role.value = defaultParent.role === 'gm' ? 'manager' : 'worker';
+    form.elements.cwd.value = defaultParent.cwd;
+  } else {
+    form.elements.role.value = 'manager';
+    if (platformSettings?.default_cwd) form.elements.cwd.value = platformSettings.default_cwd;
+  }
+
+  dialogEngine = form.elements.engine.value;
+  dialogDrafts = new Map();
+  renderSettings(key => form.elements[key], dialogEngine, agent ?? {});
+  updateDirectoryFields(form);
+  form.elements.role.disabled = Boolean(agent);
+
+  const primaryGm = allAgents.find(a => a.role === 'gm');
+  for (const [key, empty] of [['parent_agent_id', '无上级'], ['auto_report_to', '关闭自动汇报']]) {
+    const select = form.elements[key];
+    select.replaceChildren(new Option(empty, ''));
+    for (const target of allAgents.filter(target => target.id !== agent?.id)) {
+      select.add(new Option(target.name + ' · ' + roleNames[target.role] + (target.archived ? ' · 已归档' : ''), target.id));
+    }
+    if (agent) select.value = agent[key] ?? '';
+    else if (defaultParent) select.value = defaultParent.id;
+    else if (primaryGm && form.elements.role.value !== 'gm') select.value = primaryGm.id;
+    else select.value = '';
+  }
+
+  form.elements.pinned.checked = Boolean(agent?.pinned);
+  form.elements.archived.checked = Boolean(agent?.archived);
+  syncRoleParentFields(form);
+  $('delete-agent').hidden = !agent;
+  $('dialog-title').textContent = agent ? '角色设置' : (defaultParent ? '为「' + defaultParent.name + '」新建下属' : '新建角色');
+  report(null, 'dialog-notice');
+  $('agent-dialog').showModal();
+}
+
+$('new-agent').onclick = () => showDialog();
+$('edit-agent').onclick = () => showDialog(currentAgent());
+$('cancel-dialog').onclick = () => $('agent-dialog').close();
+$('close-agent-x').onclick = () => $('agent-dialog').close();
+$('agent-dialog').onclose = () => nativeRequest?.abort();
+
+$('agent-form').elements.role.onchange = () => syncRoleParentFields($('agent-form'));
+
+$('agent-form').elements.engine.onchange = event => {
+  const form = $('agent-form');
+  const values = dialogValues(form);
+  dialogDrafts.set(dialogEngine, values);
+  dialogEngine = event.currentTarget.value;
+  renderSettings(key => form.elements[key], dialogEngine, {
+    effort: values.effort, permission_mode: values.permission_mode, ...dialogDrafts.get(dialogEngine),
+  });
+  updateDirectoryFields(form);
+};
+$('agent-form').elements.model.onchange = () => {
+  const form = $('agent-form');
+  renderSettings(key => form.elements[key], form.elements.engine.value, dialogValues(form));
+};
+
+const cwdInput = $('agent-form').elements.cwd;
+$('pick-directory').onclick = async () => {
+  const button = $('pick-directory');
+  const request = nativeRequest = new AbortController();
+  button.disabled = true;
+  report(null, 'dialog-notice');
+  try {
+    const result = await api('/fs/pick-directory', 'POST', { initialDir: cwdInput.value.trim() }, request.signal);
+    if (!result.cancelled && !request.signal.aborted && $('agent-dialog').open) cwdInput.value = result.path;
+  } catch (error) {
+    if (!request.signal.aborted) report(error, 'dialog-notice');
+  } finally {
+    nativeRequest = undefined;
+    updateDirectoryFields($('agent-form'));
+  }
+};
+
+function updateDirectoryActions(loading) {
+  $('directory-up').disabled = loading || !directoryListing?.path;
+  $('directory-choose').disabled = loading || !directoryListing?.path;
+}
+
+const folderIcon = '<svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>';
+
+async function browseDirectories(path = '', initial = false) {
+  const dialog = $('directory-dialog');
+  const version = ++directoryVersion;
+  const active = () => dialog.open && version === directoryVersion;
+  const list = $('directory-list');
+  updateDirectoryActions(true);
+  report(null, 'directory-notice');
+  try {
+    const result = await api('/fs/list?path=' + encodeURIComponent(path));
+    if (!active()) return;
+    directoryListing = result;
+    $('directory-path').textContent = result.path ?? '本机盘符';
+    $('directory-path').title = result.path ?? '';
+    list.replaceChildren(...result.directories.map(dir => {
+      const button = el('button', 'dir-row');
+      button.type = 'button';
+      button.innerHTML = folderIcon;
+      button.append(el('span', '', dir.name));
+      button.onclick = () => browseDirectories(dir.path);
+      return button;
+    }));
+    if (!result.directories.length) list.append(el('div', 'dir-empty', '此目录下没有子文件夹'));
+  } catch (error) {
+    if (!active()) return;
+    if (initial && path) return browseDirectories();
+    report(error, 'directory-notice');
+  } finally {
+    if (active()) updateDirectoryActions(false);
+  }
+}
+
+$('browse-directory').onclick = () => {
+  nativeRequest?.abort();
+  activeDirInput = cwdInput;
+  directoryListing = undefined;
+  $('directory-path').textContent = '正在读取…';
+  $('directory-list').replaceChildren();
+  $('directory-dialog').showModal();
+  browseDirectories(cwdInput.value.trim(), true);
+};
+$('directory-roots').onclick = () => browseDirectories();
+$('directory-up').onclick = () => browseDirectories(directoryListing.parent ?? '');
+$('directory-cancel').onclick = () => $('directory-dialog').close();
+$('close-dir-x').onclick = () => $('directory-dialog').close();
+$('directory-choose').onclick = () => {
+  const target = activeDirInput ?? cwdInput;
+  target.value = directoryListing.path;
+  if (target === settingsDirInput) settingsFormDirty = true;
+  $('directory-dialog').close();
+};
+
+$('lightbox-close').onclick = () => $('lightbox-dialog').close();
+$('lightbox-dialog').onclick = event => {
+  if (event.target === $('lightbox-dialog')) $('lightbox-dialog').close();
+};
+
+$('agent-form').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const values = Object.fromEntries(new FormData(form));
+  if (form.elements.role.value === 'gm') values.parent_agent_id = '';
+  const nextExtra = { ...dialogExtra };
+  if (values.engine === 'opencode-ssh') {
+    delete nextExtra.disableApps;
+    delete nextExtra.keepDesktopPlugins;
+    nextExtra.sshHost = values.sshHost.trim();
+    const remoteBin = values.remoteBin.trim();
+    if (remoteBin) nextExtra.remoteBin = remoteBin;
+    else delete nextExtra.remoteBin;
+  } else if (values.engine === 'codex') {
+    delete nextExtra.sshHost;
+    delete nextExtra.remoteBin;
+    if (form.elements.disableApps.checked) nextExtra.disableApps = true;
+    else delete nextExtra.disableApps;
+    if (form.elements.keepDesktopPlugins.checked) nextExtra.keepDesktopPlugins = true;
+    else delete nextExtra.keepDesktopPlugins;
+  } else {
+    delete nextExtra.sshHost;
+    delete nextExtra.remoteBin;
+    delete nextExtra.disableApps;
+    delete nextExtra.keepDesktopPlugins;
+  }
+  values.extra_config_json = Object.keys(nextExtra).length ? nextExtra : null;
+  delete values.sshHost;
+  delete values.remoteBin;
+  delete values.disableApps;
+  delete values.keepDesktopPlugins;
+  values.effort = values.effort || null;
+  if (bundledAgyEffort(values.engine, values.model)) values.effort = null;
+  values.system_prompt = (values.system_prompt ?? '').trim() || null;
+  values.require_approval = form.elements.require_approval.checked;
+  values.pinned = form.elements.pinned.checked;
+  values.archived = form.elements.archived.checked;
+  try {
+    const agent = await api(editing ? '/agents/' + editing : '/agents', editing ? 'PATCH' : 'POST', values);
+    await loadAgents();
+    $('agent-dialog').close();
+    if (!editing) canvas.fitView(true);
+    else if (activeChatId === agent.id && $('chat-dialog').open) renderChatHeader(true);
+  } catch (error) { report(error, 'dialog-notice'); }
+};
+
+$('delete-agent').onclick = async () => {
+  if (!confirm('确认删除该角色及其全部历史对话？此操作不可撤销。')) return;
+  try {
+    await api('/agents/' + editing, 'DELETE');
+    if (activeChatId === editing) closeChatModal();
+    await loadAgents();
+    $('agent-dialog').close();
+  } catch (error) { report(error, 'dialog-notice'); }
+};
+
+/* ---------- Right Sliding Activity & Approval Drawer ---------- */
+function formatDuration(ms) {
+  if (ms == null || !Number.isFinite(ms)) return '';
+  if (ms < 1000) return ms + 'ms';
+  const sec = ms / 1000;
+  if (sec < 60) return sec.toFixed(1) + 's';
+  return Math.floor(sec / 60) + 'm ' + Math.round(sec % 60) + 's';
+}
+
+async function decideApproval(runId, action, reason, buttons = []) {
+  for (const b of buttons) b.disabled = true;
+  try {
+    await api('/runs/' + runId + '/' + action, 'POST', reason?.trim() ? { reason: reason.trim() } : {});
+    draftApprovalReasons.delete('run:' + runId);
+    await Promise.all([
+      loadAgents(),
+      $('activity-drawer').classList.contains('is-open') ? loadActivityPanel() : Promise.resolve(),
+      activeChatId && $('chat-dialog').open ? loadHistory() : Promise.resolve(),
+    ]);
+  } catch (error) {
+    notifyGlobal(error.message);
+    report(error);
+  } finally {
+    for (const b of buttons) b.disabled = false;
+  }
+}
+
+async function retryRunAction(runId, button) {
+  if (button) button.disabled = true;
+  try {
+    await api('/runs/' + runId + '/retry', 'POST', { queue: true });
+    await Promise.all([
+      loadAgents(),
+      $('activity-drawer').classList.contains('is-open') ? loadActivityPanel() : Promise.resolve(),
+      activeChatId && $('chat-dialog').open ? loadHistory() : Promise.resolve(),
+    ]);
+  } catch (error) {
+    notifyGlobal(error.message);
+    report(error);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function formatScheduleTime(iso) {
+  if (!iso) return '未安排';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const now = new Date();
+  const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (sameDay(d, now)) return '今天 ' + hm;
+  if (sameDay(d, tomorrow)) return '明天 ' + hm;
+  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hm}`;
+}
+
+function renderScheduleDrawer(list) {
+  const toolbar = el('div', 'schedule-toolbar');
+  const enabledCount = scheduleItems.filter(s => s.enabled).length;
+  toolbar.append(el('span', '', `共 ${scheduleItems.length} 项（已启用 ${enabledCount} 项）`));
+  const addBtn = el('button', 'btn btn-primary', '+ 新建定时任务');
+  addBtn.type = 'button';
+  addBtn.onclick = () => openScheduleDialog();
+  toolbar.append(addBtn);
+
+  if (!scheduleItems.length) {
+    list.replaceChildren(toolbar, el('div', 'drawer-empty', '还没有定时任务，点击右上角创建（例如每天定时巡检或汇总日报）'));
+    return;
+  }
+
+  const cards = scheduleItems.map(item => {
+    const card = el('div', 'act-card is-schedule' + (item.enabled ? '' : ' is-disabled'));
+
+    const top = el('div', 'act-top');
+    const title = el('div', 'act-route');
+    title.append(el('span', 'truncate', item.name));
+
+    const toggle = el('label', 'toggle-label');
+    toggle.title = item.enabled ? '已启用（点击暂停）' : '已暂停（点击启用）';
+    const checkbox = el('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = Boolean(item.enabled);
+    checkbox.onchange = async () => {
+      checkbox.disabled = true;
+      try {
+        await api('/schedules/' + item.id, 'PATCH', { enabled: checkbox.checked });
+        await Promise.all([loadAgents(), loadActivityPanel()]);
+      } catch (error) {
+        checkbox.checked = !checkbox.checked;
+        notifyGlobal(error.message);
+      } finally {
+        checkbox.disabled = false;
+      }
+    };
+    toggle.append(checkbox, el('span', 'toggle-track'));
+    top.append(title, toggle);
+    card.append(top);
+
+    const sub = el('div', 'sched-sub');
+    const rolePill = el('span', 'pill pill-role', item.agent_name || '角色');
+    rolePill.dataset.role = item.agent_role || 'manager';
+    const mode = item.session_mode || 'ephemeral';
+    const modeTag = el('span', 'mode-tag', sessionModeLabels[mode] ?? mode);
+    modeTag.dataset.mode = mode;
+    sub.append(rolePill, el('code', 'cron-expr-badge', item.cron_expr), modeTag);
+    if (item.agent_archived) sub.append(el('span', 'pill pill-status', '角色已归档'));
+    card.append(sub);
+
+    card.append(el('div', 'act-text', item.prompt));
+    if (item.last_error) card.append(el('div', 'act-err', '上次失败：' + item.last_error));
+
+    const meta = el('div', 'act-meta');
+    meta.append(
+      el('span', '', item.enabled ? '下次：' + formatScheduleTime(item.next_run_at) : '已暂停'),
+      el('span', '', item.last_run_at ? '上次：' + formatScheduleTime(item.last_run_at) : '尚未触发')
+    );
+    card.append(meta);
+
+    const actions = el('div', 'act-actions');
+    const runBtn = el('button', 'act-btn approve', '▶ 立即执行');
+    runBtn.type = 'button';
+    runBtn.disabled = Boolean(item.agent_archived);
+    runBtn.onclick = async () => {
+      runBtn.disabled = true;
+      try {
+        await api('/schedules/' + item.id + '/run', 'POST');
+        notifyGlobal(`已触发定时任务「${item.name}」`, 'success');
+        await Promise.all([loadAgents(), loadActivityPanel()]);
+      } catch (error) {
+        notifyGlobal(error.message);
+      } finally {
+        runBtn.disabled = Boolean(item.agent_archived);
+      }
+    };
+    const editBtn = el('button', 'act-btn', '编辑');
+    editBtn.type = 'button';
+    editBtn.onclick = () => openScheduleDialog(item);
+    const locBtn = el('button', 'act-btn', '定位节点');
+    locBtn.type = 'button';
+    locBtn.onclick = () => canvas.focusAgent(item.agent_id);
+    const delBtn = el('button', 'act-btn reject', '删除');
+    delBtn.type = 'button';
+    delBtn.onclick = async () => {
+      if (!confirm(`确认删除定时任务「${item.name}」？`)) return;
+      try {
+        await api('/schedules/' + item.id, 'DELETE');
+        await Promise.all([loadAgents(), loadActivityPanel()]);
+      } catch (error) {
+        notifyGlobal(error.message);
+      }
+    };
+    actions.append(runBtn, editBtn, locBtn, delBtn);
+    card.append(actions);
+    return card;
+  });
+
+  list.replaceChildren(toolbar, ...cards);
+}
+
+async function respondInteractionAction(id, payload, buttons = []) {
+  for (const b of buttons) b.disabled = true;
+  try {
+    await api('/interactions/' + id + '/respond', 'POST', payload);
+    clearInteractionDrafts(id);
+    notifyGlobal('已提交回复，角色继续执行', 'success');
+    await Promise.all([
+      loadAgents(),
+      $('activity-drawer').classList.contains('is-open') ? loadActivityPanel() : Promise.resolve(),
+      activeChatId && $('chat-dialog').open ? loadHistory() : Promise.resolve(),
+    ]);
+  } catch (error) {
+    notifyGlobal(error.message);
+    report(error);
+  } finally {
+    for (const b of buttons) b.disabled = false;
+  }
+}
+
+function buildInteractionCard(item, { showAgent = false } = {}) {
+  const isInternal = item.assignee_type === 'agent';
+  const card = el('div', 'interaction-card' + (isInternal ? ' is-internal' : ''));
+  const params = item.params ?? {};
+
+  const head = el('div', 'interaction-head');
+  const title = el('div', 'interaction-title');
+  title.append(
+    el('span', 'interaction-badge', interactionLabels[item.kind] ?? item.kind),
+    ...(showAgent ? [el('span', '', item.agent_name || 'Codex')] : [])
+  );
+  head.append(
+    title,
+    isInternal
+      ? el('span', 'assignee-pill', `正由「${item.assignee_name || '上级'}」审理中`)
+      : el('span', 'act-status', '等待你确认')
+  );
+  card.append(head);
+
+  const trailBox = buildEscalationTrail(parseTrail(item.escalation_trail));
+  if (trailBox) card.append(trailBox);
+
+  if (item.kind === 'command_approval') {
+    if (params.reason) card.append(el('div', 'interaction-desc', params.reason));
+    if (params.command) card.append(el('pre', 'interaction-code', params.command));
+    if (params.cwd) card.append(el('div', 'field-hint', '目录：' + params.cwd));
+    const actions = el('div', 'act-actions');
+    const b1 = el('button', 'act-btn approve', '✓ 允许本次');
+    const b2 = el('button', 'act-btn approve', '✓ 本会话放行');
+    const b3 = el('button', 'act-btn reject', '✕ 拒绝');
+    for (const b of [b1, b2, b3]) b.type = 'button';
+    b1.onclick = () => respondInteractionAction(item.id, { decision: 'accept' }, [b1, b2, b3]);
+    b2.onclick = () => respondInteractionAction(item.id, { decision: 'acceptForSession' }, [b1, b2, b3]);
+    b3.onclick = () => respondInteractionAction(item.id, { decision: 'decline' }, [b1, b2, b3]);
+    actions.append(b1, b2, b3);
+    if (showAgent) {
+      const chatBtn = el('button', 'act-btn', '打开对话');
+      chatBtn.type = 'button';
+      chatBtn.onclick = () => openChatModal(item.agent_id);
+      actions.append(chatBtn);
+    }
+    card.append(actions);
+  } else if (item.kind === 'file_approval') {
+    if (params.reason) card.append(el('div', 'interaction-desc', params.reason));
+    if (params.grantRoot) card.append(el('pre', 'interaction-code', '目录授权：' + params.grantRoot));
+    const actions = el('div', 'act-actions');
+    const b1 = el('button', 'act-btn approve', '✓ 允许本次');
+    const b2 = el('button', 'act-btn approve', '✓ 本会话放行');
+    const b3 = el('button', 'act-btn reject', '✕ 拒绝');
+    for (const b of [b1, b2, b3]) b.type = 'button';
+    b1.onclick = () => respondInteractionAction(item.id, { decision: 'accept' }, [b1, b2, b3]);
+    b2.onclick = () => respondInteractionAction(item.id, { decision: 'acceptForSession' }, [b1, b2, b3]);
+    b3.onclick = () => respondInteractionAction(item.id, { decision: 'decline' }, [b1, b2, b3]);
+    actions.append(b1, b2, b3);
+    card.append(actions);
+  } else if (item.kind === 'permissions_approval') {
+    if (params.reason) card.append(el('div', 'interaction-desc', params.reason));
+    if (params.permissions) card.append(el('pre', 'interaction-code', JSON.stringify(params.permissions, null, 2)));
+    const actions = el('div', 'act-actions');
+    const b1 = el('button', 'act-btn approve', '✓ 本轮放行');
+    const b2 = el('button', 'act-btn approve', '✓ 本会话放行');
+    const b3 = el('button', 'act-btn reject', '✕ 拒绝');
+    for (const b of [b1, b2, b3]) b.type = 'button';
+    b1.onclick = () => respondInteractionAction(item.id, { accept: true, scope: 'turn' }, [b1, b2, b3]);
+    b2.onclick = () => respondInteractionAction(item.id, { accept: true, scope: 'session' }, [b1, b2, b3]);
+    b3.onclick = () => respondInteractionAction(item.id, { accept: false, scope: 'turn' }, [b1, b2, b3]);
+    actions.append(b1, b2, b3);
+    card.append(actions);
+  } else if (item.kind === 'mcp_elicitation') {
+    if (params.serverName) card.append(el('span', 'cron-expr-badge', '连接器 / MCP：' + params.serverName));
+    if (params.message) card.append(el('div', 'interaction-desc', params.message));
+    if (typeof params.url === 'string' && params.url.trim()) {
+      const rawUrl = params.url.trim();
+      if (/^https?:\/\//i.test(rawUrl)) {
+        const link = el('a', 'interaction-link', rawUrl);
+        link.href = rawUrl;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        card.append(link);
+      } else {
+        card.append(el('div', 'interaction-desc', rawUrl));
+      }
+    }
+    const formInputs = new Map();
+    const props = params.requestedSchema?.properties;
+    if (props && typeof props === 'object') {
+      for (const [key, def] of Object.entries(props)) {
+        const qBox = el('div', 'interaction-question');
+        qBox.append(el('label', 'interaction-q-label', def?.title || def?.description || key));
+        const input = el('input', 'approval-reason-input');
+        input.placeholder = def?.description || key;
+        bindDraftInput(input, draftInteractionValues, `${item.id}:mcp:${key}`, def?.default !== undefined ? String(def.default) : '');
+        formInputs.set(key, { input, type: def?.type });
+        qBox.append(input);
+        card.append(qBox);
+      }
+    }
+    const actions = el('div', 'act-actions');
+    const b1 = el('button', 'act-btn approve', '✓ 确认继续');
+    const b2 = el('button', 'act-btn reject', '✕ 拒绝');
+    for (const b of [b1, b2]) b.type = 'button';
+    b1.onclick = () => {
+      let content = null;
+      if (formInputs.size) {
+        content = {};
+        for (const [key, { input, type }] of formInputs) {
+          if (type === 'boolean') content[key] = input.value === 'true';
+          else if (type === 'number' || type === 'integer') content[key] = Number(input.value);
+          else content[key] = input.value;
+        }
+      }
+      respondInteractionAction(item.id, { action: 'accept', content }, [b1, b2]);
+    };
+    b2.onclick = () => respondInteractionAction(item.id, { action: 'decline' }, [b1, b2]);
+    actions.append(b1, b2);
+    card.append(actions);
+  } else if (item.kind === 'user_input') {
+    const questions = Array.isArray(params.questions) ? params.questions : [];
+    const inputs = new Map();
+    for (const q of questions) {
+      const qBox = el('div', 'interaction-question');
+      qBox.append(el('div', 'interaction-q-label', (q.header ? q.header + ' · ' : '') + (q.question || q.id)));
+      const input = el('input', 'approval-reason-input');
+      input.placeholder = '输入你的回复，或点击上方选项';
+      const draftKey = `${item.id}:q:${q.id}`;
+      bindDraftInput(input, draftInteractionValues, draftKey);
+      inputs.set(q.id, input);
+      if (Array.isArray(q.options) && q.options.length) {
+        const optRow = el('div', 'interaction-options');
+        for (const opt of q.options) {
+          const optBtn = el('button', 'interaction-opt-btn' + (input.value === opt.label ? ' is-picked' : ''), opt.label);
+          optBtn.type = 'button';
+          if (opt.description) optBtn.title = opt.description;
+          optBtn.onclick = () => {
+            input.value = opt.label;
+            draftInteractionValues.set(draftKey, opt.label);
+            optRow.querySelectorAll('.interaction-opt-btn').forEach(b => b.classList.toggle('is-picked', b === optBtn));
+          };
+          optRow.append(optBtn);
+        }
+        qBox.append(optRow);
+      }
+      qBox.append(input);
+      card.append(qBox);
+    }
+    const actions = el('div', 'act-actions');
+    const submitBtn = el('button', 'act-btn approve', '✓ 提交回复');
+    const skipBtn = el('button', 'act-btn', '跳过');
+    submitBtn.type = 'button';
+    skipBtn.type = 'button';
+    submitBtn.onclick = () => {
+      const answers = {};
+      for (const [qid, input] of inputs) {
+        const val = input.value.trim();
+        if (val) answers[qid] = { answers: [val] };
+      }
+      respondInteractionAction(item.id, { answers }, [submitBtn, skipBtn]);
+    };
+    skipBtn.onclick = () => respondInteractionAction(item.id, { answers: {} }, [submitBtn, skipBtn]);
+    actions.append(submitBtn, skipBtn);
+    card.append(actions);
+  } else if (item.kind === 'acp_permission') {
+    const toolCall = params.toolCall ?? {};
+    const titleText = toolCall.title || toolCall.name || toolCall.kind || '工具调用权限请求';
+    card.append(el('div', 'interaction-desc', titleText));
+    if (toolCall.rawInput && Object.keys(toolCall.rawInput).length) {
+      const summary = toolCall.rawInput.command || toolCall.rawInput.target
+        ? [toolCall.rawInput.action, toolCall.rawInput.target, toolCall.rawInput.command].filter(Boolean).join(' · ')
+        : JSON.stringify(toolCall.rawInput, null, 2);
+      card.append(el('pre', 'interaction-code', summary));
+    }
+    const actions = el('div', 'act-actions');
+    const options = Array.isArray(params.options) ? params.options : [];
+    const btns = [];
+    for (const opt of options) {
+      const isAllow = String(opt.kind ?? '').startsWith('allow');
+      const isReject = String(opt.kind ?? '').startsWith('reject');
+      const btn = el('button', 'act-btn' + (isAllow ? ' approve' : isReject ? ' reject' : ''), opt.name || opt.optionId);
+      btn.type = 'button';
+      btns.push(btn);
+      btn.onclick = () => respondInteractionAction(item.id, { optionId: opt.optionId }, btns);
+      actions.append(btn);
+    }
+    const cancelBtn = el('button', 'act-btn', '取消');
+    cancelBtn.type = 'button';
+    btns.push(cancelBtn);
+    cancelBtn.onclick = () => respondInteractionAction(item.id, { cancelled: true }, btns);
+    actions.append(cancelBtn);
+    if (showAgent) {
+      const chatBtn = el('button', 'act-btn', '打开对话');
+      chatBtn.type = 'button';
+      chatBtn.onclick = () => openChatModal(item.agent_id);
+      actions.append(chatBtn);
+    }
+    card.append(actions);
+  }
+  return card;
+}
+
+function buildActivityCard(item) {
+  const isPending = item.status === 'pending_approval';
+  const isInternal = isPending && Boolean(item.approval_assignee_id);
+  const card = el('div', 'act-card' + (isPending ? ' is-pending' : '') + (isInternal ? ' is-internal' : ''));
+
+  const top = el('div', 'act-top');
+  const route = el('div', 'act-route');
+  const sender = item.from_agent_name || runSources[item.source] || item.source;
+  route.append(
+    el('span', 'truncate', sender),
+    el('span', 'act-arrow', '→'),
+    el('span', 'truncate', item.agent_name || '角色')
+  );
+  const statusBadge = isInternal
+    ? el('span', 'assignee-pill', `正由「${item.assignee_name || '上级'}」审理中`)
+    : el('span', 'act-status', runStates[item.status] ?? item.status);
+  if (!isInternal) statusBadge.dataset.status = item.status;
+  top.append(route, statusBadge);
+  card.append(top);
+
+  if (isPending) {
+    const trailBox = buildEscalationTrail(parseTrail(item.escalation_trail_json));
+    if (trailBox) card.append(trailBox);
+  }
+
+  const bodyText = item.prompt || '';
+  if (bodyText) card.append(el('div', 'act-text', bodyText));
+
+  if (item.error_message) card.append(el('div', 'act-err', '错误：' + item.error_message));
+  else if (item.status === 'rejected' && item.approval_reason) card.append(el('div', 'act-err', '驳回：' + item.approval_reason));
+  else if (item.final_text && !isPending) card.append(el('div', 'act-text', '回复：' + item.final_text));
+
+  const meta = el('div', 'act-meta');
+  const leftMeta = [
+    item.agent_engine,
+    formatDuration(item.duration_ms),
+    item.total_tokens > 0 ? formatTokens(item.total_tokens) + ' tok' : '',
+    item.chain_depth > 0 ? '链深 ' + item.chain_depth : '',
+  ].filter(Boolean).join(' · ');
+  const timeStr = new Date(item.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  meta.append(el('span', '', leftMeta), el('span', '', timeStr));
+  card.append(meta);
+
+  if (isPending) {
+    const reasonInput = el('input', 'approval-reason-input');
+    reasonInput.placeholder = isInternal ? '可选：越级批准备注或驳回原因' : '可选：填写批准备注或驳回原因';
+    bindDraftInput(reasonInput, draftApprovalReasons, 'run:' + item.id);
+    card.append(reasonInput);
+    const actions = el('div', 'act-actions');
+    const approveBtn = el('button', 'act-btn approve', isInternal ? '✓ 越级批准' : '✓ 批准放行');
+    approveBtn.type = 'button';
+    const rejectBtn = el('button', 'act-btn reject', '✕ 驳回');
+    rejectBtn.type = 'button';
+    approveBtn.onclick = () => decideApproval(item.id, 'approve', reasonInput.value, [approveBtn, rejectBtn]);
+    rejectBtn.onclick = () => decideApproval(item.id, 'reject', reasonInput.value, [approveBtn, rejectBtn]);
+    const locBtn = el('button', 'act-btn', '定位节点');
+    locBtn.type = 'button';
+    locBtn.onclick = () => canvas.focusAgent(item.agent_id);
+    actions.append(approveBtn, rejectBtn, locBtn);
+    card.append(actions);
+  } else {
+    const actions = el('div', 'act-actions');
+    const locBtn = el('button', 'act-btn', '定位节点');
+    locBtn.type = 'button';
+    locBtn.onclick = () => canvas.focusAgent(item.agent_id);
+    const chatBtn = el('button', 'act-btn', '打开对话');
+    chatBtn.type = 'button';
+    chatBtn.onclick = () => openChatModal(item.agent_id);
+    actions.append(locBtn, chatBtn);
+    if (['failed', 'stopped', 'rejected'].includes(item.status)) {
+      const retryBtn = el('button', 'act-btn', '↻ 重试');
+      retryBtn.type = 'button';
+      retryBtn.onclick = () => retryRunAction(item.id, retryBtn);
+      actions.append(retryBtn);
+    }
+    card.append(actions);
+  }
+
+  return card;
+}
+
+function renderActivityDrawer() {
+  const list = $('activity-list');
+  const focusState = captureFocusState(list);
+  const scrollPos = list.scrollTop;
+  const wasInternalOpen = list.querySelector('.internal-approvals-fold')?.open;
+  $('tab-all').classList.toggle('is-active', activityTab === 'all');
+  $('tab-all').setAttribute('aria-selected', String(activityTab === 'all'));
+  $('tab-approvals').classList.toggle('is-active', activityTab === 'approvals');
+  $('tab-approvals').setAttribute('aria-selected', String(activityTab === 'approvals'));
+  $('tab-schedules').classList.toggle('is-active', activityTab === 'schedules');
+  $('tab-schedules').setAttribute('aria-selected', String(activityTab === 'schedules'));
+
+  if (activityTab === 'schedules') {
+    renderScheduleDrawer(list);
+    return;
+  }
+
+  if (activityTab === 'approvals') {
+    const humanInteractions = interactionItems.filter(item => item.assignee_type !== 'agent');
+    const internalInteractions = interactionItems.filter(item => item.assignee_type === 'agent');
+    const humanApprovals = approvalItems.filter(item => !item.approval_assignee_id);
+    const internalApprovals = approvalItems.filter(item => Boolean(item.approval_assignee_id));
+
+    if (!humanInteractions.length && !humanApprovals.length && !internalInteractions.length && !internalApprovals.length) {
+      list.replaceChildren(el('div', 'drawer-empty', '当前没有待审批任务或交互请求'));
+      return;
+    }
+
+    const nodes = [];
+    const humanCount = humanInteractions.length + humanApprovals.length;
+    if (humanCount > 0) {
+      nodes.push(el('div', 'drawer-section-label', `待我审批（${humanCount}）`));
+      for (const item of humanInteractions) nodes.push(buildInteractionCard(item, { showAgent: true }));
+      for (const item of humanApprovals) nodes.push(buildActivityCard(item));
+    } else {
+      nodes.push(el('div', 'drawer-empty', '当前没有需要你亲自审批的事项，下级请求正由各级主管处理'));
+    }
+
+    const internalCount = internalInteractions.length + internalApprovals.length;
+    if (internalCount > 0) {
+      const fold = el('details', 'internal-approvals-fold');
+      fold.open = wasInternalOpen !== undefined ? wasInternalOpen : humanCount === 0;
+      const summary = el('summary');
+      summary.append(
+        el('span', '', `内部逐级审批中（${internalCount} 项）`),
+        el('span', 'field-hint', '可随时越级干预')
+      );
+      const body = el('div', 'internal-approvals-body');
+      for (const item of internalInteractions) body.append(buildInteractionCard(item, { showAgent: true }));
+      for (const item of internalApprovals) body.append(buildActivityCard(item));
+      fold.append(summary, body);
+      nodes.push(fold);
+    }
+
+    list.replaceChildren(...nodes);
+    list.scrollTop = scrollPos;
+    restoreFocusState(list, focusState);
+    return;
+  }
+
+  if (!activityItems.length) {
+    list.replaceChildren(el('div', 'drawer-empty', '暂无全局调度记录'));
+    return;
+  }
+
+  list.replaceChildren(...activityItems.map(buildActivityCard));
+  list.scrollTop = scrollPos;
+  restoreFocusState(list, focusState);
+}
+
+async function loadActivityPanel() {
+  const version = ++activityVersion;
+  const btn = $('refresh-activity');
+  btn.classList.add('spinning');
+  try {
+    const [act, appr, inter, sched] = await Promise.all([
+      api('/activity?limit=60'),
+      api('/approvals'),
+      api('/interactions'),
+      api('/schedules'),
+    ]);
+    if (version !== activityVersion) return;
+    activityItems = act ?? [];
+    approvalItems = appr ?? [];
+    interactionItems = inter ?? [];
+    scheduleItems = sched ?? [];
+    renderActivityDrawer();
+  } finally {
+    if (version === activityVersion) btn.classList.remove('spinning');
+  }
+}
+
+function openActivityDrawer(tab = activityTab) {
+  activityTab = tab;
+  const drawer = $('activity-drawer');
+  drawer.classList.add('is-open');
+  drawer.setAttribute('aria-hidden', 'false');
+  loadActivityPanel().catch(err => notifyGlobal(err.message));
+}
+
+function closeActivityDrawer() {
+  const drawer = $('activity-drawer');
+  drawer.classList.remove('is-open');
+  drawer.setAttribute('aria-hidden', 'true');
+}
+
+$('toggle-activity').onclick = () => {
+  const drawer = $('activity-drawer');
+  if (drawer.classList.contains('is-open') && activityTab !== 'schedules') closeActivityDrawer();
+  else openActivityDrawer(allAgents.some(a => (a.pending_approvals ?? 0) + (a.pending_interactions ?? 0) > 0) ? 'approvals' : 'all');
+};
+$('toggle-schedules').onclick = () => {
+  const drawer = $('activity-drawer');
+  if (drawer.classList.contains('is-open') && activityTab === 'schedules') closeActivityDrawer();
+  else openActivityDrawer('schedules');
+};
+$('close-activity').onclick = closeActivityDrawer;
+$('refresh-activity').onclick = () => loadActivityPanel().catch(err => notifyGlobal(err.message));
+$('tab-all').onclick = () => { activityTab = 'all'; renderActivityDrawer(); };
+$('tab-approvals').onclick = () => { activityTab = 'approvals'; renderActivityDrawer(); };
+$('tab-schedules').onclick = () => { activityTab = 'schedules'; renderActivityDrawer(); };
+
+/* ---------- Global Emergency Stop ---------- */
+$('stop-all').onclick = async () => {
+  const running = allAgents.filter(a => ['running', 'stopping'].includes(a.status)).length;
+  const queued = allAgents.reduce((sum, a) => sum + (a.queued_runs ?? 0), 0);
+  if (!running && !queued) return;
+  if (!confirm(`确认立即执行全局急停？\n将终止 ${running} 个运行中进程，并取消 ${queued} 个排队中任务。`)) return;
+  const btn = $('stop-all');
+  btn.disabled = true;
+  try {
+    const res = await api('/stop-all', 'POST', { includeQueued: true });
+    const summary = `已执行全局急停：终止 ${res.stoppedRunning} 个运行中任务，取消 ${res.cancelledQueued} 个排队任务` +
+      (res.errors?.length ? `（${res.errors.length} 个停止异常）` : '');
+    notifyGlobal(summary, res.errors?.length ? 'error' : 'info');
+    await Promise.all([
+      loadAgents(),
+      $('activity-drawer').classList.contains('is-open') ? loadActivityPanel() : Promise.resolve(),
+      activeChatId && $('chat-dialog').open ? loadHistory() : Promise.resolve(),
+    ]);
+  } catch (error) {
+    notifyGlobal(error.message);
+  } finally {
+    renderOverview();
+  }
+};
+
+/* ---------- Cron Schedule Create / Edit Dialog ---------- */
+function openScheduleDialog(schedule = null) {
+  editingScheduleId = schedule?.id ?? null;
+  const form = $('schedule-form');
+  form.reset();
+
+  const select = form.elements.agent_id;
+  select.replaceChildren();
+  const candidates = allAgents.filter(a => !a.archived || a.id === schedule?.agent_id);
+  for (const a of candidates) {
+    select.add(new Option(`${a.name} · ${roleNames[a.role] ?? a.role} (${a.engine})${a.archived ? ' · 已归档' : ''}`, a.id));
+  }
+
+  if (schedule) {
+    form.elements.name.value = schedule.name;
+    form.elements.agent_id.value = schedule.agent_id;
+    form.elements.cron_expr.value = schedule.cron_expr;
+    form.elements.session_mode.value = schedule.session_mode || 'ephemeral';
+    form.elements.prompt.value = schedule.prompt;
+    form.elements.enabled.checked = Boolean(schedule.enabled);
+  } else {
+    form.elements.cron_expr.value = '0 9 * * 1-5';
+    form.elements.session_mode.value = 'ephemeral';
+    form.elements.enabled.checked = true;
+    const gm = candidates.find(a => a.role === 'gm') ?? candidates[0];
+    if (gm) form.elements.agent_id.value = gm.id;
+  }
+
+  $('schedule-dialog-title').textContent = schedule ? '编辑定时任务' : '新建定时任务';
+  $('delete-schedule').hidden = !schedule;
+  report(null, 'schedule-dialog-notice');
+  $('schedule-dialog').showModal();
+}
+
+$('close-schedule-x').onclick = () => $('schedule-dialog').close();
+$('cancel-schedule').onclick = () => $('schedule-dialog').close();
+$('cron-presets').onclick = event => {
+  const btn = event.target.closest('[data-cron]');
+  if (!btn) return;
+  $('schedule-form').elements.cron_expr.value = btn.dataset.cron;
+};
+$('schedule-form').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const body = {
+    name: form.elements.name.value.trim(),
+    agent_id: form.elements.agent_id.value,
+    cron_expr: form.elements.cron_expr.value.trim(),
+    session_mode: form.elements.session_mode.value,
+    prompt: form.elements.prompt.value,
+    enabled: form.elements.enabled.checked,
+  };
+  try {
+    const saved = await api(editingScheduleId ? '/schedules/' + editingScheduleId : '/schedules', editingScheduleId ? 'PATCH' : 'POST', body);
+    $('schedule-dialog').close();
+    notifyGlobal(`定时任务「${saved.name}」已保存`, 'success');
+    await Promise.all([loadAgents(), loadActivityPanel()]);
+  } catch (error) {
+    report(error, 'schedule-dialog-notice');
+  }
+};
+$('delete-schedule').onclick = async () => {
+  if (!editingScheduleId || !confirm('确认删除此定时任务？')) return;
+  try {
+    await api('/schedules/' + editingScheduleId, 'DELETE');
+    $('schedule-dialog').close();
+    await Promise.all([loadAgents(), loadActivityPanel()]);
+  } catch (error) {
+    report(error, 'schedule-dialog-notice');
+  }
+};
+
+/* ---------- Live 1s Timer Loop (Zero CPU when idle) ---------- */
+let timerLoopId = null;
+function syncTimerLoop(hasRunning) {
+  if (hasRunning && !timerLoopId) {
+    timerLoopId = setInterval(() => {
+      canvas.tickTimers();
+      const agent = currentAgent();
+      if (agent && $('chat-dialog').open && (agent.status === 'running' || agent.status === 'stopping') && agent.active_started_at) {
+        const base = agentStates[agent.status] ?? agent.status;
+        $('agent-status-pill').textContent = base + ' · ' + formatElapsed(agent.active_started_at);
+      }
+    }, 1000);
+  } else if (!hasRunning && timerLoopId) {
+    clearInterval(timerLoopId);
+    timerLoopId = null;
+  }
+}
+
+/* ---------- Command Palette Node Search (Ctrl+K) ---------- */
+let searchMatches = [];
+let searchIndex = 0;
+
+function filterAgents(query) {
+  const q = query.trim().toLowerCase();
+  const pool = $('show-archived').checked ? allAgents : agents;
+  if (!q) return pool;
+  return pool.filter(a => {
+    const haystack = [
+      a.name, a.engine, a.model, a.cwd, roleNames[a.role], agentStates[a.status],
+      a.pending_approvals > 0 ? '待审 待审批 approval' : '',
+      a.extra_config_json,
+    ].filter(Boolean).join(' ').toLowerCase();
+    return q.split(/\s+/).every(term => haystack.includes(term));
+  });
+}
+
+function renderSearchResults() {
+  const list = $('search-results');
+  searchMatches = filterAgents($('search-input').value);
+  if (searchIndex >= searchMatches.length) searchIndex = Math.max(0, searchMatches.length - 1);
+
+  if (!searchMatches.length) {
+    list.replaceChildren(el('div', 'drawer-empty', '没有匹配的节点'));
+    return;
+  }
+
+  list.replaceChildren(...searchMatches.map((agent, idx) => {
+    const row = el('div', 'search-row' + (idx === searchIndex ? ' is-selected' : ''));
+    row.setAttribute('role', 'option');
+    row.setAttribute('aria-selected', String(idx === searchIndex));
+    row.onmouseenter = () => {
+      if (searchIndex === idx) return;
+      searchIndex = idx;
+      list.querySelectorAll('.search-row').forEach((n, i) => {
+        n.classList.toggle('is-selected', i === idx);
+        n.setAttribute('aria-selected', String(i === idx));
+      });
+    };
+
+    const main = el('div', 'search-row-main');
+    const title = el('div', 'search-row-title');
+    const dot = el('span', 'status-dot');
+    dot.dataset.state = agent.status;
+    const roleTag = el('span', 'pill pill-role', roleNames[agent.role] ?? agent.role);
+    roleTag.dataset.role = agent.role;
+    const engTag = el('span', 'pill pill-engine', agent.engine);
+    engTag.dataset.engine = agent.engine;
+    title.append(dot, el('span', 'search-row-name', agent.name), roleTag, engTag);
+    if (agent.pending_approvals > 0) title.append(el('span', 'pill pill-approval', '待审 ' + agent.pending_approvals));
+    if (agent.total_tokens > 0) title.append(el('span', 'node-tokens', formatTokens(agent.total_tokens) + ' tok'));
+
+    const sub = [agent.model || '默认模型', agent.cwd].join(' · ');
+    main.append(title, el('div', 'search-row-sub', sub));
+
+    const actions = el('div', 'search-row-actions');
+    const locBtn = el('button', 'act-btn', '定位');
+    locBtn.type = 'button';
+    locBtn.onclick = e => { e.stopPropagation(); chooseSearchAgent(agent, false); };
+    const chatBtn = el('button', 'act-btn', '对话');
+    chatBtn.type = 'button';
+    chatBtn.onclick = e => { e.stopPropagation(); chooseSearchAgent(agent, true); };
+    actions.append(locBtn, chatBtn);
+
+    row.append(main, actions);
+    row.onclick = () => chooseSearchAgent(agent, false);
+    return row;
+  }));
+
+  list.querySelector('.search-row.is-selected')?.scrollIntoView({ block: 'nearest' });
+}
+
+function chooseSearchAgent(agent, openChat) {
+  $('search-dialog').close();
+  canvas.focusAgent(agent.id);
+  if (openChat) openChatModal(agent.id);
+}
+
+function openSearchDialog() {
+  const dlg = $('search-dialog');
+  $('search-input').value = '';
+  searchIndex = 0;
+  renderSearchResults();
+  if (!dlg.open) dlg.showModal();
+  $('search-input').focus();
+}
+
+$('open-search').onclick = openSearchDialog;
+$('search-dialog').addEventListener('click', event => {
+  if (event.target === $('search-dialog')) $('search-dialog').close();
+});
+$('search-input').oninput = () => {
+  searchIndex = 0;
+  renderSearchResults();
+};
+$('search-input').onkeydown = event => {
+  if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    if (searchMatches.length) {
+      searchIndex = (searchIndex + 1) % searchMatches.length;
+      renderSearchResults();
+    }
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    if (searchMatches.length) {
+      searchIndex = (searchIndex - 1 + searchMatches.length) % searchMatches.length;
+      renderSearchResults();
+    }
+  } else if (event.key === 'Enter' && searchMatches[searchIndex]) {
+    event.preventDefault();
+    chooseSearchAgent(searchMatches[searchIndex], event.shiftKey);
+  }
+};
+
+document.addEventListener('keydown', event => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    if ($('search-dialog').open) $('search-dialog').close();
+    else openSearchDialog();
+  }
+});
+
+/* ---------- Platform Settings & CLI Engine Updater ---------- */
+function renderSettingsTabs() {
+  const isEngines = settingsTab === 'engines';
+  $('settings-tab-engines').classList.toggle('is-active', isEngines);
+  $('settings-tab-engines').setAttribute('aria-selected', String(isEngines));
+  $('settings-tab-general').classList.toggle('is-active', !isEngines);
+  $('settings-tab-general').setAttribute('aria-selected', String(!isEngines));
+  $('settings-panel-engines').hidden = !isEngines;
+  $('platform-settings-form').hidden = isEngines;
+}
+
+function updateSettingsBadges() {
+  const updates = engineVersions.filter(item => item.hasUpdate).length;
+  $('settings-update-dot').hidden = updates === 0;
+  const badge = $('settings-updates-count');
+  badge.hidden = updates === 0;
+  badge.textContent = String(updates);
+}
+
+function renderEngineVersions() {
+  updateSettingsBadges();
+  const list = $('engine-version-list');
+  const summary = $('engine-version-summary');
+  if (!engineVersions.length) {
+    summary.textContent = '尚未获取到引擎版本信息';
+    list.replaceChildren(el('div', 'drawer-empty', '点击右上角「重新检查」扫描本机 CLI 版本'));
+    return;
+  }
+
+  const installedCount = engineVersions.filter(e => e.installed).length;
+  const updateCount = engineVersions.filter(e => e.hasUpdate).length;
+  summary.textContent = `已安装 ${installedCount} / ${engineVersions.length} 个本地 CLI` +
+    (updateCount > 0 ? ` · 发现 ${updateCount} 个新版本可升级` : ' · 已知版本均已同步');
+
+  const cards = engineVersions.map(item => {
+    const card = el('div', 'engine-card' + (item.hasUpdate ? ' has-update' : ''));
+
+    const top = el('div', 'engine-card-top');
+    const title = el('div', 'engine-card-title');
+    const engPill = el('span', 'pill pill-engine', item.engine);
+    engPill.dataset.engine = item.engine;
+    const methodLabel = !item.installed ? '未安装' : item.installMethod === 'npm' ? 'npm 全局' : '原生二进制';
+    title.append(engPill, el('span', 'engine-card-label', item.label || item.engine), el('span', 'engine-method-tag', methodLabel));
+
+    let badgeText = '未安装';
+    let badgeClass = 'is-missing';
+    if (item.upgrading) {
+      badgeText = '正在升级…';
+      badgeClass = 'is-update';
+    } else if (!item.installed) {
+      badgeText = '未安装';
+      badgeClass = 'is-missing';
+    } else if (item.hasUpdate) {
+      badgeText = '可升级 v' + item.latestVersion;
+      badgeClass = 'is-update';
+    } else if (item.canCheckLatest && item.latestVersion) {
+      badgeText = '已是最新';
+      badgeClass = 'is-latest';
+    } else {
+      badgeText = '原生更新';
+      badgeClass = 'is-native';
+    }
+    top.append(title, el('span', 'ver-badge ' + badgeClass, badgeText));
+    card.append(top);
+
+    const mid = el('div', 'engine-card-mid');
+    const verRow = el('div', 'engine-ver-row');
+    verRow.append(
+      el('span', '', '当前：'),
+      el('span', 'engine-ver-current', item.currentVersion ? 'v' + item.currentVersion : (item.installed ? '未知' : '未检测到'))
+    );
+    if (item.canCheckLatest) {
+      verRow.append(
+        el('span', '', '→ 最新：'),
+        el('span', item.hasUpdate ? 'engine-ver-latest' : '', item.latestVersion ? 'v' + item.latestVersion : '检查失败')
+      );
+    } else if (item.installed) {
+      verRow.append(el('span', 'field-hint', '（点击右侧按钮运行原生 update 检查并升级）'));
+    }
+
+    const actionWrap = el('div', 'act-actions');
+    if (item.canUpgrade) {
+      const btnText = item.upgrading
+        ? '正在升级…'
+        : item.hasUpdate
+          ? '⬆ 立即升级到 v' + item.latestVersion
+          : item.canCheckLatest ? '重新安装最新' : '↻ 检查并升级';
+      const upBtn = el('button', 'btn ' + (item.hasUpdate ? 'btn-primary' : 'btn-subtle'), btnText);
+      upBtn.type = 'button';
+      upBtn.style.height = '28px';
+      upBtn.style.fontSize = '12px';
+      upBtn.disabled = Boolean(item.upgrading);
+      upBtn.onclick = () => triggerEngineUpgrade(item.engine);
+      actionWrap.append(upBtn);
+    }
+    mid.append(verRow, actionWrap);
+    card.append(mid);
+
+    if (item.binaryPath) {
+      const pathEl = el('div', 'engine-path', item.binaryPath);
+      pathEl.title = item.binaryPath;
+      card.append(pathEl);
+    }
+    if (item.checkError) {
+      card.append(el('div', 'act-err', item.checkError));
+    }
+
+    const log = upgradeLogs.get(item.engine);
+    if (log) {
+      const details = el('details', 'upgrade-log ' + (log.ok ? 'is-ok' : 'is-fail'));
+      details.open = !log.ok || log.upgraded;
+      const summaryRow = el('summary');
+      const resultText = log.ok
+        ? (log.upgraded
+          ? `升级成功：v${log.beforeVersion ?? '?'} → v${log.afterVersion ?? '?'}`
+          : `执行完成：当前版本 v${log.afterVersion ?? log.beforeVersion ?? '?'}（已是最新）`)
+        : `升级失败：${log.error || '退出码 ' + log.status}`;
+      const cmdStr = log.command ? [log.command.command, ...(log.command.args ?? [])].join(' ') : '';
+      summaryRow.append(el('span', '', resultText), el('code', '', cmdStr));
+      details.append(summaryRow, el('pre', '', (log.output || '').trim() || '（无命令输出）'));
+      card.append(details);
+    }
+
+    return card;
+  });
+
+  list.replaceChildren(...cards);
+}
+
+async function loadEngineVersions(refresh = false) {
+  const btn = $('check-engine-versions');
+  btn.disabled = true;
+  btn.classList.add('spinning');
+  try {
+    const res = await api('/engines/versions' + (refresh ? '?refresh=1' : ''));
+    engineVersions = Array.isArray(res?.engines) ? res.engines : [];
+    renderEngineVersions();
+  } catch (error) {
+    $('engine-version-summary').textContent = '检查版本失败：' + error.message;
+  } finally {
+    btn.disabled = false;
+    btn.classList.remove('spinning');
+  }
+}
+
+async function triggerEngineUpgrade(engine) {
+  const target = engineVersions.find(e => e.engine === engine);
+  if (target) target.upgrading = true;
+  renderEngineVersions();
+  try {
+    const res = await api('/engines/' + encodeURIComponent(engine) + '/upgrade', 'POST');
+    upgradeLogs.set(engine, res);
+    if (res.ok) {
+      notifyGlobal(
+        res.upgraded
+          ? `${engine} 已升级：v${res.beforeVersion ?? '?'} → v${res.afterVersion ?? '?'}`
+          : `${engine} 检查完成，当前已是最新 v${res.afterVersion ?? res.beforeVersion ?? '?'}`,
+        'success'
+      );
+      loadEngineOptions(true).catch(() => {});
+    } else {
+      notifyGlobal(`${engine} 升级失败：${res.error || '请展开日志查看'}`);
+    }
+    await loadEngineVersions(true);
+  } catch (error) {
+    notifyGlobal(error.message);
+    if (target) target.upgrading = false;
+    renderEngineVersions();
+  }
+}
+
+function renderPlatformSettingsForm() {
+  if (!platformSettings) return;
+  const form = $('platform-settings-form');
+  form.elements.max_chain_depth.value = String(platformSettings.max_chain_depth ?? 6);
+  form.elements.idle_session_minutes.value = String(platformSettings.idle_session_minutes ?? 10);
+  form.elements.approval_escalation_minutes.value = String(platformSettings.approval_escalation_minutes ?? 0);
+  form.elements.auto_handoff_tokens.value = String(platformSettings.auto_handoff_tokens ?? 100000);
+  form.elements.auto_handoff_turns.value = String(platformSettings.auto_handoff_turns ?? 20);
+  form.elements.default_cwd.value = platformSettings.default_cwd ?? '';
+  form.elements.wecom_webhook.value = platformSettings.wecom_webhook ?? '';
+
+  const infoBox = $('platform-runtime-info');
+  if (platformRuntime) {
+    const mk = (k, v) => {
+      const d = el('div', 'runtime-info-item');
+      const strong = el('strong', '', String(v ?? '—'));
+      strong.title = String(v ?? '');
+      d.append(el('span', '', k), strong);
+      return d;
+    };
+    infoBox.replaceChildren(
+      mk('Node.js 运行时', platformRuntime.nodeVersion),
+      mk('监听端口', platformRuntime.port ? '127.0.0.1:' + platformRuntime.port : '—'),
+      mk('数据目录', platformRuntime.dataDir)
+    );
+  }
+}
+
+async function loadPlatformSettings(forceRender = false) {
+  try {
+    const res = await api('/settings');
+    platformSettings = res?.settings ?? null;
+    platformRuntime = res?.runtime ?? null;
+    if ($('settings-dialog').open && (forceRender || !settingsFormDirty)) renderPlatformSettingsForm();
+  } catch { /* ignore on background load */ }
+}
+
+function openSettingsDialog(tab = 'engines') {
+  settingsTab = tab;
+  settingsFormDirty = false;
+  renderSettingsTabs();
+  report(null, 'settings-notice');
+  if (!$('settings-dialog').open) $('settings-dialog').showModal();
+  if (platformSettings) renderPlatformSettingsForm();
+  loadPlatformSettings(false);
+  loadEngineVersions(false);
+}
+
+$('open-settings').onclick = () => openSettingsDialog('engines');
+$('close-settings-x').onclick = () => $('settings-dialog').close();
+$('cancel-settings').onclick = () => $('settings-dialog').close();
+$('settings-dialog').onclose = () => nativeRequest?.abort();
+$('settings-dialog').addEventListener('click', event => {
+  if (event.target === $('settings-dialog')) $('settings-dialog').close();
+});
+$('settings-tab-engines').onclick = () => { settingsTab = 'engines'; renderSettingsTabs(); };
+$('settings-tab-general').onclick = () => {
+  settingsTab = 'general';
+  renderSettingsTabs();
+  if (!settingsFormDirty) renderPlatformSettingsForm();
+};
+$('check-engine-versions').onclick = () => loadEngineVersions(true);
+$('platform-settings-form').addEventListener('input', () => { settingsFormDirty = true; });
+
+const settingsDirInput = $('platform-settings-form').elements.default_cwd;
+$('settings-pick-dir').onclick = async () => {
+  const btn = $('settings-pick-dir');
+  nativeRequest?.abort();
+  const request = nativeRequest = new AbortController();
+  btn.disabled = true;
+  try {
+    const result = await api('/fs/pick-directory', 'POST', { initialDir: settingsDirInput.value.trim() }, request.signal);
+    if (!result.cancelled && !request.signal.aborted && $('settings-dialog').open) {
+      settingsDirInput.value = result.path;
+      settingsFormDirty = true;
+    }
+  } catch (error) {
+    if (!request.signal.aborted) report(error, 'settings-notice');
+  } finally {
+    if (nativeRequest === request) nativeRequest = undefined;
+    btn.disabled = false;
+  }
+};
+$('settings-browse-dir').onclick = () => {
+  nativeRequest?.abort();
+  activeDirInput = settingsDirInput;
+  directoryListing = undefined;
+  $('directory-path').textContent = '正在读取…';
+  $('directory-list').replaceChildren();
+  $('directory-dialog').showModal();
+  browseDirectories(settingsDirInput.value.trim(), true);
+};
+
+$('test-wecom').onclick = async () => {
+  const btn = $('test-wecom');
+  const webhook = $('platform-settings-form').elements.wecom_webhook.value.trim();
+  if (!webhook) {
+    report({ message: '请先填写企业微信 Webhook URL' }, 'settings-notice');
+    return;
+  }
+  btn.disabled = true;
+  report({ message: '正在发送测试消息…' }, 'settings-notice', 'info');
+  try {
+    await api('/settings/test-wecom', 'POST', { webhook });
+    report({ message: '测试消息发送成功！请检查企业微信群' }, 'settings-notice', 'success');
+  } catch (error) {
+    report(error, 'settings-notice');
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('platform-settings-form').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const patch = {
+    max_chain_depth: Number(form.elements.max_chain_depth.value),
+    idle_session_minutes: Number(form.elements.idle_session_minutes.value),
+    approval_escalation_minutes: Number(form.elements.approval_escalation_minutes.value),
+    auto_handoff_tokens: Number(form.elements.auto_handoff_tokens.value),
+    auto_handoff_turns: Number(form.elements.auto_handoff_turns.value),
+    default_cwd: form.elements.default_cwd.value.trim(),
+    wecom_webhook: form.elements.wecom_webhook.value.trim() || null,
+  };
+  try {
+    const res = await api('/settings', 'PATCH', patch);
+    platformSettings = res.settings;
+    platformRuntime = res.runtime;
+    settingsFormDirty = false;
+    renderPlatformSettingsForm();
+    report({ message: '平台配置已保存并热生效' }, 'settings-notice', 'success');
+    notifyGlobal('平台配置已保存并生效', 'success');
+  } catch (error) {
+    report(error, 'settings-notice');
+  }
+};
+
+loadAgents().catch(err => notifyGlobal(err.message));
+loadEngineOptions().catch(err => notifyGlobal(err.message));
+loadPlatformSettings();
+loadEngineVersions(false);
+loadSshHosts();
