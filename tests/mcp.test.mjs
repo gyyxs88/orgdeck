@@ -43,7 +43,7 @@ test('stdio MCP handshake and original tools work through the HTTP service', { t
   assert.deepEqual(Object.keys(listed[0]), [
     'id', 'name', 'role', 'engine', 'cwd', 'model', 'effort', 'permission_mode', 'status',
     'auto_report_to', 'parent_agent_id', 'last_error',
-    'session_turns', 'session_input_tokens', 'handoff_updated_at',
+    'session_turns', 'session_input_tokens', 'session_context_window', 'handoff_updated_at',
   ]);
 
   const args = { agentId: manager.id, prompt: '长'.repeat(1200), idempotencyKey: 'dispatch-1' };

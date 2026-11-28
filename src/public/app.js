@@ -438,17 +438,30 @@ function renderChatHeader(force = false) {
   const healthEl = $('session-health');
   const turns = agent.session_turns ?? 0;
   const inTok = agent.session_input_tokens ?? 0;
+  const ctxWin = agent.session_context_window ?? 0;
   if (agent.session_id && (turns > 0 || inTok > 0)) {
-    const maxTok = platformSettings?.auto_handoff_tokens ?? 100000;
-    const maxTurns = platformSettings?.auto_handoff_turns ?? 20;
-    const tokRatio = maxTok > 0 ? inTok / maxTok : 0;
+    const maxTok = platformSettings?.auto_handoff_tokens ?? 0;
+    const maxTurns = platformSettings?.auto_handoff_turns ?? 0;
+    const tokRatio = maxTok > 0 ? inTok / maxTok : (ctxWin > 0 ? inTok / ctxWin : 0);
     const turnRatio = maxTurns > 0 ? turns / maxTurns : 0;
     const ratio = Math.max(tokRatio, turnRatio);
+    const overAutoLimit = (maxTok > 0 && inTok >= maxTok) || (maxTurns > 0 && turns >= maxTurns);
+    const highRatio = maxTok > 0 || maxTurns > 0 ? 1 : 0.85;
+    const warnRatio = maxTok > 0 || maxTurns > 0 ? 0.7 : 0.65;
     healthEl.hidden = false;
-    healthEl.dataset.level = ratio >= 1 ? 'high' : ratio >= 0.7 ? 'warn' : 'ok';
-    healthEl.textContent = (inTok > 0 ? formatTokens(inTok) + ' · ' : '') + turns + '轮';
-    healthEl.title = `当前会话上下文水位：最近输入 ${inTok.toLocaleString()} tok，已运行 ${turns} 轮` +
-      (maxTok > 0 || maxTurns > 0 ? `（自动换班阈值：${maxTok > 0 ? formatTokens(maxTok) + ' tok' : '不限'} / ${maxTurns > 0 ? maxTurns + '轮' : '不限'}）` : '');
+    healthEl.dataset.level = overAutoLimit || ratio >= highRatio ? 'high' : ratio >= warnRatio ? 'warn' : 'ok';
+    const pct = ctxWin > 0 && inTok > 0 ? Math.round((inTok / ctxWin) * 100) : null;
+    const tokText = inTok > 0
+      ? (ctxWin > 0 ? `${formatTokens(inTok)}/${formatTokens(ctxWin)} (${pct}%)` : formatTokens(inTok))
+      : '';
+    healthEl.textContent = (tokText ? tokText + ' · ' : '') + turns + '轮';
+    const ctxDesc = ctxWin > 0
+      ? `${inTok.toLocaleString()} / ${ctxWin.toLocaleString()} tok（${pct ?? 0}%）`
+      : `${inTok.toLocaleString()} tok`;
+    const limitDesc = maxTok > 0 || maxTurns > 0
+      ? `自动换班阈值：${maxTok > 0 ? formatTokens(maxTok) + ' tok' : '不限'} / ${maxTurns > 0 ? maxTurns + '轮' : '不限'}`
+      : '自动换班：已关闭（由原生 CLI 自动压缩）';
+    healthEl.title = `当前会话上下文占用：${ctxDesc}，已运行 ${turns} 轮（${limitDesc}）`;
   } else {
     healthEl.hidden = true;
   }
@@ -2387,8 +2400,8 @@ function renderPlatformSettingsForm() {
   form.elements.max_chain_depth.value = String(platformSettings.max_chain_depth ?? 6);
   form.elements.idle_session_minutes.value = String(platformSettings.idle_session_minutes ?? 10);
   form.elements.approval_escalation_minutes.value = String(platformSettings.approval_escalation_minutes ?? 0);
-  form.elements.auto_handoff_tokens.value = String(platformSettings.auto_handoff_tokens ?? 100000);
-  form.elements.auto_handoff_turns.value = String(platformSettings.auto_handoff_turns ?? 20);
+  form.elements.auto_handoff_tokens.value = String(platformSettings.auto_handoff_tokens ?? 0);
+  form.elements.auto_handoff_turns.value = String(platformSettings.auto_handoff_turns ?? 0);
   form.elements.default_cwd.value = platformSettings.default_cwd ?? '';
 
   const infoBox = $('platform-runtime-info');

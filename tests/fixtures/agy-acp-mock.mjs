@@ -45,6 +45,12 @@ function streamReply() {
   update('tool_call', { toolCallId: 'tool-1', title: 'read_file', status: 'pending' });
   update('tool_call_update', { toolCallId: 'tool-1', status: 'in_progress' });
   update('tool_call_update', { toolCallId: 'tool-1', status: 'completed', rawOutput: 'ok' });
+  if (prompt.text === 'context window') {
+    update('usage_update', { used: 53884, size: 1048576 });
+    update('usage_update', { used: 141069, size: 1048576 });
+    complete('end_turn', { inputTokens: 119771, outputTokens: 6918, cachedReadTokens: 264665, totalTokens: 391354 });
+    return;
+  }
   update('usage_update', { usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } });
   update('usage_update', { usage: { inputTokens: 5, outputTokens: 3, totalTokens: 8 } });
   const usage = prompt.text === 'usage fallback' ? undefined : { inputTokens: 10, outputTokens: 4, totalTokens: 14 };

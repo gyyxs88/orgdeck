@@ -374,6 +374,10 @@ export class CodexAppServerAdapter extends CodexAdapter {
       }
       case 'thread/tokenUsage/updated': {
         const usage = params.tokenUsage;
+        if (Number.isFinite(usage?.last?.inputTokens)) turn.contextTokens = usage.last.inputTokens;
+        if (Number.isFinite(usage?.modelContextWindow) && usage.modelContextWindow > 0) {
+          turn.contextWindow = usage.modelContextWindow;
+        }
         if (isObject(usage?.total)) {
           // For a resumed thread with no prior snapshot, the first frame includes this request's usage.
           turn.startTotalUsage ??= usage.last ? tokenDelta(usage.total, usage.last) : {};
@@ -392,7 +396,14 @@ export class CodexAppServerAdapter extends CodexAdapter {
         const status = params.turn.status;
         if (status === 'completed') {
           const text = [...turn.textByItem.values()].filter(value => value?.trim()).join('\n\n');
-          const usage = turn.endTotalUsage ? tokenDelta(turn.endTotalUsage, turn.startTotalUsage) : turn.usage;
+          const baseUsage = turn.endTotalUsage ? tokenDelta(turn.endTotalUsage, turn.startTotalUsage) : turn.usage;
+          const usage = baseUsage || turn.contextTokens != null || turn.contextWindow != null
+            ? {
+                ...baseUsage,
+                ...(turn.contextTokens != null ? { context_tokens: turn.contextTokens } : {}),
+                ...(turn.contextWindow != null ? { context_window: turn.contextWindow } : {}),
+              }
+            : undefined;
           this.#finishTurn(turn, { exitCode: 0, final: { text, usage } });
         } else if (status === 'interrupted') {
           this.#finishTurn(turn, { exitCode: 0, interrupted: true });

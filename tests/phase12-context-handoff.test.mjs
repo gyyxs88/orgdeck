@@ -395,7 +395,8 @@ test('REST validates settings and edits, clears or resets saved handoff state', 
     { auto_handoff_turns: 1.5 }, { auto_handoff_turns: 501 }]) {
     assert.equal((await hub.request('PATCH', '/settings', invalid, 400)).error, 'INVALID_INPUT');
   }
-  assert.equal((await hub.request('GET', '/settings')).settings.auto_handoff_tokens, 100000);
+  const defaults = (await hub.request('GET', '/settings')).settings;
+  assert.deepEqual([defaults.auto_handoff_tokens, defaults.auto_handoff_turns], [0, 0]);
   assert.equal((await hub.request('POST', `/agents/${worker.id}/send`, { prompt: '模式', sessionMode: 'invalid' }, 400)).error,
     'INVALID_INPUT');
   assert.equal((await hub.patch(worker, { handoff_summary: '字'.repeat(16001) }, 400)).error, 'INVALID_INPUT');

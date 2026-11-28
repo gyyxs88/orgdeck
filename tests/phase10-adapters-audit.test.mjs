@@ -182,9 +182,9 @@ test('Codex subtracts cumulative usage across tool calls and keeps the baseline 
     complete();
   });
   const first = await adapter.runTurn({ ...agent, session_id: 'saved-thread' }, 'first').done;
-  assert.deepEqual(first.final.usage, tokens(29, 10));
+  assert.deepEqual(first.final.usage, { ...tokens(29, 10), context_tokens: 19 });
   const second = await adapter.runTurn({ ...agent, session_id: first.sessionId }, 'second').done;
-  assert.deepEqual(second.final.usage, tokens(11, 6));
+  assert.deepEqual(second.final.usage, { ...tokens(11, 6), context_tokens: 6 });
   assert.equal(launches.length, 1);
 });
 
@@ -195,7 +195,7 @@ test('Codex accepts flat token counts and updates containing only last', async t
     notify('thread/tokenUsage/updated', { tokenUsage: { last: tokens(5, 4) } });
     complete();
   });
-  assert.deepEqual((await adapter.runTurn(agent, 'legacy counts').done).final.usage, tokens(8, 6));
+  assert.deepEqual((await adapter.runTurn(agent, 'legacy counts').done).final.usage, { ...tokens(8, 6), context_tokens: 5 });
 });
 
 test('Codex MCP discovery skips an invalid quoted escape and keeps valid surrounding names', t => {

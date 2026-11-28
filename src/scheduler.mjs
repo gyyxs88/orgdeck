@@ -30,6 +30,18 @@ export function normalizeUsage(usage) {
   return { input_tokens, output_tokens, total_tokens };
 }
 
+export function extractContextUsage(usage) {
+  if (!usage || typeof usage !== 'object') return { context_tokens: null, context_window: null };
+  const num = v => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
+  const positive = v => { const n = num(v); return n && n > 0 ? n : null; };
+  const context_tokens = num(usage.context_tokens) ?? num(usage.contextTokens) ?? num(usage.used) ??
+    num(usage.last?.inputTokens) ?? num(usage.last?.input_tokens) ??
+    normalizeUsage(usage).input_tokens;
+  const context_window = positive(usage.context_window) ?? positive(usage.contextWindow) ??
+    positive(usage.modelContextWindow) ?? positive(usage.size);
+  return { context_tokens, context_window };
+}
+
 export class AgentScheduler {
   activeRuns = new Map();
   pendingInteractions = new Map();
@@ -39,8 +51,8 @@ export class AgentScheduler {
   #stream = new EventEmitter().setMaxListeners(0);
   #closing = false;
   #approvalHooks = {};
-  #autoHandoffTokens = 100000;
-  #autoHandoffTurns = 20;
+  #autoHandoffTokens = 0;
+  #autoHandoffTurns = 0;
   #handoffAttempted = new Set();
 
   constructor(db, { logDir, uploadDir = resolve(logDir, '../uploads'), getAdapter = createAdapterFactory(), getHubContext }) {
@@ -500,7 +512,7 @@ export class AgentScheduler {
       const runningAgent = this.db.updateAgent(agent.id, {
         status: 'running', last_error: null,
         ...(started.session_mode === 'fresh' && {
-          session_id: null, session_turns: 0, session_input_tokens: 0, handoff_pending: 0,
+          session_id: null, session_turns: 0, session_input_tokens: 0, session_context_window: 0, handoff_pending: 0,
         }),
       });
       return { started, runningAgent, event: this.#appendStatus(started, 'running'), queued, queuedEvent };
@@ -645,6 +657,7 @@ export class AgentScheduler {
     const errorMessage = status === 'failed' ? failure : null;
     const written = [];
     const usage = status === 'completed' ? normalizeUsage(final?.usage) : {};
+    const contextUsage = status === 'completed' ? extractContextUsage(final?.usage) : {};
     const saveSession = status === 'completed' || (status === 'stopped' && active.hasModelActivity);
     const finishedAt = new Date().toISOString();
     const run = this.db.transaction(() => {
@@ -658,13 +671,15 @@ export class AgentScheduler {
         const summary = status === 'completed' && final?.text?.trim();
         if (summary) Object.assign(agentPatch, {
           handoff_summary: summary, handoff_updated_at: finishedAt, handoff_pending: 1,
-          session_id: null, session_turns: 0, session_input_tokens: 0,
+          session_id: null, session_turns: 0, session_input_tokens: 0, session_context_window: 0,
         });
       } else if (updated.session_mode !== 'ephemeral' && saveSession) {
         const latestAgent = this.db.getAgent(agentId);
         Object.assign(agentPatch, {
           session_id: sessionId, session_turns: (latestAgent.session_turns ?? 0) + 1,
-          session_input_tokens: usage.input_tokens ?? undefined, handoff_pending: 0,
+          session_input_tokens: contextUsage.context_tokens ?? undefined,
+          ...(contextUsage.context_window != null ? { session_context_window: contextUsage.context_window } : {}),
+          handoff_pending: 0,
         });
       }
       this.db.updateAgent(agentId, agentPatch);

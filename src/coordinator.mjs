@@ -2,7 +2,7 @@ import { HubError } from './hub-error.mjs';
 
 const listFields = [
   'id', 'name', 'role', 'engine', 'cwd', 'model', 'effort', 'permission_mode', 'status',
-  'auto_report_to', 'parent_agent_id', 'last_error', 'session_turns', 'session_input_tokens', 'handoff_updated_at',
+  'auto_report_to', 'parent_agent_id', 'last_error', 'session_turns', 'session_input_tokens', 'session_context_window', 'handoff_updated_at',
 ];
 const subordinate = (caller, target) => target.role === 'worker' && target.parent_agent_id === caller.id;
 const canManageSchedules = (caller, target) => target.id === caller.id ||

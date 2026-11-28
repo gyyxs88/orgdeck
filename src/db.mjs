@@ -8,7 +8,7 @@ const agentFields = [
   'name', 'role', 'parent_agent_id', 'auto_report_to', 'engine', 'cwd', 'session_id', 'model',
   'effort', 'service_tier', 'permission_mode', 'extra_config_json', 'system_prompt', 'require_approval',
   'status', 'pinned', 'archived', 'last_error',
-  'session_turns', 'session_input_tokens', 'handoff_summary', 'handoff_updated_at', 'handoff_pending',
+  'session_turns', 'session_input_tokens', 'session_context_window', 'handoff_summary', 'handoff_updated_at', 'handoff_pending',
 ];
 const runFields = [
   'status', 'model_used', 'effort_used', 'permission_used', 'exit_code', 'final_text',
@@ -48,6 +48,7 @@ export class HubDatabase {
         session_id TEXT,
         session_turns INTEGER NOT NULL DEFAULT 0,
         session_input_tokens INTEGER NOT NULL DEFAULT 0,
+        session_context_window INTEGER NOT NULL DEFAULT 0,
         handoff_summary TEXT,
         handoff_updated_at TEXT,
         handoff_pending INTEGER NOT NULL DEFAULT 0,
@@ -132,6 +133,7 @@ export class HubDatabase {
       this.#addColumns('agents', {
         system_prompt: 'TEXT', require_approval: 'INTEGER NOT NULL DEFAULT 0',
         session_turns: 'INTEGER NOT NULL DEFAULT 0', session_input_tokens: 'INTEGER NOT NULL DEFAULT 0',
+        session_context_window: 'INTEGER NOT NULL DEFAULT 0',
         handoff_summary: 'TEXT', handoff_updated_at: 'TEXT', handoff_pending: 'INTEGER NOT NULL DEFAULT 0',
       });
       this.#addColumns('runs', {

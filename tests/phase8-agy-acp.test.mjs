@@ -162,6 +162,12 @@ test('Phase 8 initializes, injects MCP, streams updates with usage and reuses a 
   assert.deepEqual(hub.calls('session/set_model').at(-1).message.params, { sessionId, modelId: 'gemini-variant-xhigh' });
   assert.deepEqual(hub.calls('session/set_config_option').at(-1).message.params, { sessionId, configId: 'mode', value: 'plan' });
   assert.equal(hub.calls('session/set_config_option').filter(call => call.message.params.configId === 'thought_level').length, 1);
+
+  const third = await hub.finished(await hub.send(agent, 'context window'));
+  assert.equal(third.status, 'completed');
+  assert.deepEqual([third.input_tokens, third.output_tokens, third.total_tokens], [119771, 6918, 391354]);
+  const updatedAgent = hub.db.getAgent(agent.id);
+  assert.deepEqual([updatedAgent.session_input_tokens, updatedAgent.session_context_window], [141069, 1048576]);
 });
 
 test('Phase 8 reports a rejected thinking level before sending a prompt', async t => {

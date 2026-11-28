@@ -144,6 +144,8 @@ test('Phase 7 streams Codex events and reuses the same process and thread on the
   assert.equal((await hub.finished(second)).final_text, '你好 world');
   assert.deepEqual([saved.status, saved.final_text, saved.input_tokens, saved.output_tokens, saved.total_tokens],
     ['completed', '你好 world', 8, 2, 10]);
+  const codexAgent = hub.db.getAgent(agent.id);
+  assert.deepEqual([codexAgent.session_input_tokens, codexAgent.session_context_window], [8, 1000]);
   assert.deepEqual(normalizeUsage({ inputTokens: 12, outputTokens: 5, totalTokens: 17 }),
     { input_tokens: 12, output_tokens: 5, total_tokens: 17 });
   assert.deepEqual(normalizeUsage({ last: { input_tokens: 0, output_tokens: 4 } }),

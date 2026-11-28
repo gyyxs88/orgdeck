@@ -140,7 +140,9 @@ export class AgyAcpAdapter {
       turn.promptSent = true;
       const result = await this.#rpc(session, 'session/prompt', { sessionId: session.id, prompt }, 0);
       if (turn.stopping || result.stopReason === 'cancelled') return this.#interrupted(turn);
-      return { exitCode: 0, final: { text: turn.text, usage: result.usage ?? turn.usage }, sessionId: session.id };
+      const baseUsage = result.usage ?? turn.usage;
+      const usage = baseUsage || turn.contextUsage ? { ...baseUsage, ...turn.contextUsage } : undefined;
+      return { exitCode: 0, final: { text: turn.text, usage }, sessionId: session.id };
     } catch (error) {
       const session = turn.session;
       if (session && (!session.id || error.code === 'AGY_ACP_TIMEOUT')) {
@@ -258,7 +260,15 @@ export class AgyAcpAdapter {
         if (status === 'completed' || status === 'failed') turn.onEvent?.({ type: 'tool_result', payload: update });
         break;
       case 'usage_update':
-        turn.usage = update.usage ?? update;
+        if (typeof update.used === 'number' || typeof update.size === 'number') {
+          turn.contextUsage = {
+            ...turn.contextUsage,
+            ...(typeof update.used === 'number' ? { context_tokens: update.used } : {}),
+            ...(typeof update.size === 'number' && update.size > 0 ? { context_window: update.size } : {}),
+          };
+        }
+        if (update.usage) turn.usage = update.usage;
+        else if (update.inputTokens != null || update.input_tokens != null) turn.usage = update;
         break;
     }
   }

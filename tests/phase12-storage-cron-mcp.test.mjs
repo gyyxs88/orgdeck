@@ -33,6 +33,7 @@ test('old databases gain session fields without losing agents, runs, schedules o
     previous.sqlite.exec(`
       ALTER TABLE agents DROP COLUMN session_turns;
       ALTER TABLE agents DROP COLUMN session_input_tokens;
+      ALTER TABLE agents DROP COLUMN session_context_window;
       ALTER TABLE agents DROP COLUMN handoff_summary;
       ALTER TABLE agents DROP COLUMN handoff_updated_at;
       ALTER TABLE agents DROP COLUMN handoff_pending;
@@ -45,7 +46,7 @@ test('old databases gain session fields without losing agents, runs, schedules o
 
   db = new HubDatabase(filename);
   assert.deepEqual({ ...db.getAgent(agent.id) }, {
-    ...agent, session_turns: 0, session_input_tokens: 0,
+    ...agent, session_turns: 0, session_input_tokens: 0, session_context_window: 0,
     handoff_summary: null, handoff_updated_at: null, handoff_pending: 0,
   });
   assert.deepEqual({ ...db.getRun(run.id) }, { ...run, session_mode: 'continue' });
@@ -54,7 +55,7 @@ test('old databases gain session fields without losing agents, runs, schedules o
   assert.deepEqual(db.latestMainRun(agent.id), db.getRun(run.id));
 
   const handoff = {
-    session_turns: 3, session_input_tokens: 900,
+    session_turns: 3, session_input_tokens: 900, session_context_window: 1048576,
     handoff_summary: '下一轮继续验收', handoff_updated_at: '2026-01-01T00:00:00.000Z', handoff_pending: 1,
   };
   const updated = db.updateAgent(agent.id, handoff);

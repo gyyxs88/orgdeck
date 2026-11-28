@@ -628,14 +628,14 @@
           </label>
           <div class="field-grid two">
             <label class="field">
-              <span>自动换班单轮输入阈值（Token，0 关闭）</span>
+              <span>自动换班上下文水位阈值（Token，0 关闭）</span>
               <input name="auto_handoff_tokens" type="number" min="0" max="2000000" step="1000" required>
-              <small class="field-hint">默认 100000；来新延续任务时超阈值自动写交接单并换新会话</small>
+              <small class="field-hint">默认 0（关闭，交由原生 CLI 自动压缩）；设为正数时，来新延续任务超过该上下文占用自动写交接单并换新会话</small>
             </label>
             <label class="field">
               <span>自动换班单会话轮次阈值（轮，0 关闭）</span>
               <input name="auto_handoff_turns" type="number" min="0" max="500" required>
-              <small class="field-hint">默认 20；防止长项目越跑越笨，新任务切 fresh 时不浪费换班</small>
+              <small class="field-hint">默认 0（关闭）；若需按轮次强制换班可手动设置正整数，新任务切 fresh 时不浪费换班</small>
             </label>
           </div>
           <div class="field">

@@ -127,7 +127,7 @@ test('settings storage upserts JSON and rolls back an incomplete patch', () => {
 });
 
 test('settings defaults, PATCH, hot application and persistence through SQLite restart', async t => {
-  const handoffDefaults = { auto_handoff_tokens: 100000, auto_handoff_turns: 20 };
+  const handoffDefaults = { auto_handoff_tokens: 0, auto_handoff_turns: 0 };
   const fixture = hubFixture(t);
   const configuredCwd = join(fixture.dataDir, 'project');
   mkdirSync(configuredCwd);
