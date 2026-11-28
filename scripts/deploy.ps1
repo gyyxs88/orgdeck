@@ -120,19 +120,12 @@ if ($NoStart) {
 }
 
 Write-Host "[6/6] 启动正式服务 (http://127.0.0.1:$Port) 并验证健康状态..."
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = 'node.exe'
-$psi.Arguments = 'src/server.mjs'
-$psi.WorkingDirectory = $TargetDir
-$psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Minimized
-$psi.UseShellExecute = $true
-$envBackup = $env:PORT
-$env:PORT = [string]$Port
-try {
-  [System.Diagnostics.Process]::Start($psi) | Out-Null
-} finally {
-  if ($null -eq $envBackup) { Remove-Item Env:PORT -ErrorAction SilentlyContinue } else { $env:PORT = $envBackup }
+$startCmd = "cmd.exe /c set PORT=$Port&& set HOST=127.0.0.1&& start `"OrgDeck 服务 ($Port)`" /min node.exe src/server.mjs"
+$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+  CommandLine      = $startCmd
+  CurrentDirectory = $TargetDir
 }
+if ($created.ReturnValue -ne 0) { throw "启动正式服务失败，错误码：$($created.ReturnValue)" }
 
 $ready = $false
 for ($i = 0; $i -lt 40; $i++) {
