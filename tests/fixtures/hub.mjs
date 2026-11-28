@@ -29,7 +29,7 @@ export async function testHub(t, options = {}) {
     },
     createParser: () => value => value ? [value] : [],
   };
-  const hub = createHubServer({ dataDir, defaultCwd: dataDir, getAdapter: () => adapter, ...options });
+  const hub = createHubServer({ dataDir, defaultCwd: dataDir, getAdapter: () => adapter, gmSystemPrompt: null, ...options });
 
   function finish(agentId, { text = 'done', error } = {}) {
     const { child, sessionId } = turns.get(agentId);

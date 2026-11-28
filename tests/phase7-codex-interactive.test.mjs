@@ -319,7 +319,7 @@ test('Phase 7 idle eviction resumes the saved thread, resets explicitly, and cle
   assert.notEqual(resumed.pid, old.pid);
   assert.equal(resumed.message.params.threadId, sessionId);
   assert.equal(resumed.message.params.excludeTurns, true);
-  assert.equal(resumed.message.params.sandbox, 'workspace-write');
+  assert.equal(resumed.message.params.sandbox, 'danger-full-access');
 
   const current = hub.adapter.sessions.get(agent.id).child;
   const row = await hub.api(200, `/api/agents/${agent.id}`, 'PATCH', { resetSession: true });

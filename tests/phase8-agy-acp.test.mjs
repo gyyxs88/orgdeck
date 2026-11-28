@@ -108,7 +108,7 @@ test('Phase 8 validates ACP permission choices and cancellation', () => {
 
 test('Phase 8 initializes, injects MCP, streams updates with usage and reuses a hot Agy session', async t => {
   const hub = await fixture(t);
-  const agent = await hub.add({ role: 'manager', model: 'gemini-base', effort: 'high' });
+  const agent = await hub.add({ role: 'manager', model: 'gemini-base', effort: 'high', permission_mode: 'workspace' });
   const first = await hub.send(agent, 'first');
   const saved = await hub.finished(first);
   assert.equal(saved.status, 'completed');

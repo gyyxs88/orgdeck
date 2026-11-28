@@ -25,7 +25,7 @@ test('WAL, agent/run/event CRUD, archive and cascading delete', t => {
   const manager = db.createAgent({ name: '项目经理', role: 'manager', engine: 'codex', cwd });
   const gm = db.createAgent({ name: '总经理', role: 'gm', engine: 'agy', cwd, pinned: 1 });
   assert.deepEqual(db.listAgents().map(a => a.id), [gm.id, manager.id]);
-  assert.equal(manager.permission_mode, 'workspace');
+  assert.equal(manager.permission_mode, 'auto');
   db.updateAgent(manager.id, { archived: 1, model: 'model', session_id: 'session', engine: 'agy' });
   assert.equal(db.getAgent(manager.id).session_id, 'session');
   assert.equal(db.getAgent(manager.id).model, 'model');

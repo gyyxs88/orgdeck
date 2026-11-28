@@ -30,7 +30,7 @@ function interactiveAdapter({ interrupt, ...methods } = {}) {
 async function fixture(t, { adapter = interactiveAdapter(), ...options } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'agent-hub-phase10-runtime-'));
   const hub = createHubServer({
-    dataDir: cwd, defaultCwd: cwd, enableCron: false, getAdapter: () => adapter, ...options,
+    dataDir: cwd, defaultCwd: cwd, enableCron: false, getAdapter: () => adapter, gmSystemPrompt: null, ...options,
   });
   let closing;
   const close = () => closing ??= hub.close();

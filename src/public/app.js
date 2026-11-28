@@ -259,7 +259,7 @@ function renderSettings(control, engine, values, force = true, isChatBar = false
     setChoices(speed, tiers, tiers.some(tier => tier.id === service_tier) ? service_tier : '');
   }
 
-  if (canEdit('permission_mode')) control('permission_mode').value = permission_mode ?? 'workspace';
+  if (canEdit('permission_mode')) control('permission_mode').value = permission_mode ?? 'auto';
 }
 
 async function loadEngineOptions(refresh = false) {

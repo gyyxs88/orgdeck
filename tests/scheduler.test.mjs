@@ -42,7 +42,7 @@ function fixture(t, options = {}) {
     createParser: () => value => value ? [value] : [],
   };
   const hub = createHubServer({
-    dataDir: dir, defaultCwd: cwd, heartbeatMs: 30,
+    dataDir: dir, defaultCwd: cwd, heartbeatMs: 30, gmSystemPrompt: null,
     getAdapter: createAdapterFactory({ agy: adapter, codex: adapter, ...options }),
   });
   t.after(async () => {

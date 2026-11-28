@@ -202,7 +202,7 @@ export class HubDatabase {
     const timestamp = now();
     const id = randomUUID();
     this.insert('agents', {
-      id, permission_mode: 'workspace', ...pick(fields, agentFields), created_at: timestamp, updated_at: timestamp,
+      id, permission_mode: 'auto', ...pick(fields, agentFields), created_at: timestamp, updated_at: timestamp,
     });
     return this.getAgent(id);
   }
