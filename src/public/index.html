@@ -641,20 +641,10 @@
           <div class="field">
             <span>新建角色默认工作目录</span>
             <div class="dir-input-row">
-              <input name="default_cwd" placeholder="D:\agent-hub" required>
+              <input name="default_cwd" placeholder="D:\orgdeck" required>
               <button id="settings-pick-dir" class="btn btn-subtle" type="button">系统选择</button>
               <button id="settings-browse-dir" class="btn btn-subtle" type="button">浏览目录</button>
             </div>
-          </div>
-        </div>
-        <div class="form-section">
-          <div class="field">
-            <span>企业微信群机器人 Webhook URL（可选）</span>
-            <div class="dir-input-row">
-              <input name="wecom_webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...">
-              <button id="test-wecom" class="btn btn-subtle" type="button">测试发送</button>
-            </div>
-            <small class="field-hint">配置后，任务完成、异常、待审批及链深熔断将自动推送到企微群，保存即热生效</small>
           </div>
         </div>
         <div id="platform-runtime-info" class="runtime-info-box"></div>

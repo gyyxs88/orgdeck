@@ -34,7 +34,6 @@ function probe(adapter, cwd) {
       mcp: mcpFile && readFileSync(mcpFile, 'utf8'),
       openCodeConfig: process.env.OPENCODE_CONFIG_CONTENT,
       env: Object.fromEntries(${JSON.stringify(hubEnvNames)}.map(name => [name, process.env[name]])),
-      webhook: process.env.AGENT_HUB_WECOM_WEBHOOK,
     }));
   `);
   const original = adapter.buildArgs.bind(adapter);
@@ -170,7 +169,7 @@ test('OpenCode arguments and turn-local MCP preserve the inherited inline config
   const cwd = temp(t);
   const flags = ['run', '--format', 'json', '--dir', cwd, '--thinking'];
   const original = JSON.stringify({ share: 'disabled', mcp: { other: { enabled: false } } });
-  const env = { ...process.env, OPENCODE_CONFIG_CONTENT: original, AGENT_HUB_WECOM_WEBHOOK: 'https://example.test/key' };
+  const env = { ...process.env, OPENCODE_CONFIG_CONTENT: original };
   const adapter = probe(new OpenCodeAdapter({ command: process.execPath, env }), cwd);
   for (const [permission_mode, permissionFlags] of Object.entries({
     readonly: ['--agent', 'plan'], workspace: [], auto: ['--auto'], full: ['--auto'],
@@ -187,7 +186,6 @@ test('OpenCode arguments and turn-local MCP preserve the inherited inline config
     other: { enabled: false }, agent_hub: { type: 'local', enabled: true, command: [process.execPath, ...hubMcpArgs] },
   } });
   assert.deepEqual(launch.env, inspectedEnv);
-  assert.equal(launch.webhook, undefined);
   assert.ok(!launch.openCodeConfig.includes(context.token));
   const worker = await inspect(adapter.start({ ...agent, role: 'worker' }, prompt, { hubContext: context }));
   assert.equal(worker.openCodeConfig, original);

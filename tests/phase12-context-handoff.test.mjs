@@ -40,16 +40,7 @@ async function fixture(t) {
       return { done: promise, interrupt: () => finish({ interrupted: true, sessionId: 'interrupted-session' }) };
     },
   };
-  const hub = await testHub(t, {
-    getAdapter: () => adapter, enableCron: false,
-    wecom: {
-      webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fixture',
-      fetchImpl: async (_url, { body }) => {
-        notifications.push(JSON.parse(body).markdown.content);
-        return Response.json({ errcode: 0 });
-      },
-    },
-  });
+  const hub = await testHub(t, { getAdapter: () => adapter, enableCron: false });
   const [gm] = hub.db.listAgents();
   const add = (fields = {}) => hub.db.createAgent({ name: '员工', role: 'worker', engine: 'codex', cwd: hub.cwd, ...fields });
   const agentPath = agent => `/agents/${agent.id}`;
@@ -283,7 +274,7 @@ test('MCP send_task supports all four modes and preserves subordinate configurat
 
 test('Codex app-server explicitly resumes the original main thread after an ephemeral turn', async t => {
   let adapter;
-  const hub = await testHub(t, { getAdapter: () => adapter, enableCron: false, wecom: { webhook: '' } });
+  const hub = await testHub(t, { getAdapter: () => adapter, enableCron: false });
   const wire = join(hub.cwd, 'rpc.jsonl');
   const mock = new URL('./fixtures/codex-app-server-mock.mjs', import.meta.url);
   writeFileSync(join(hub.cwd, 'app-server'), 'void import(' + JSON.stringify(mock.href) + ');\n');

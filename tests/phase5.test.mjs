@@ -9,7 +9,7 @@ import { testHub, until } from './fixtures/hub.mjs';
 
 const local = (year, month, day, hour = 0, minute = 0, second = 0, ms = 0) =>
   new Date(year, month - 1, day, hour, minute, second, ms);
-const hubFixture = (t, options) => testHub(t, { enableCron: false, wecom: { webhook: '' }, ...options });
+const hubFixture = (t, options) => testHub(t, { enableCron: false, ...options });
 const dbAgent = (hub, fields = {}) => hub.db.createAgent({
   name: '测试员工', role: 'worker', engine: 'codex', cwd: hub.cwd, ...fields,
 });

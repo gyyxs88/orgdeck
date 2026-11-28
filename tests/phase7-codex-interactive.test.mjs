@@ -30,8 +30,7 @@ async function fixture(t, { adapterOptions, ...options } = {}) {
     command: process.execPath, codexHome: cwd, env: { ...process.env, MOCK_CODEX_WIRE: wirePath }, ...adapterOptions,
   });
   const hub = createHubServer({
-    dataDir: cwd, defaultCwd: cwd, getAdapter: createAdapterFactory({ codex: adapter }), enableCron: false,
-    wecom: { webhook: '' }, ...options,
+    dataDir: cwd, defaultCwd: cwd, getAdapter: createAdapterFactory({ codex: adapter }), enableCron: false, ...options,
   });
   let closing;
   const close = () => closing ??= hub.close();
@@ -208,13 +207,7 @@ test('Phase 7 steers a live turn before the turn/start reply and forwards upload
 });
 
 test('Phase 7 approvals and questions stay running until REST responses reach Codex over JSON-RPC', async t => {
-  const wecomMessages = [];
-  const hub = await fixture(t, { wecom: {
-    webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=phase7', fetchImpl: async (_url, { body }) => {
-      wecomMessages.push(JSON.parse(body).markdown.content);
-      return Response.json({ errcode: 0 });
-    },
-  } });
+  const hub = await fixture(t);
   const agent = await hub.add();
   const event = await openEvents(t, hub, agent);
   const run = await hub.send(agent, 'approvals');
@@ -250,7 +243,6 @@ test('Phase 7 approvals and questions stay running until REST responses reach Co
   const persisted = await hub.api(200, `/api/runs/${run.id}/events`);
   assert.equal(persisted.filter(entry => entry.type === 'interaction_required').length, choices.length);
   assert.equal(persisted.filter(entry => entry.type === 'interaction_resolved').length, choices.length);
-  assert.ok(wecomMessages.some(message => /待用户答复[\s\S]+命令执行审批/.test(message)));
 });
 
 test('Phase 7 interrupt and stop-all dismiss pending requests and keep healthy Codex connections', async t => {

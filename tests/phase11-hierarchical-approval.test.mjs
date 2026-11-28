@@ -33,17 +33,7 @@ async function fixture(t, options) {
       return { done: promise, interrupt: () => finish({ interrupted: true }) };
     },
   };
-  const hub = await testHub(t, {
-    getAdapter: () => adapter, enableCron: false,
-    wecom: {
-      webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fixture',
-      fetchImpl: async (_url, request) => {
-        notifications.push(JSON.parse(request.body).markdown.content);
-        return Response.json({ errcode: 0 });
-      },
-    },
-    ...options,
-  });
+  const hub = await testHub(t, { getAdapter: () => adapter, enableCron: false, ...options });
   const gm = hub.db.listAgents().find(agent => agent.role === 'gm');
   const addAgent = fields => hub.db.createAgent({ engine: 'codex', cwd: hub.cwd, ...fields });
   const manager = addAgent({ name: '项目主管', role: 'manager', parent_agent_id: gm.id, auto_report_to: gm.id });
@@ -140,10 +130,9 @@ test('command approval goes to the manager and MCP acceptForSession resumes the 
   assert.equal(hub.current(info.id), undefined);
   assert.equal(hub.db.listRuns(gm.id).length, 0);
   assert.equal(hub.events.some(event => event.type === 'approval_escalated'), false);
-  assert.equal(hub.notifications.some(content => /待用户答复/.test(content)), false);
 });
 
-test('manager and GM opinions reach the human through SSE and one WeCom notification', async t => {
+test('manager and GM opinions reach the human through SSE', async t => {
   const hub = await fixture(t);
   const { gm, manager, worker } = hub;
   const nextEvent = await eventStream(t, hub, worker);
@@ -157,7 +146,6 @@ test('manager and GM opinions reach the human through SSE and one WeCom notifica
   assert.deepEqual([first.fromAgentId, first.toAgentId, first.toHuman, first.auto], [manager.id, gm.id, false, false]);
   assert.equal(hub.current(info.id).assignee_agent_id, gm.id);
   assert.ok(hub.reviewFor(gm).prompt.includes(firstNote));
-  assert.equal(hub.notifications.length, 0);
 
   await until(() => hub.turns.get(gm.id));
   const secondNote = '总经理建议：仅检查本地';
@@ -170,8 +158,6 @@ test('manager and GM opinions reach the human through SSE and one WeCom notifica
     [[manager.id, manager.name, 'manager', firstNote, false], [gm.id, gm.name, 'gm', secondNote, false]]);
   assert.ok(second.escalation_trail.every(step => Number.isFinite(Date.parse(step.at))));
   assert.deepEqual([hub.current(info.id).assignee_type, hub.current(info.id).escalation_trail], ['human', second.escalation_trail]);
-  assert.equal(hub.notifications.length, 1);
-  assert.ok(hub.notifications[0].includes(firstNote) && hub.notifications[0].includes(secondNote));
 
   const answer = { answers: { scope: { answers: ['只检查本地'] } } };
   await hub.request('/interactions/' + info.id + '/respond', { method: 'POST', body: answer });
@@ -214,7 +200,6 @@ test('manager dispatch cannot self-approve, GM can decide or escalate, and GM di
   const escalated = hub.db.getRun(third.runId);
   assert.equal(escalated.approval_assignee_id, null);
   assert.deepEqual(JSON.parse(escalated.escalation_trail_json), moved.escalation_trail);
-  assert.match(hub.notifications[0], /需人工确认预算/);
 
   const direct = await hub.mcp(gm, 'send_task', { agentId: worker.id, prompt: '总经理派发' });
   const directEvent = hub.events.find(event => event.type === 'approval_required' && event.run_id === direct.runId);
@@ -222,7 +207,6 @@ test('manager dispatch cannot self-approve, GM can decide or escalate, and GM di
     directEvent.payload.assignee_name, directEvent.payload.assignee_role, directEvent.payload.escalation_trail],
     ['pending_approval', 'human', null, null, null, []]);
   assert.equal(hub.db.getRun(direct.runId).approval_assignee_id, null);
-  assert.match(hub.notifications[1], /总经理派发/);
 });
 
 for (const [outcome, result, expected] of [
@@ -330,7 +314,6 @@ test('REST human decisions cancel queued interaction and dispatch reviews, and O
   });
   assert.deepEqual([oauth.info.assignee_type, oauth.info.assignee_agent_id, oauth.info.escalation_trail], ['human', null, []]);
   assert.equal(hub.reviewFor(manager).id, review.id);
-  assert.equal(hub.notifications.filter(content => /待用户答复/.test(content)).length, 1);
   await hub.request('/interactions/' + oauth.info.id + '/respond', { method: 'POST', body: { action: 'accept' } });
   await oauth.response;
   await until(() => hub.db.getRun(oauth.run.id).status === 'completed');

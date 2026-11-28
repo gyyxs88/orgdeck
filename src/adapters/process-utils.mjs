@@ -61,7 +61,6 @@ function escapeCmdArg(value) {
 
 export function spawnPiped(command, args, { cwd, env = process.env }) {
   const childEnv = { ...env };
-  delete childEnv.AGENT_HUB_WECOM_WEBHOOK;
   const options = { cwd, env: childEnv, windowsHide: true, detached: !windows, stdio: 'pipe' };
   if (windows) {
     command = resolveCommand(command, cwd, env);

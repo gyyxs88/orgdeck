@@ -2390,7 +2390,6 @@ function renderPlatformSettingsForm() {
   form.elements.auto_handoff_tokens.value = String(platformSettings.auto_handoff_tokens ?? 100000);
   form.elements.auto_handoff_turns.value = String(platformSettings.auto_handoff_turns ?? 20);
   form.elements.default_cwd.value = platformSettings.default_cwd ?? '';
-  form.elements.wecom_webhook.value = platformSettings.wecom_webhook ?? '';
 
   const infoBox = $('platform-runtime-info');
   if (platformRuntime) {
@@ -2474,25 +2473,6 @@ $('settings-browse-dir').onclick = () => {
   browseDirectories(settingsDirInput.value.trim(), true);
 };
 
-$('test-wecom').onclick = async () => {
-  const btn = $('test-wecom');
-  const webhook = $('platform-settings-form').elements.wecom_webhook.value.trim();
-  if (!webhook) {
-    report({ message: '请先填写企业微信 Webhook URL' }, 'settings-notice');
-    return;
-  }
-  btn.disabled = true;
-  report({ message: '正在发送测试消息…' }, 'settings-notice', 'info');
-  try {
-    await api('/settings/test-wecom', 'POST', { webhook });
-    report({ message: '测试消息发送成功！请检查企业微信群' }, 'settings-notice', 'success');
-  } catch (error) {
-    report(error, 'settings-notice');
-  } finally {
-    btn.disabled = false;
-  }
-};
-
 $('platform-settings-form').onsubmit = async event => {
   event.preventDefault();
   const form = event.currentTarget;
@@ -2503,7 +2483,6 @@ $('platform-settings-form').onsubmit = async event => {
     auto_handoff_tokens: Number(form.elements.auto_handoff_tokens.value),
     auto_handoff_turns: Number(form.elements.auto_handoff_turns.value),
     default_cwd: form.elements.default_cwd.value.trim(),
-    wecom_webhook: form.elements.wecom_webhook.value.trim() || null,
   };
   try {
     const res = await api('/settings', 'PATCH', patch);

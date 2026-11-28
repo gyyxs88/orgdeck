@@ -187,15 +187,8 @@ test('MCP advertises the new configuration and enforces the management hierarchy
   assert.equal(forged.error, 'FORBIDDEN');
 });
 
-test('GM dispatch waits for approval, emits SSE and sends one WeCom notification', async t => {
-  const notifications = [];
-  const hub = await testHub(t, { wecom: {
-    webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=phase4',
-    fetchImpl: async (_url, request) => {
-      notifications.push(JSON.parse(request.body));
-      return Response.json({ errcode: 0 });
-    },
-  } });
+test('GM dispatch waits for approval and emits SSE', async t => {
+  const hub = await testHub(t);
   const [gm] = hub.db.listAgents();
   const target = addAgent(hub, { name: '数据库经理', role: 'manager', require_approval: 1 });
   const parent = await send(hub, gm.id, { prompt: '安排工作' });
@@ -220,10 +213,6 @@ test('GM dispatch waits for approval, emits SSE and sends one WeCom notification
   assert.deepEqual([state.type, state.payload], ['status', {
     status: 'pending_approval', agentStatus: 'idle', source: 'gm', fromAgentId: gm.id,
   }]);
-  assert.equal(notifications.length, 1);
-  assert.equal(notifications[0].msgtype, 'markdown');
-  assert.match(notifications[0].markdown.content, /待人工审批/);
-  assert.match(notifications[0].markdown.content, /数据库经理 · codex\n> 审核 &lt;数据&gt;/);
 
   const later = await mcp(hub, context, 'send_task', { agentId: target.id, prompt: '第二个审批' });
   const approvals = await request(hub, '/api/approvals');

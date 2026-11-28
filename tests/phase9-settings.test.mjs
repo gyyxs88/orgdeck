@@ -69,8 +69,7 @@ function hubFixture(t) {
       await hub?.close();
       hub = undefined;
       hub = createHubServer({
-        dataDir, defaultCwd: dataDir, enableCron: false, wecom: { webhook: null },
-        fetchImpl: () => assert.fail('unexpected webhook'), cliManager: mockCli().manager,
+        dataDir, defaultCwd: dataDir, enableCron: false, cliManager: mockCli().manager,
         engineOptions: () => assert.fail('unexpected model refresh'), ...options,
       });
       hub.server.listen(0, '127.0.0.1');
@@ -132,14 +131,7 @@ test('settings defaults, PATCH, hot application and persistence through SQLite r
   const fixture = hubFixture(t);
   const configuredCwd = join(fixture.dataDir, 'project');
   mkdirSync(configuredCwd);
-  const notifications = [];
-  const options = {
-    getAdapter: engine => adapters[engine],
-    fetchImpl: async (url, request) => {
-      notifications.push({ url: String(url), ...JSON.parse(request.body) });
-      return new Response('{"errcode":0}');
-    },
-  };
+  const options = { getAdapter: engine => adapters[engine] };
   let adapters = { agy: interactiveAdapter(), codex: interactiveAdapter() };
   let hub = await fixture.open(options);
   assert.deepEqual(await hub.request('/settings'), {
@@ -147,72 +139,46 @@ test('settings defaults, PATCH, hot application and persistence through SQLite r
     body: {
       settings: {
         max_chain_depth: Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 6), idle_session_minutes: 10,
-        default_cwd: fixture.dataDir, wecom_webhook: null, approval_escalation_minutes: 0,
+        default_cwd: fixture.dataDir, approval_escalation_minutes: 0,
         ...handoffDefaults,
       },
       runtime: { nodeVersion: process.version, platform: process.platform, dataDir: fixture.dataDir, port: hub.port },
     },
   });
   assert.equal(hub.scheduler.getAdapter('agy').idleTimeoutMs, 600000);
-  assert.equal((await hub.request('/settings/test-wecom', 'POST')).body.error, 'INVALID_INPUT');
 
-  const hook = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fixture';
-  const patch = { max_chain_depth: 0, idle_session_minutes: 25, default_cwd: configuredCwd, wecom_webhook: hook };
+  const patch = { max_chain_depth: 0, idle_session_minutes: 25, default_cwd: configuredCwd };
   const updated = await hub.request('/settings', 'PATCH', patch);
   assert.equal(updated.status, 200);
   assert.deepEqual(updated.body.settings, { ...patch, approval_escalation_minutes: 0, ...handoffDefaults });
   assert.equal(hub.coordinator.maxChainDepth, 0);
   assert.equal(adapters.agy.idleTimeoutMs, 1500000);
   assert.equal(hub.scheduler.getAdapter('codex').idleTimeoutMs, 1500000);
-  assert.deepEqual(await hub.request('/settings/test-wecom', 'POST'), { status: 200, body: { ok: true } });
-  assert.equal(notifications[0].url, hook);
-  assert.match(notifications[0].markdown.content, /测试通知发送成功/);
 
   const [gm] = hub.db.listAgents();
-  const { run } = hub.scheduler.sendTask(gm.id, 'notify with new webhook');
+  const { run } = hub.scheduler.sendTask(gm.id, 'run after settings update');
   await until(() => adapters.agy.sessions.has(gm.id));
   adapters.agy.finish(gm.id);
-  await until(() => notifications.length === 2);
-  assert.equal(hub.db.getRun(run.id).status, 'completed');
-  assert.equal(notifications[1].url, hook);
-  assert.match(notifications[1].markdown.content, /已完成/);
+  await until(() => hub.db.getRun(run.id).status === 'completed');
 
   adapters = { agy: interactiveAdapter(), codex: interactiveAdapter() };
-  hub = await fixture.open({ ...options, maxChainDepth: 12, wecom: { webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fallback' } });
+  hub = await fixture.open({ ...options, maxChainDepth: 12 });
   assert.deepEqual((await hub.request('/settings')).body.settings, { ...patch, approval_escalation_minutes: 0, ...handoffDefaults });
   assert.equal(hub.coordinator.maxChainDepth, 0);
   assert.equal(hub.scheduler.getAdapter('agy').idleTimeoutMs, 1500000);
   assert.equal(hub.scheduler.getAdapter('codex').idleTimeoutMs, 1500000);
-  assert.equal((await hub.request('/settings', 'PATCH', { wecom_webhook: '' })).body.settings.wecom_webhook, null);
-  hub = await fixture.open({ ...options, wecom: { webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fallback' } });
-  assert.equal((await hub.request('/settings')).body.settings.wecom_webhook, null);
-  assert.equal((await hub.request('/settings/test-wecom', 'POST')).status, 400);
-  assert.equal(notifications.length, 2);
 });
 
-test('settings validation is atomic and the WeCom test can use an override and report upstream errors', async t => {
+test('settings validation is atomic and rejects invalid fields', async t => {
   const fixture = hubFixture(t);
-  const keys = [];
-  const configured = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=configured';
-  const hub = await fixture.open({
-    maxChainDepth: 4, wecom: { webhook: configured },
-    fetchImpl: async url => {
-      const key = url.searchParams.get('key');
-      keys.push(key);
-      if (key === 'reject') return new Response('{"errcode":93000}');
-      if (key === 'unavailable') return new Response(null, { status: 503 });
-      return new Response('{"errcode":0}');
-    },
-  });
+  const hub = await fixture.open({ maxChainDepth: 4 });
   assert.equal((await hub.request('/settings')).body.settings.max_chain_depth, 4);
   for (const patch of [
     { max_chain_depth: 31 }, { max_chain_depth: -1 }, { max_chain_depth: '6' },
     { idle_session_minutes: 0 }, { idle_session_minutes: 121 }, { idle_session_minutes: 10.5 },
     { default_cwd: join(fixture.dataDir, 'absent') }, { default_cwd: 'relative' },
-    { default_cwd: join(fixture.dataDir, 'hub.sqlite') }, { wecom_webhook: 'ftp://example.test' },
-    { wecom_webhook: 'http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=plain' },
-    { wecom_webhook: 'https://evil.example/cgi-bin/webhook/send?key=ssrf' },
-    { wecom_webhook: 1 }, { extra: true }, { max_chain_depth: 1, idle_session_minutes: 0 },
+    { default_cwd: join(fixture.dataDir, 'hub.sqlite') },
+    { extra: true }, { max_chain_depth: 1, idle_session_minutes: 0 },
   ]) {
     const response = await hub.request('/settings', 'PATCH', patch);
     assert.equal(response.status, 400, JSON.stringify(patch));
@@ -220,18 +186,6 @@ test('settings validation is atomic and the WeCom test can use an override and r
   }
   assert.deepEqual(hub.db.getSettings(), {});
   assert.equal(hub.coordinator.maxChainDepth, 4);
-  assert.deepEqual(await hub.request('/settings/test-wecom', 'POST', { webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=override' }),
-    { status: 200, body: { ok: true } });
-  assert.equal((await hub.request('/settings')).body.settings.wecom_webhook, configured);
-  for (const [target, message] of [['reject', /93000/], ['unavailable', /503/]]) {
-    const response = await hub.request('/settings/test-wecom', 'POST', { webhook: `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${target}` });
-    assert.equal(response.status, 502);
-    assert.equal(response.body.error, 'WECOM_FAILED');
-    assert.match(response.body.message, message);
-  }
-  assert.equal((await hub.request('/settings/test-wecom', 'POST', { webhook: 'file:///wecom' })).status, 400);
-  assert.equal((await hub.request('/settings/test-wecom', 'POST', { webhook: 'http://127.0.0.1:8080/hook' })).status, 400);
-  assert.deepEqual(keys, ['override', 'reject', 'unavailable']);
 });
 
 test('engine versions use a cache, support forced refresh, and isolate npm lookup failures', async t => {

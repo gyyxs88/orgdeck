@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { HubDatabase } from '../src/db.mjs';
-import { createWecomNotifier } from '../src/notifier.mjs';
 import { client } from './fixtures/mcp.mjs';
 
 const createAgent = (db, name, role = 'worker') => db.createAgent({ name, role, engine: 'agy', cwd: process.cwd() });
@@ -117,44 +116,6 @@ test('cancelQueuedRun stops only the requested queued run and records a single s
   assert.equal(db.listEvents(review.id).length, 2);
   assert.deepEqual(db.nextQueued(agent.id), other);
   assert.equal(JSON.parse(db.cancelQueuedRun(other.id, 'human_decided').event.payload_json).reason, 'human_decided');
-});
-
-test('WeCom stays quiet during internal review and includes the trail when notifying a human', async () => {
-  const messages = [];
-  const notify = createWecomNotifier({
-    webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test',
-    fetchImpl: async (_url, { body }) => {
-      messages.push(JSON.parse(body).markdown.content);
-      return Response.json({ errcode: 0 });
-    },
-  });
-  const agent = { name: '员工', engine: 'agy' };
-  const dispatch = { status: 'pending_approval', approval_assignee_id: 'manager', prompt: '高危派发' };
-  const review = { source: 'approval', status: 'completed', final_text: '审批结束' };
-  const interaction = { assignee_type: 'agent', kind: 'user_input' };
-  await notify(agent, { status: 'running' }, undefined, interaction);
-  await notify(agent, dispatch);
-  await notify(agent, review);
-  await notify(agent, { ...review, status: 'failed' });
-  assert.deepEqual(messages, []);
-
-  const trail = [
-    { from_name: '主管', from_role: 'manager', note: '请核实\n<范围>' },
-    { from_role: 'gm', note: '复'.repeat(81) },
-  ];
-  await notify(agent, { ...review, escalation_trail_json: JSON.stringify([{ from_name: '旧意见', note: '旧' }]) },
-    undefined, { ...interaction, assignee_type: 'human', escalation_trail: trail });
-  await notify(agent, { ...dispatch, approval_assignee_id: null, escalation_trail_json: JSON.stringify(trail) });
-  await notify(agent, { ...review, escalation_trail_json: '{' }, '超过链深');
-
-  assert.equal(messages.length, 3);
-  assert.match(messages[0], /待用户答复[\s\S]+角色提问/);
-  assert.match(messages[1], /待人工审批[\s\S]+高危派发/);
-  const summary = '\n> 审批意见：主管：请核实 &lt;范围&gt; → gm：' + '复'.repeat(80);
-  assert.ok(messages[0].endsWith(summary));
-  assert.ok(messages[1].endsWith(summary));
-  assert.doesNotMatch(messages[0], /旧意见/);
-  assert.match(messages[2], /链深熔断[\s\S]+超过链深$/);
 });
 
 test('MCP exposes the three approval tools with their input schemas and instructions', async t => {

@@ -15,7 +15,6 @@ import { HubDatabase } from './db.mjs';
 import { createEngineOptions, efforts } from './engine-options.mjs';
 import { HubError } from './hub-error.mjs';
 import { listDirectories, listSshHosts, pickDirectory } from './local-fs.mjs';
-import { createWecomNotifier, parseWecomWebhook, sendWecomTest } from './notifier.mjs';
 import { AgentScheduler, sessionModes } from './scheduler.mjs';
 import { findUpload, saveUpload, uploadBodyLimit } from './uploads.mjs';
 
@@ -92,12 +91,6 @@ function settingDirectory(value) {
   return resolve(value);
 }
 
-function settingWebhook(value, key) {
-  if (value === null || (typeof value === 'string' && !value.trim())) return null;
-  if (!parseWecomWebhook(value)) invalid(key);
-  return value.trim();
-}
-
 function settingsPatch(body) {
   const patch = {};
   for (const [key, value] of Object.entries(body)) {
@@ -107,7 +100,6 @@ function settingsPatch(body) {
     else if (key === 'auto_handoff_tokens') patch[key] = settingInteger(key, value, 0, 2000000);
     else if (key === 'auto_handoff_turns') patch[key] = settingInteger(key, value, 0, 500);
     else if (key === 'default_cwd') patch[key] = settingDirectory(value);
-    else if (key === 'wecom_webhook') patch[key] = settingWebhook(value, key);
     else invalid(key);
   }
   return patch;
@@ -195,32 +187,28 @@ function agentFields(body, current) {
 }
 
 export function createHubServer({
-  dataDir = resolve(root, 'data'), getAdapter, heartbeatMs = 15000, defaultCwd = resolve(root), maxChainDepth, wecom, sshHome,
+  dataDir = resolve(root, 'data'), getAdapter, heartbeatMs = 15000, defaultCwd = resolve(root), maxChainDepth, sshHome,
   cronIntervalMs, enableCron = true, engineOptions = createEngineOptions(), cliManager = createCliManager(),
-  fetchImpl = wecom?.fetchImpl ?? fetch,
 } = {}) {
   const internalToken = randomBytes(32).toString('hex');
   const uploadDir = resolve(dataDir, 'uploads');
   const db = new HubDatabase(resolve(dataDir, 'hub.sqlite'));
-  const { webhook = process.env.AGENT_HUB_WECOM_WEBHOOK } = wecom ?? {};
   const defaults = {
     max_chain_depth: maxChainDepth ?? Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 6),
     idle_session_minutes: 10, approval_escalation_minutes: 0, default_cwd: defaultCwd,
     auto_handoff_tokens: 100000, auto_handoff_turns: 20,
-    wecom_webhook: parseWecomWebhook(webhook) ? webhook.trim() : null,
   };
   const savedSettings = db.getSettings();
   let settings = { ...defaults, ...savedSettings };
+  delete settings.wecom_webhook;
   const scheduler = new AgentScheduler(db, { logDir: resolve(dataDir, 'logs'), uploadDir, getAdapter, getHubContext });
   function applyAutoHandoffSettings() {
     scheduler.setAutoHandoff({ tokens: settings.auto_handoff_tokens, turns: settings.auto_handoff_turns });
   }
   applyAutoHandoffSettings();
   const cron = new CronService(db, scheduler, { intervalMs: cronIntervalMs, enabled: enableCron });
-  const notify = createWecomNotifier({ getWebhook: () => settings.wecom_webhook, fetchImpl });
-  const notifyRun = (run, warning, interaction) => notify(db.getAgent(run.agent_id), run, warning, interaction);
   const coordinator = new HubCoordinator(db, scheduler, {
-    maxChainDepth: settingInteger('max_chain_depth', settings.max_chain_depth, 0, 30), onChainDepthExceeded: notifyRun,
+    maxChainDepth: settingInteger('max_chain_depth', settings.max_chain_depth, 0, 30),
   });
   const approvalRouter = new ApprovalRouter(db, scheduler, {
     escalationTimeoutMs: settings.approval_escalation_minutes * 60 * 1000,
@@ -228,16 +216,6 @@ export function createHubServer({
   if (!getAdapter || savedSettings.idle_session_minutes !== undefined) {
     scheduler.setIdleTimeoutMs(settings.idle_session_minutes * 60 * 1000);
   }
-  const unsubscribeNotifier = scheduler.onRunFinished(notifyRun);
-  const unsubscribeApprovalNotifier = scheduler.subscribe(event => {
-    const { type, payload } = event;
-    const escalated = type === 'approval_escalated';
-    if (escalated ? !payload.toHuman :
-      !['approval_required', 'interaction_required'].includes(type) || payload.assignee_type === 'agent') return;
-    const run = db.getRun(event.run_id);
-    const interaction = type === 'interaction_required' || (escalated && payload.targetType === 'interaction');
-    if (run) void notifyRun(run, undefined, interaction ? payload : undefined);
-  });
   if (!db.listAgents(true).some(agent => agent.role === 'gm')) {
     db.createAgent({ name: '总经理', role: 'gm', engine: 'agy', cwd: settings.default_cwd, pinned: 1 });
   }
@@ -551,17 +529,6 @@ export function createHubServer({
         return reply(res, 200, settingsResponse());
       }
     }
-    if (method === 'POST' && pathname === '/api/settings/test-wecom') {
-      const { webhook = settings.wecom_webhook } = await readBody(req, { allowEmpty: true });
-      const target = settingWebhook(webhook, 'webhook');
-      if (!target) invalid('webhook');
-      try {
-        await sendWecomTest(target, { fetchImpl });
-      } catch (error) {
-        return reply(res, 502, { error: 'WECOM_FAILED', message: error.message });
-      }
-      return reply(res, 200, { ok: true });
-    }
     const engineUpgrade = pathname.match(/^\/api\/engines\/([^/]+)\/upgrade$/);
     if (method === 'POST' && engineUpgrade) return reply(res, 200, await upgradeEngine(engineUpgrade[1]));
     if (method === 'GET') {
@@ -755,8 +722,6 @@ export function createHubServer({
     cron.stop();
     approvalRouter.close();
     coordinator.unsubscribe();
-    unsubscribeNotifier?.();
-    unsubscribeApprovalNotifier?.();
     picker?.abort();
     for (const stream of streams) stream.end();
     const stopped = new Promise((resolve, reject) => {

@@ -25,7 +25,6 @@ async function fixture(t, adapterOptions) {
   });
   const hub = createHubServer({
     dataDir: cwd, defaultCwd: cwd, getAdapter: createAdapterFactory({ agy: adapter }), enableCron: false,
-    wecom: { webhook: '' },
   });
   let closing;
   const close = () => closing ??= hub.close();

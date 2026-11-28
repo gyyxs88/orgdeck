@@ -6,7 +6,6 @@ import test from 'node:test';
 import { createCliManager, selectBinaryPath } from '../src/cli-manager.mjs';
 import { CronService } from '../src/cron.mjs';
 import { HubDatabase } from '../src/db.mjs';
-import { createWecomNotifier, parseWecomWebhook, sendWecomTest } from '../src/notifier.mjs';
 
 function memoryDb(t) {
   const db = new HubDatabase(':memory:');
@@ -138,50 +137,4 @@ test('Windows binary lookup ranks files by executable extension and ignores dire
     const output = [...rejected, ...files.slice(0, i + 1)].join('\r\n');
     assert.equal(selectBinaryPath(output, 'win32'), files[i]);
   }
-});
-
-test('WeCom webhook parsing requires HTTPS and an exact authorized hostname', t => {
-  const previous = process.env.AGENT_HUB_WECOM_ALLOW_HOSTS;
-  t.after(() => {
-    if (previous === undefined) delete process.env.AGENT_HUB_WECOM_ALLOW_HOSTS;
-    else process.env.AGENT_HUB_WECOM_ALLOW_HOSTS = previous;
-  });
-  delete process.env.AGENT_HUB_WECOM_ALLOW_HOSTS;
-
-  const official = 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fixture';
-  const proxy = 'https://proxy.example.test/wecom';
-  assert.equal(parseWecomWebhook(official)?.href, official);
-  assert.equal(parseWecomWebhook(proxy), null);
-  assert.equal(parseWecomWebhook('https://qyapi.weixin.qq.com.example.test/'), null);
-  assert.equal(parseWecomWebhook('https://user:pass@qyapi.weixin.qq.com/'), null);
-  assert.equal(parseWecomWebhook('http://qyapi.weixin.qq.com/'), null);
-  assert.equal(parseWecomWebhook(proxy, { allowAnyHost: true })?.href, proxy);
-  assert.equal(parseWecomWebhook('http://proxy.example.test/', { allowAnyHost: true }), null);
-
-  process.env.AGENT_HUB_WECOM_ALLOW_HOSTS = ' PROXY.EXAMPLE.TEST, backup.example.test ';
-  assert.equal(parseWecomWebhook(proxy)?.href, proxy);
-  assert.equal(parseWecomWebhook('https://backup.example.test/')?.hostname, 'backup.example.test');
-  assert.equal(parseWecomWebhook('https://sub.proxy.example.test/'), null);
-  assert.equal(parseWecomWebhook('http://proxy.example.test/'), null);
-});
-
-test('WeCom sends the Agy permission label and rejects HTTP before fetching', async t => {
-  const agent = { name: 'Audit agent', engine: 'agy' };
-  const run = { status: 'running', started_at: '2026-01-05T08:00:00Z' };
-  const interaction = { kind: 'acp_permission' };
-  const fetchImpl = t.mock.fn(async () => new Response('{"errcode":0}'));
-  let webhook = 'http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fixture';
-  const notify = createWecomNotifier({ getWebhook: () => webhook, fetchImpl });
-
-  assert.equal(createWecomNotifier({ webhook, fetchImpl }), undefined);
-  await assert.rejects(sendWecomTest(webhook, { fetchImpl }), /无效的企微 Webhook 地址/);
-  await notify(agent, run, null, interaction);
-  assert.equal(fetchImpl.mock.callCount(), 0);
-
-  webhook = webhook.replace('http:', 'https:');
-  await notify(agent, run, null, interaction);
-  assert.equal(fetchImpl.mock.callCount(), 1);
-  const [url, request] = fetchImpl.mock.calls[0].arguments;
-  assert.equal(url.href, webhook);
-  assert.match(JSON.parse(request.body).markdown.content, /Agy 工具权限审批/);
 });

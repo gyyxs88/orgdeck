@@ -30,8 +30,7 @@ function interactiveAdapter({ interrupt, ...methods } = {}) {
 async function fixture(t, { adapter = interactiveAdapter(), ...options } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'agent-hub-phase10-runtime-'));
   const hub = createHubServer({
-    dataDir: cwd, defaultCwd: cwd, enableCron: false, getAdapter: () => adapter,
-    wecom: { webhook: null }, ...options,
+    dataDir: cwd, defaultCwd: cwd, enableCron: false, getAdapter: () => adapter, ...options,
   });
   let closing;
   const close = () => closing ??= hub.close();
@@ -280,7 +279,6 @@ test('HTTP errors after headers end the response and missing approval rows do no
   const agent = addAgent({ require_approval: 1 });
   const readRun = db.getRun.bind(db);
   const getRun = t.mock.method(db, 'getRun', id => {
-    // The second lookup is by the notifier, after createRun has returned the row.
     return getRun.mock.callCount() === 1 ? undefined : readRun(id);
   });
   const events = [];
@@ -294,11 +292,8 @@ test('HTTP errors after headers end the response and missing approval rows do no
 test('shutdown is bounded and ignores adapter callbacks that arrive after SQLite closes', { timeout: 12000 }, async t => {
   const interrupted = Promise.withResolvers();
   const adapter = interactiveAdapter({ interrupt: () => interrupted.promise });
-  const notify = t.mock.fn();
   const errors = t.mock.method(console, 'error', () => {});
-  const { db, scheduler, addAgent, close } = await fixture(t, {
-    adapter, wecom: { webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fixture' }, fetchImpl: notify,
-  });
+  const { db, scheduler, addAgent, close } = await fixture(t, { adapter });
   const agent = addAgent();
   const { run } = scheduler.sendTask(agent.id, 'wait forever');
   const turn = await until(() => adapter.turns[0]);
@@ -315,5 +310,4 @@ test('shutdown is bounded and ignores adapter callbacks that arrive after SQLite
   assert.equal((await stop).status, 'stopped');
   assert.equal(scheduler.activeRuns.size, 0);
   assert.equal(errors.mock.callCount(), 0);
-  assert.equal(notify.mock.callCount(), 0);
 });

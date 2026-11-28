@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { CronService } from '../src/cron.mjs';
 import { HubDatabase } from '../src/db.mjs';
-import { createWecomNotifier } from '../src/notifier.mjs';
 import { client } from './fixtures/mcp.mjs';
 
 const createAgent = db => db.createAgent({ name: '主管', role: 'manager', engine: 'agy', cwd: process.cwd() });
@@ -124,30 +123,6 @@ test('Cron tick and triggerNow pass default and explicit session modes to sendTa
       source: 'cron', queue: true, sessionMode: modes[index],
     }]),
   );
-});
-
-test('WeCom suppresses handoff terminal messages and preserves task, warning and human interaction notifications', async () => {
-  const messages = [];
-  const notify = createWecomNotifier({
-    webhook: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test',
-    fetchImpl: async (_url, { body }) => {
-      messages.push(JSON.parse(body).markdown.content);
-      return Response.json({ errcode: 0 });
-    },
-  });
-  const agent = { name: '主管', engine: 'agy' };
-  const handoff = { source: 'handoff', status: 'completed', final_text: '交接结果' };
-  await notify(agent, handoff);
-  await notify(agent, { ...handoff, status: 'failed' });
-  assert.deepEqual(messages, []);
-
-  await notify(agent, { source: 'user', status: 'completed', final_text: '正常任务结果' });
-  await notify(agent, handoff, '超过链深');
-  await notify(agent, handoff, undefined, { assignee_type: 'human', kind: 'user_input' });
-  assert.equal(messages.length, 3);
-  assert.match(messages[0], /已完成[\s\S]+正常任务结果/);
-  assert.match(messages[1], /链深熔断[\s\S]+超过链深/);
-  assert.match(messages[2], /待用户答复[\s\S]+角色提问/);
 });
 
 test('MCP exposes session modes, handoff fields and instructions', async t => {
