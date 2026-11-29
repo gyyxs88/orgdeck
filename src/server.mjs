@@ -23,6 +23,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const assets = new Map([
   ['/', ['index.html', 'text/html']],
   ['/index.html', ['index.html', 'text/html']],
+  ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
   ['/style.css', ['style.css', 'text/css']],
   ['/app.js', ['app.js', 'text/javascript']],
   ['/canvas.js', ['canvas.js', 'text/javascript']],

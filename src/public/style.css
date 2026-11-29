@@ -269,11 +269,9 @@ button, input, select, textarea { font: inherit; color: inherit; }
   border-radius: 9px;
   display: grid;
   place-items: center;
-  background: linear-gradient(135deg, rgba(245, 158, 11, 0.25), rgba(99, 102, 241, 0.28));
-  border: 1px solid rgba(129, 140, 248, 0.38);
-  color: #e0e7ff;
+  flex-shrink: 0;
 }
-.brand-mark svg { width: 17px; height: 17px; }
+.brand-mark img, .brand-mark svg { width: 32px; height: 32px; display: block; }
 .brand-text h1 { font-size: 14.5px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.15; }
 .brand-sub { font-size: 11px; color: var(--text-muted); }
 
