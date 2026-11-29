@@ -53,6 +53,11 @@ function buildCodeBlock(lang, code) {
   return wrap;
 }
 
+function isTableSeparator(line) {
+  const trimmed = line.trim();
+  return trimmed.includes('-') && /^[\s|:-]+$/.test(trimmed);
+}
+
 export function renderMarkdown(text) {
   const container = el('div', 'answer-card');
   const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
@@ -62,9 +67,9 @@ export function renderMarkdown(text) {
     const line = lines[i];
     if (!line.trim()) { i++; continue; }
 
-    const fence = line.match(/^```([\w.+-]*)\s*$/);
+    const fence = line.match(/^```(.*)$/);
     if (fence) {
-      const lang = fence[1];
+      const lang = fence[1].trim();
       const buf = [];
       i++;
       while (i < lines.length && !/^```\s*$/.test(lines[i])) buf.push(lines[i++]);
@@ -79,7 +84,7 @@ export function renderMarkdown(text) {
       continue;
     }
 
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
     if (heading) {
       const h = el('h' + heading[1].length);
       appendInline(h, heading[2]);
@@ -99,7 +104,7 @@ export function renderMarkdown(text) {
       continue;
     }
 
-    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?\s*[:\-]+[\s|:\-]+\s*$/.test(lines[i + 1])) {
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const parseRow = row => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
       const table = el('table');
       const thead = el('thead');
@@ -127,11 +132,11 @@ export function renderMarkdown(text) {
       continue;
     }
 
-    const listMatch = line.match(/^\s*([-*+]|\d+\.)\s+(.+)$/);
+    const listMatch = line.match(/^\s*([-*+]|\d+\.)\s+(.*)$/);
     if (listMatch) {
       const ordered = /\d+\./.test(listMatch[1]);
       const list = el(ordered ? 'ol' : 'ul');
-      const itemRe = ordered ? /^\s*\d+\.\s+(.+)$/ : /^\s*[-*+]\s+(.+)$/;
+      const itemRe = ordered ? /^\s*\d+\.\s+(.*)$/ : /^\s*[-*+]\s+(.*)$/;
       while (i < lines.length) {
         const m = lines[i].match(itemRe);
         if (!m) break;
@@ -145,18 +150,18 @@ export function renderMarkdown(text) {
     }
 
     const para = [];
-    while (
+    do {
+      para.push(lines[i++]);
+    } while (
       i < lines.length &&
       lines[i].trim() &&
       !/^```/.test(lines[i]) &&
-      !/^#{1,4}\s+/.test(lines[i]) &&
+      !/^#{1,6}\s+/.test(lines[i]) &&
       !/^>\s?/.test(lines[i]) &&
       !/^\s*([-*+]|\d+\.)\s+/.test(lines[i]) &&
       !/^(-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i]) &&
-      !(lines[i].includes('|') && i + 1 < lines.length && /^\s*\|?\s*[:\-]+[\s|:\-]+\s*$/.test(lines[i + 1]))
-    ) {
-      para.push(lines[i++]);
-    }
+      !(lines[i].includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+    );
     const p = el('p');
     para.forEach((seg, idx) => {
       if (idx > 0) p.append(el('br'));
