@@ -53,6 +53,51 @@ function buildCodeBlock(lang, code) {
   return wrap;
 }
 
+const listItemRe = /^(\s*)([-*+]|\d+\.)\s+(.*)$/;
+
+function parseList(lines, startIndex) {
+  const first = lines[startIndex].match(listItemRe);
+  const baseIndent = first[1].length;
+  const ordered = /\d+\./.test(first[2]);
+  const list = el(ordered ? 'ol' : 'ul');
+  if (ordered) {
+    const startNum = Number.parseInt(first[2], 10);
+    if (Number.isFinite(startNum) && startNum !== 1) list.start = startNum;
+  }
+  let i = startIndex;
+  while (i < lines.length) {
+    if (!lines[i].trim()) {
+      let next = i + 1;
+      while (next < lines.length && !lines[next].trim()) next++;
+      const peek = next < lines.length ? lines[next].match(listItemRe) : null;
+      if (peek && peek[1].length === baseIndent && /\d+\./.test(peek[2]) === ordered) {
+        i = next;
+        continue;
+      }
+      break;
+    }
+    const m = lines[i].match(listItemRe);
+    if (!m) break;
+    const indent = m[1].length;
+    const itemOrdered = /\d+\./.test(m[2]);
+    if (indent < baseIndent) break;
+    if (indent === baseIndent && itemOrdered !== ordered) break;
+    if (indent > baseIndent) {
+      const parentLi = list.lastElementChild ?? list.children?.[list.children.length - 1];
+      if (!parentLi) break;
+      const nested = parseList(lines, i);
+      parentLi.append(nested.node);
+      i = nested.nextIndex;
+      continue;
+    }
+    const li = el('li');
+    appendInline(li, m[3]);
+    list.append(li);
+    i++;
+  }
+  return { node: list, nextIndex: i };
+}
+
 function isTableSeparator(line) {
   const trimmed = line.trim();
   return trimmed.includes('-') && /^[\s|:-]+$/.test(trimmed);
@@ -132,20 +177,10 @@ export function renderMarkdown(text) {
       continue;
     }
 
-    const listMatch = line.match(/^\s*([-*+]|\d+\.)\s+(.*)$/);
-    if (listMatch) {
-      const ordered = /\d+\./.test(listMatch[1]);
-      const list = el(ordered ? 'ol' : 'ul');
-      const itemRe = ordered ? /^\s*\d+\.\s+(.*)$/ : /^\s*[-*+]\s+(.*)$/;
-      while (i < lines.length) {
-        const m = lines[i].match(itemRe);
-        if (!m) break;
-        const li = el('li');
-        appendInline(li, m[1]);
-        list.append(li);
-        i++;
-      }
-      container.append(list);
+    if (listItemRe.test(line)) {
+      const parsed = parseList(lines, i);
+      container.append(parsed.node);
+      i = parsed.nextIndex;
       continue;
     }
 
