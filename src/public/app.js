@@ -51,6 +51,7 @@ let settingsFormDirty = false;
 let historyDeferred = false;
 const draftApprovalReasons = new Map();
 const draftInteractionValues = new Map();
+const liveSessionIds = new Map();
 
 const interactionLabels = {
   command_approval: '命令执行审批',
@@ -433,9 +434,10 @@ function renderChatHeader(force = false) {
     ? 'Codex 运行中 · 输入补充指令按 Ctrl+Enter 实时插话纠偏，或勾选「忙时排队」排入下一轮…'
     : '输入指令或消息… 支持 Ctrl+V 粘贴截图、拖拽图片';
 
-  $('session-id').textContent = agent.session_id || '尚未建立';
-  $('session-id').title = agent.session_id || '';
-  $('copy-session').disabled = !agent.session_id;
+  const displaySessionId = agent.session_id || (busy ? liveSessionIds.get(agent.id) : null);
+  $('session-id').textContent = displaySessionId || '尚未建立';
+  $('session-id').title = displaySessionId || '';
+  $('copy-session').disabled = !displaySessionId;
   $('handoff-session').disabled = !agent.session_id || busy || Boolean(agent.archived);
   $('reset-session').disabled = !agent.session_id || busy;
 
@@ -498,7 +500,15 @@ async function loadHistory() {
   scheduleHistory();
   const history = await Promise.all(rows.map(run => api('/runs/' + run.id + '/events')));
   if (activeChatId !== agentId || version !== historyVersion) return;
-  for (const event of history.flat()) remember(event);
+  liveSessionIds.delete(agentId);
+  for (const event of history.flat()) {
+    remember(event);
+    const run = snapshot.get(event.run_id);
+    if (event.type === 'session' && event.payload?.sessionId && run?.status === 'running' && run.session_mode !== 'ephemeral') {
+      liveSessionIds.set(agentId, event.payload.sessionId);
+    }
+  }
+  renderChatHeader(false);
   scheduleHistory();
 }
 
@@ -870,6 +880,11 @@ stream.onmessage = ({ data }) => {
     canvas.setLiveNote(event.agent_id, '继续执行中…');
     loadAgents().catch(err => notifyGlobal(err.message));
     if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
+  } else if (event.type === 'session' && payload.sessionId) {
+    if (runs.get(event.run_id)?.session_mode !== 'ephemeral') {
+      liveSessionIds.set(event.agent_id, payload.sessionId);
+      if (event.agent_id === activeChatId && $('chat-dialog').open) renderChatHeader(false);
+    }
   } else if (event.type === 'steer_ready') {
     const target = allAgents.find(a => a.id === event.agent_id);
     if (target) target.can_steer = true;
@@ -895,6 +910,7 @@ stream.onmessage = ({ data }) => {
       }
       canvas.setLiveNote(event.agent_id, payload.status === 'queued' ? '排队中…' : '正在执行任务…');
     } else if (['completed', 'failed', 'stopped', 'rejected'].includes(payload.status)) {
+      liveSessionIds.delete(event.agent_id);
       canvas.setLiveNote(event.agent_id, '');
       if (payload.status === 'completed' || payload.status === 'failed') {
         const agent = allAgents.find(a => a.id === event.agent_id);
@@ -941,7 +957,10 @@ for (const field of fields) {
 
 $('copy-session').onclick = async () => {
   try {
-    await navigator.clipboard.writeText(currentAgent().session_id);
+    const agent = currentAgent();
+    const sid = agent?.session_id || liveSessionIds.get(agent?.id);
+    if (!sid) return;
+    await navigator.clipboard.writeText(sid);
     report({ message: '已复制会话 ID' }, 'notice', 'info');
     setTimeout(() => { if ($('notice').textContent === '已复制会话 ID') report(); }, 1500);
   } catch (error) { report(error); }
