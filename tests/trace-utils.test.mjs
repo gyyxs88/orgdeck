@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildTraceItems,
+  buildTurnTimeline,
   formatToolInput,
   formatToolOutput,
   isCommandTool,
@@ -87,4 +88,59 @@ test('buildTraceItems handles standalone tool_result and non-zero exit codes gra
   assert.equal(items.length, 1);
   assert.equal(summarizeToolTitle(items[0].call, items[0].result), 'rg foo');
   assert.deepEqual(summarizeToolStatus(items[0].call, items[0].result), { status: 'failed', label: '✕ 退出 2 · 1.5s' });
+});
+
+test('buildTurnTimeline preserves true chronological interleaving across commentary, tool batches, and steers', () => {
+  const records = [
+    { id: 1, type: 'text', payload: { itemId: 'msg-1', delta: true, text: '先检查 ' } },
+    { id: 2, type: 'text', payload: { itemId: 'msg-1', delta: true, text: '212 修订版。' } },
+    { id: 3, type: 'tool_call', payload: { id: 'exec-1', type: 'commandExecution', command: 'ls /work' } },
+    { id: 4, type: 'tool_result', payload: { id: 'exec-1', type: 'commandExecution', exitCode: 0, durationMs: 250, aggregatedOutput: 'ok' } },
+    { id: 5, type: 'text', payload: { itemId: 'msg-2', delta: true, text: '发现三处兼容问题，继续修正。' } },
+    { id: 6, type: 'steer', payload: { text: '顺便看下 Redis 文件名' } },
+    { id: 7, type: 'tool_call', payload: { id: 'exec-2', type: 'commandExecution', command: 'find /backup' } },
+  ];
+
+  // While running: earlier batch is auto-collapsed (isActive=false), trailing batch is active (isActive=true).
+  const live = buildTurnTimeline(records, { status: 'running' });
+  assert.deepEqual(live.blocks.map(b => b.kind), ['text', 'trace', 'text', 'steer', 'trace']);
+  assert.equal(live.blocks[0].text, '先检查 212 修订版。');
+  assert.equal(live.blocks[1].isActive, false);
+  assert.equal(live.blocks[1].toolCallCount, 1);
+  assert.equal(live.blocks[1].durationMs, 250);
+  assert.equal(live.blocks[2].text, '发现三处兼容问题，继续修正。');
+  assert.equal(live.blocks[4].isActive, true);
+  assert.equal(live.totalToolCalls, 2);
+  assert.equal(live.latestStep, 'find /backup');
+
+  // Once completed with final text covering streamed messages, no duplication and last text is marked isFinal.
+  const doneRecords = [
+    ...records,
+    { id: 8, type: 'tool_result', payload: { id: 'exec-2', type: 'commandExecution', exitCode: 0, durationMs: 400, aggregatedOutput: 'done' } },
+    { id: 9, type: 'text', payload: { itemId: 'msg-3', delta: true, text: '全部验收通过。' } },
+  ];
+  const done = buildTurnTimeline(doneRecords, {
+    status: 'completed',
+    finalText: '先检查 212 修订版。\n\n发现三处兼容问题，继续修正。\n\n全部验收通过。',
+  });
+  assert.deepEqual(done.blocks.map(b => b.kind), ['text', 'trace', 'text', 'steer', 'trace', 'text']);
+  assert.equal(done.blocks[1].isActive, false);
+  assert.equal(done.blocks[4].isActive, false);
+  assert.equal(done.blocks[0].isFinal, false);
+  assert.equal(done.blocks[5].isFinal, true);
+  assert.equal(done.blocks[5].text, '全部验收通过。');
+});
+
+test('buildTurnTimeline splits Agy ACP text chunks sharing one itemId when tool calls intervene', () => {
+  const records = [
+    { id: 1, type: 'text', payload: { itemId: 'acp-msg-1', delta: true, text: '我先查一下日志。' } },
+    { id: 2, type: 'tool_call', payload: { toolCallId: 't1', tool_name: 'read_file' } },
+    { id: 3, type: 'tool_result', payload: { toolCallId: 't1', status: 'completed', output: 'ok' } },
+    { id: 4, type: 'text', payload: { itemId: 'acp-msg-1', delta: true, text: '查完了，没有异常。' } },
+  ];
+  const tl = buildTurnTimeline(records, { status: 'completed', finalText: '我先查一下日志。查完了，没有异常。' });
+  assert.deepEqual(tl.blocks.map(b => b.kind), ['text', 'trace', 'text']);
+  assert.equal(tl.blocks[0].text, '我先查一下日志。');
+  assert.equal(tl.blocks[2].text, '查完了，没有异常。');
+  assert.equal(tl.blocks[2].isFinal, true);
 });

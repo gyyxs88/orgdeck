@@ -211,3 +211,164 @@ export function buildTraceItems(records) {
 
   return { items, toolCallCount, thoughtCount, latestStep };
 }
+
+function itemDurationMs(resultPayload) {
+  if (!resultPayload) return 0;
+  if (Number.isFinite(resultPayload.durationMs) && resultPayload.durationMs >= 0) return resultPayload.durationMs;
+  if (Number.isFinite(resultPayload.completedAtMs) && Number.isFinite(resultPayload.startedAtMs)) {
+    return Math.max(0, resultPayload.completedAtMs - resultPayload.startedAtMs);
+  }
+  return 0;
+}
+
+function normalizeCompactText(text) {
+  return String(text ?? '').replace(/\s+/g, '');
+}
+
+export function buildTurnTimeline(records, { finalText = null, status = 'completed' } = {}) {
+  const blocks = [];
+  const textByItemId = new Map();
+  const toolByKey = new Map();
+  let traceBatchIndex = 0;
+  let totalToolCalls = 0;
+  let totalThoughts = 0;
+
+  const ensureTraceBatch = () => {
+    const last = blocks.at(-1);
+    if (last?.kind === 'trace') return last;
+    const batch = {
+      kind: 'trace',
+      index: traceBatchIndex++,
+      items: [],
+      toolCallCount: 0,
+      thoughtCount: 0,
+      thoughtByItem: new Map(),
+    };
+    blocks.push(batch);
+    return batch;
+  };
+
+  for (const event of records) {
+    const payload = event.payload ?? {};
+    if (event.type === 'text') {
+      const itemId = payload.itemId ?? null;
+      const chunk = payload.text ?? '';
+      if (itemId && !payload.delta && textByItemId.has(itemId)) {
+        textByItemId.get(itemId).text = chunk;
+        continue;
+      }
+      const last = blocks.at(-1);
+      if (last?.kind === 'text' && last.itemId === itemId) {
+        last.text = payload.delta || !itemId ? last.text + chunk : chunk;
+      } else {
+        const block = { kind: 'text', itemId, text: chunk, isFinal: false };
+        blocks.push(block);
+        if (itemId && !textByItemId.has(itemId)) textByItemId.set(itemId, block);
+      }
+    } else if (event.type === 'steer') {
+      blocks.push({ kind: 'steer', payload });
+    } else if (event.type === 'thought') {
+      const batch = ensureTraceBatch();
+      if (payload.itemId && payload.delta) {
+        let item = batch.thoughtByItem.get(payload.itemId);
+        if (!item) {
+          batch.thoughtCount++;
+          totalThoughts++;
+          item = { kind: 'thought', key: `thought:${batch.index}:${payload.itemId}`, title: '实时推理过程', text: '' };
+          batch.thoughtByItem.set(payload.itemId, item);
+          batch.items.push(item);
+        }
+        item.text += payload.text ?? '';
+        const preview = firstLine(item.text);
+        if (preview) item.title = truncate(preview, 88);
+      } else {
+        batch.thoughtCount++;
+        totalThoughts++;
+        const text = payload.text ?? (payload.tokens ? payload.tokens + ' tokens' : JSON.stringify(payload, null, 2));
+        batch.items.push({
+          kind: 'thought',
+          key: 'thought-ev:' + event.id,
+          title: payload.tokens ? payload.tokens + ' tokens' : truncate(firstLine(text) || '推理思考', 88),
+          text,
+        });
+      }
+    } else if (event.type === 'tool_call') {
+      const batch = ensureTraceBatch();
+      batch.toolCallCount++;
+      totalToolCalls++;
+      const traceKey = toolTraceKey(payload);
+      const item = {
+        kind: 'tool',
+        key: traceKey ? 'tool:' + traceKey : 'tool-ev:' + event.id,
+        call: payload,
+        result: null,
+      };
+      if (traceKey) toolByKey.set(traceKey, item);
+      batch.items.push(item);
+    } else if (event.type === 'tool_result') {
+      const traceKey = toolTraceKey(payload);
+      const existing = traceKey ? toolByKey.get(traceKey) : null;
+      if (existing) {
+        existing.result = payload;
+      } else {
+        const batch = ensureTraceBatch();
+        batch.toolCallCount++;
+        totalToolCalls++;
+        const item = {
+          kind: 'tool',
+          key: traceKey ? 'tool:' + traceKey : 'tool-ev:' + event.id,
+          call: null,
+          result: payload,
+        };
+        if (traceKey) toolByKey.set(traceKey, item);
+        batch.items.push(item);
+      }
+    }
+  }
+
+  const timeline = blocks.filter(b => b.kind !== 'text' || b.text.trim().length > 0);
+  const textBlocks = timeline.filter(b => b.kind === 'text');
+  const isTurnRunning = status === 'running' || status === 'queued';
+  if (typeof finalText === 'string' && finalText.trim()) {
+    if (!textBlocks.length) {
+      timeline.push({ kind: 'text', itemId: null, text: finalText, isFinal: true });
+    } else {
+      const normFinal = normalizeCompactText(finalText);
+      const normJoined = normalizeCompactText(textBlocks.map(b => b.text).join(' '));
+      const covered = normJoined === normFinal || normJoined.includes(normFinal) || normFinal.includes(normJoined);
+      if (!covered) {
+        timeline.push({ kind: 'text', itemId: null, text: finalText, isFinal: true });
+      } else if (!isTurnRunning) {
+        textBlocks.at(-1).isFinal = true;
+      }
+    }
+  } else if (!isTurnRunning && textBlocks.length) {
+    textBlocks.at(-1).isFinal = true;
+  }
+
+  let latestStep = '';
+  for (let i = 0; i < timeline.length; i++) {
+    const block = timeline[i];
+    if (block.kind !== 'trace') continue;
+    let batchLatest = '';
+    let durationMs = 0;
+    let failedCount = 0;
+    for (const item of block.items) {
+      if (item.kind === 'tool') {
+        batchLatest = summarizeToolTitle(item.call, item.result, 56);
+        durationMs += itemDurationMs(item.result);
+        if (summarizeToolStatus(item.call, item.result).status === 'failed') failedCount++;
+      } else if (item.kind === 'thought') {
+        batchLatest = item.title || '推理思考';
+      }
+    }
+    block.latestStep = batchLatest;
+    block.durationMs = durationMs;
+    block.failedCount = failedCount;
+    block.isActive = isTurnRunning && i === timeline.length - 1;
+    delete block.thoughtByItem;
+    if (batchLatest) latestStep = batchLatest;
+  }
+
+  return { blocks: timeline, totalToolCalls, totalThoughts, latestStep };
+}

@@ -1,6 +1,6 @@
 import { FlowCanvas, formatElapsed, formatTokens } from './canvas.js';
 import { renderMarkdown } from './markdown.js';
-import { buildTraceItems, formatToolInput, formatToolOutput, isCommandTool, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
+import { buildTurnTimeline, formatShortDuration, formatToolInput, formatToolOutput, isCommandTool, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
 
 const $ = id => document.getElementById(id);
 const fields = ['model', 'effort', 'service_tier', 'permission_mode'];
@@ -643,67 +643,12 @@ function renderHistory() {
     const records = [...(events.get(run.id)?.values() ?? [])].sort((a, b) => a.seq - b.seq);
     const status = records.filter(e => e.type === 'status').at(-1)?.payload.status ?? run.status;
     const final = records.find(e => e.type === 'final')?.payload.text ?? run.final_text;
-    const parts = new Map();
-    const steerNodes = [];
     const failures = new Set();
-
     for (const event of records) {
-      const payload = event.payload;
-      if (event.type === 'text') {
-        if (payload.itemId) {
-          const prev = parts.get(payload.itemId) ?? '';
-          parts.set(payload.itemId, payload.delta ? prev + (payload.text ?? '') : (payload.text ?? ''));
-        } else {
-          parts.set('delta', (parts.get('delta') ?? '') + (payload.text ?? ''));
-        }
-      } else if (event.type === 'steer') {
-        const bubble = el('div', 'steer-bubble');
-        bubble.append(el('span', 'steer-tag', '⚡ 运行中插话纠偏'));
-        if (payload.text) bubble.append(el('div', 'steer-text', payload.text));
-        if (Array.isArray(payload.attachments) && payload.attachments.length) {
-          bubble.append(buildImageThumbs(payload.attachments));
-        }
-        steerNodes.push(bubble);
-      } else if (event.type === 'error' && payload.message) {
-        failures.add(payload.message);
-      }
+      if (event.type === 'error' && event.payload?.message) failures.add(event.payload.message);
     }
 
-    const { items: traceItems, toolCallCount, thoughtCount, latestStep } = buildTraceItems(records);
-    const traceNodes = traceItems.map(item => {
-      const detail = el('details', 'trace-item');
-      detail.dataset.key = item.key;
-      detail.dataset.kind = item.kind;
-      detail.open = openKeys.has(item.key);
-      const summary = el('summary');
-      if (item.kind === 'thought') {
-        summary.append(el('span', 'trace-tag', '思考'), el('span', 'trace-name', item.title || '推理思考'));
-        detail.append(summary, el('pre', '', item.text ?? ''));
-      } else {
-        const st = summarizeToolStatus(item.call, item.result);
-        detail.dataset.status = st.status;
-        const kindLabel = isCommandTool(item.call ?? item.result) ? '命令' : '工具';
-        const title = summarizeToolTitle(item.call, item.result, 88);
-        summary.append(
-          el('span', 'trace-tag', kindLabel),
-          el('span', 'trace-name', title),
-          el('span', 'trace-meta', st.label)
-        );
-        const body = el('div', 'trace-body');
-        if (item.call) {
-          body.append(
-            el('div', 'trace-section-label', kindLabel === '命令' ? '执行命令' : '调用参数'),
-            el('pre', '', formatToolInput(item.call, item.result))
-          );
-        }
-        body.append(
-          el('div', 'trace-section-label', '执行结果'),
-          el('pre', '', item.result ? formatToolOutput(item.result) : '等待返回结果…')
-        );
-        detail.append(summary, body);
-      }
-      return detail;
-    });
+    const { blocks: timeline, totalToolCalls, latestStep } = buildTurnTimeline(records, { finalText: final, status });
 
     const article = el('article', 'turn');
     const userBlock = el('div', 'turn-user-block');
@@ -737,42 +682,91 @@ function renderHistory() {
     article.append(userBlock);
 
     const assistantBlock = el('div', 'turn-assistant-block');
-    if (traceNodes.length) {
-      const isTraceActive = (status === 'running' || status === 'queued') && final == null;
-      const groupKey = 'trace-group:' + run.id;
-      const prevGroup = prevTraceGroups.get(groupKey);
-      const group = el('details', 'trace-group');
-      group.dataset.key = groupKey;
-      group.dataset.active = isTraceActive ? '1' : '0';
-      if (!prevGroup) group.open = isTraceActive;
-      else if (prevGroup.wasActive && !isTraceActive) group.open = false;
-      else group.open = prevGroup.open;
+    for (const block of timeline) {
+      if (block.kind === 'text') {
+        const md = renderMarkdown(block.text);
+        if (!block.isFinal) md.className = 'commentary-block';
+        assistantBlock.append(md);
+      } else if (block.kind === 'steer') {
+        const bubble = el('div', 'steer-bubble');
+        bubble.append(el('span', 'steer-tag', '⚡ 运行中插话纠偏'));
+        if (block.payload?.text) bubble.append(el('div', 'steer-text', block.payload.text));
+        if (Array.isArray(block.payload?.attachments) && block.payload.attachments.length) {
+          bubble.append(buildImageThumbs(block.payload.attachments));
+        }
+        assistantBlock.append(bubble);
+      } else if (block.kind === 'trace' && block.items.length) {
+        const isTraceActive = block.isActive;
+        const groupKey = `trace-group:${run.id}:${block.index}`;
+        const prevGroup = prevTraceGroups.get(groupKey);
+        const group = el('details', 'trace-group');
+        group.dataset.key = groupKey;
+        group.dataset.active = isTraceActive ? '1' : '0';
+        if (!prevGroup) group.open = isTraceActive;
+        else if (prevGroup.wasActive && !isTraceActive) group.open = false;
+        else group.open = prevGroup.open;
 
-      const stats = [];
-      if (toolCallCount > 0) stats.push(`${toolCallCount} 次工具调用`);
-      if (thoughtCount > 0) stats.push(`${thoughtCount} 段思考`);
-      if (!stats.length) stats.push(`${traceNodes.length} 条执行记录`);
-      const summary = el('summary');
-      summary.append(
-        el('span', 'trace-group-badge', isTraceActive ? '执行中' : '执行过程'),
-        el('span', 'trace-group-summary', stats.join(' · '))
-      );
-      if (isTraceActive && latestStep) {
-        summary.append(el('span', 'trace-group-latest', '当前：' + latestStep));
-      } else if (!isTraceActive) {
-        summary.append(el('span', 'trace-group-hint', '点击展开'));
+        const stats = [];
+        if (block.toolCallCount > 0) stats.push(`${block.toolCallCount} 步操作`);
+        if (block.thoughtCount > 0) stats.push(`${block.thoughtCount} 段思考`);
+        if (!stats.length) stats.push(`${block.items.length} 条记录`);
+        const dur = !isTraceActive && block.durationMs > 0 ? formatShortDuration(block.durationMs) : '';
+
+        const summary = el('summary');
+        if (isTraceActive) summary.append(el('span', 'trace-live-dot', ''));
+        summary.append(el('span', 'trace-group-summary', (isTraceActive ? '正在执行 · ' : '已执行 ') + stats.join(' · ') + (dur ? ` · ${dur}` : '')));
+        if (block.failedCount > 0) summary.append(el('span', 'trace-group-fail', `${block.failedCount} 项异常`));
+        if (isTraceActive && block.latestStep) {
+          summary.append(el('span', 'trace-group-latest', block.latestStep));
+        }
+
+        const traceList = el('div', 'trace-list');
+        for (const item of block.items) {
+          const detail = el('details', 'trace-item');
+          detail.dataset.key = item.key;
+          detail.dataset.kind = item.kind;
+          detail.open = openKeys.has(item.key);
+          const itemSummary = el('summary');
+          if (item.kind === 'thought') {
+            itemSummary.append(
+              el('span', 'trace-glyph', '✦'),
+              el('span', 'trace-verb', '思考'),
+              el('span', 'trace-name', item.title || '推理思考')
+            );
+            detail.append(itemSummary, el('pre', '', item.text ?? ''));
+          } else {
+            const st = summarizeToolStatus(item.call, item.result);
+            detail.dataset.status = st.status;
+            const kindLabel = isCommandTool(item.call ?? item.result) ? '命令' : '工具';
+            const title = summarizeToolTitle(item.call, item.result, 92);
+            const glyph = st.status === 'running' ? '●' : st.status === 'failed' ? '✕' : '✓';
+            const cleanMeta = st.label.replace(/^[✓✕]\s*/, '');
+            itemSummary.append(
+              el('span', 'trace-glyph', glyph),
+              el('span', 'trace-verb', kindLabel),
+              el('span', 'trace-name', title),
+              el('span', 'trace-meta', cleanMeta)
+            );
+            const body = el('div', 'trace-body');
+            if (item.call) {
+              body.append(
+                el('div', 'trace-section-label', kindLabel === '命令' ? '执行命令' : '调用参数'),
+                el('pre', '', formatToolInput(item.call, item.result))
+              );
+            }
+            body.append(
+              el('div', 'trace-section-label', '执行结果'),
+              el('pre', '', item.result ? formatToolOutput(item.result) : '等待返回结果…')
+            );
+            detail.append(itemSummary, body);
+          }
+          traceList.append(detail);
+        }
+        group.append(summary, traceList);
+        assistantBlock.append(group);
+        traceListsToRestore.push({ list: traceList, prevGroup, isTraceActive });
       }
-      const traceList = el('div', 'trace-list');
-      traceList.append(...traceNodes);
-      group.append(summary, traceList);
-      assistantBlock.append(group);
-      traceListsToRestore.push({ list: traceList, prevGroup, isTraceActive });
     }
-
-    const textParts = [...parts.values()].filter(s => s && s.trim());
-    const answerText = final != null && final.trim() ? final : textParts.join('\n\n');
-    if (answerText.trim()) assistantBlock.append(renderMarkdown(answerText));
-    for (const steerNode of steerNodes) assistantBlock.append(steerNode);
 
     const runInteractions = interactionItems.filter(item => item.run_id === run.id);
     for (const item of runInteractions) assistantBlock.append(buildInteractionCard(item));
@@ -786,7 +780,7 @@ function renderHistory() {
         : (status === 'queued'
             ? '排队等待执行…'
             : (latestStep
-                ? (toolCallCount > 0 ? `正在处理中 · 第 ${toolCallCount} 步：${latestStep}` : `正在处理中 · ${latestStep}`)
+                ? (totalToolCalls > 0 ? `正在处理中 · 第 ${totalToolCalls} 步：${latestStep}` : `正在处理中 · ${latestStep}`)
                 : '正在处理中…'));
       typing.append(dots, el('span', '', statusText));
       assistantBlock.append(typing);
