@@ -33,6 +33,10 @@ let sshHosts = [];
 let draftImages = [];
 let activityTab = 'all';
 let activityItems = [];
+let activityHasMore = false;
+let activityLoadingMore = false;
+const activityPageSize = 20;
+const activityLoadedTabs = new Set();
 let approvalItems = [];
 let interactionItems = [];
 let scheduleItems = [];
@@ -64,6 +68,10 @@ let platformRuntime = null;
 let engineVersions = [];
 let upgradeLogs = new Map();
 let settingsTab = 'engines';
+let keyProxyData = null;
+let keyProxyDraft = null;
+let keyProxyProvider = 'opencode-go';
+let keyProxyDirty = false;
 let activeDirInput = null;
 let activityVersion = 0;
 let settingsFormDirty = false;
@@ -1380,10 +1388,25 @@ async function loadSshHosts() {
   } catch { /* ignore */ }
 }
 
+function resetSshProbeUi(text = '', tone = '') {
+  const statusEl = $('ssh-probe-status');
+  statusEl.textContent = text;
+  if (tone) statusEl.dataset.tone = tone;
+  else delete statusEl.dataset.tone;
+  const bootBtn = $('ssh-bootstrap-btn');
+  bootBtn.hidden = true;
+  bootBtn.disabled = true;
+}
+
 $('ssh-host-picker').onchange = event => {
   const alias = event.currentTarget.value;
-  if (alias) $('agent-form').elements.sshHost.value = alias;
+  if (alias) {
+    $('agent-form').elements.sshHost.value = alias;
+    resetSshProbeUi();
+  }
 };
+$('agent-form').elements.sshHost.addEventListener('input', () => resetSshProbeUi());
+$('agent-form').elements.remoteBin.addEventListener('input', () => resetSshProbeUi());
 
 function updateDirectoryFields(form) {
   const remote = form.elements.engine.value === 'opencode-ssh';
@@ -1391,7 +1414,10 @@ function updateDirectoryFields(form) {
   $('ssh-fields').hidden = !remote;
   $('codex-slim-fields').hidden = !isCodex;
   form.elements.sshHost.disabled = form.elements.remoteBin.disabled = !remote;
+  form.elements.useKeyProxy.disabled = form.elements.standaloneCli.disabled = !remote;
   $('ssh-host-picker').disabled = !remote;
+  $('ssh-probe-btn').disabled = !remote;
+  if (!remote) resetSshProbeUi();
   form.elements.sshHost.required = remote;
   if (remote) nativeRequest?.abort();
   $('pick-directory').hidden = $('browse-directory').hidden = remote;
@@ -1399,6 +1425,75 @@ function updateDirectoryFields(form) {
   $('browse-directory').disabled = remote;
   form.elements.cwd.placeholder = remote ? '/home/user/project' : 'D:\\Project\\...';
 }
+
+$('ssh-probe-btn').onclick = async () => {
+  const form = $('agent-form');
+  const sshHost = form.elements.sshHost.value.trim();
+  if (!sshHost) {
+    resetSshProbeUi('请先填写或选择 SSH 主机别名', 'error');
+    return;
+  }
+  const remoteBin = form.elements.remoteBin.value.trim();
+  const probeBtn = $('ssh-probe-btn');
+  const bootBtn = $('ssh-bootstrap-btn');
+  probeBtn.disabled = true;
+  bootBtn.hidden = true;
+  bootBtn.disabled = true;
+  resetSshProbeUi(`正在检测 ${sshHost}…`, 'info');
+  try {
+    const res = await api('/ssh/probe', 'POST', { sshHost, ...(remoteBin ? { remoteBin } : {}) });
+    if (!res.reachable) {
+      resetSshProbeUi(`SSH 无法连通：${res.error || '请检查免密登录与网络'}`, 'error');
+      return;
+    }
+    const envMeta = [res.os, res.arch].filter(Boolean).join(' ');
+    if (res.installed) {
+      if (!remoteBin && res.binPath) form.elements.remoteBin.value = res.binPath;
+      const ver = res.version ? ` v${res.version.replace(/^v/i, '')}` : '';
+      resetSshProbeUi(`SSH 连通（${envMeta}）· 已安装 OpenCode${ver}（${res.binPath}）`, 'success');
+    } else {
+      resetSshProbeUi(`SSH 连通（${envMeta}）· 未检测到 OpenCode，可点击左侧按钮一键安装`, 'warn');
+      bootBtn.hidden = false;
+      bootBtn.disabled = false;
+    }
+  } catch (error) {
+    resetSshProbeUi(`检测失败：${error.message}`, 'error');
+  } finally {
+    probeBtn.disabled = form.elements.engine.value !== 'opencode-ssh';
+  }
+};
+
+$('ssh-bootstrap-btn').onclick = async () => {
+  const form = $('agent-form');
+  const sshHost = form.elements.sshHost.value.trim();
+  if (!sshHost) return;
+  const probeBtn = $('ssh-probe-btn');
+  const bootBtn = $('ssh-bootstrap-btn');
+  probeBtn.disabled = true;
+  bootBtn.disabled = true;
+  const origText = bootBtn.textContent;
+  bootBtn.textContent = '正在安装…';
+  const statusEl = $('ssh-probe-status');
+  statusEl.textContent = `正在远端 ${sshHost} 安装 OpenCode（官方安装器，最长约 2 分钟）…`;
+  statusEl.dataset.tone = 'info';
+  try {
+    const res = await api('/ssh/bootstrap', 'POST', { sshHost, method: 'auto' });
+    if (res.binPath) form.elements.remoteBin.value = res.binPath;
+    if (!form.elements.useKeyProxy.checked) form.elements.useKeyProxy.checked = true;
+    if (!form.elements.standaloneCli.checked) form.elements.standaloneCli.checked = true;
+    const ver = res.version ? ` v${res.version.replace(/^v/i, '')}` : '';
+    resetSshProbeUi(`安装完成 · OpenCode${ver}（${res.binPath || 'opencode'}），已自动勾选本机密钥代理与独立 CLI`, 'success');
+    notifyGlobal(`已在 ${sshHost} 安装 OpenCode${ver}`, 'success');
+  } catch (error) {
+    statusEl.textContent = `安装失败：${error.message}`;
+    statusEl.dataset.tone = 'error';
+    bootBtn.hidden = false;
+    bootBtn.disabled = false;
+  } finally {
+    bootBtn.textContent = origText;
+    probeBtn.disabled = form.elements.engine.value !== 'opencode-ssh';
+  }
+};
 
 function syncRoleParentFields(form) {
   const isGm = form.elements.role.value === 'gm';
@@ -1413,8 +1508,11 @@ function showDialog(agent, defaultParent = null) {
   dialogExtra = JSON.parse(agent?.extra_config_json ?? 'null') ?? {};
   form.elements.sshHost.value = dialogExtra.sshHost ?? '';
   form.elements.remoteBin.value = dialogExtra.remoteBin ?? '';
+  form.elements.useKeyProxy.checked = Boolean(dialogExtra.useKeyProxy);
+  form.elements.standaloneCli.checked = Boolean(dialogExtra.standaloneCli);
   form.elements.disableApps.checked = Boolean(dialogExtra.disableApps);
   form.elements.keepDesktopPlugins.checked = Boolean(dialogExtra.keepDesktopPlugins);
+  resetSshProbeUi();
   renderSshHostPicker(dialogExtra.sshHost ?? '');
   form.elements.system_prompt.value = agent?.system_prompt ?? '';
   form.elements.require_approval.checked = Boolean(agent?.require_approval);
@@ -1598,9 +1696,16 @@ $('agent-form').onsubmit = async event => {
     const remoteBin = values.remoteBin.trim();
     if (remoteBin) nextExtra.remoteBin = remoteBin;
     else delete nextExtra.remoteBin;
+    if (form.elements.useKeyProxy.checked) nextExtra.useKeyProxy = true;
+    else delete nextExtra.useKeyProxy;
+    if (form.elements.standaloneCli.checked) nextExtra.standaloneCli = true;
+    else delete nextExtra.standaloneCli;
   } else if (values.engine === 'codex') {
     delete nextExtra.sshHost;
     delete nextExtra.remoteBin;
+    delete nextExtra.useKeyProxy;
+    delete nextExtra.keyProxyProvider;
+    delete nextExtra.standaloneCli;
     if (form.elements.disableApps.checked) nextExtra.disableApps = true;
     else delete nextExtra.disableApps;
     if (form.elements.keepDesktopPlugins.checked) nextExtra.keepDesktopPlugins = true;
@@ -1608,12 +1713,17 @@ $('agent-form').onsubmit = async event => {
   } else {
     delete nextExtra.sshHost;
     delete nextExtra.remoteBin;
+    delete nextExtra.useKeyProxy;
+    delete nextExtra.keyProxyProvider;
+    delete nextExtra.standaloneCli;
     delete nextExtra.disableApps;
     delete nextExtra.keepDesktopPlugins;
   }
   values.extra_config_json = Object.keys(nextExtra).length ? nextExtra : null;
   delete values.sshHost;
   delete values.remoteBin;
+  delete values.useKeyProxy;
+  delete values.standaloneCli;
   delete values.disableApps;
   delete values.keepDesktopPlugins;
   values.effort = values.effort || null;
@@ -2427,11 +2537,19 @@ function renderActivityDrawer() {
   }
 
   if (activityTab === 'schedules') {
+    if (!activityLoadedTabs.has('schedules') && !scheduleItems.length) {
+      list.replaceChildren(el('div', 'drawer-empty', '正在加载定时任务…'));
+      return;
+    }
     renderScheduleDrawer(list);
     return;
   }
 
   if (activityTab === 'approvals') {
+    if (!activityLoadedTabs.has('approvals') && !approvalItems.length && !interactionItems.length) {
+      list.replaceChildren(el('div', 'drawer-empty', '正在加载待审批事项…'));
+      return;
+    }
     const humanInteractions = interactionItems.filter(item => item.assignee_type !== 'agent');
     const internalInteractions = interactionItems.filter(item => item.assignee_type === 'agent');
     const humanApprovals = approvalItems.filter(item => !item.approval_assignee_id);
@@ -2474,49 +2592,124 @@ function renderActivityDrawer() {
     return;
   }
 
+  if (!activityLoadedTabs.has('all') && !activityItems.length) {
+    list.replaceChildren(el('div', 'drawer-empty', '正在加载动态…'));
+    return;
+  }
+
   if (!activityItems.length) {
     list.replaceChildren(el('div', 'drawer-empty', '暂无全局调度记录'));
     return;
   }
 
-  list.replaceChildren(...activityItems.map(buildActivityCard));
+  list.replaceChildren(...activityItems.map(buildActivityCard), buildActivityPager());
   list.scrollTop = scrollPos;
   restoreFocusState(list, focusState);
 }
 
-async function loadActivityPanel() {
+function buildActivityPager() {
+  const pager = el('div', 'drawer-pager');
+  pager.id = 'activity-pager';
+  if (activityLoadingMore) {
+    pager.append(el('span', 'drawer-end-hint', '正在加载更多动态…'));
+  } else if (activityHasMore) {
+    const moreBtn = el('button', 'btn btn-subtle drawer-load-more', '加载更多动态');
+    moreBtn.type = 'button';
+    moreBtn.onclick = () => loadMoreActivity().catch(err => notifyGlobal(err.message));
+    pager.append(moreBtn);
+  } else {
+    pager.append(el('span', 'drawer-end-hint', `已显示全部 ${activityItems.length} 条动态`));
+  }
+  return pager;
+}
+
+async function loadMoreActivity() {
+  if (activityTab !== 'all' || !activityHasMore || activityLoadingMore) return;
+  const list = $('activity-list');
+  const version = activityVersion;
+  activityLoadingMore = true;
+  const oldPager = $('activity-pager');
+  if (oldPager) oldPager.replaceWith(buildActivityPager());
+  try {
+    const rows = await api(`/activity?limit=${activityPageSize + 1}&offset=${activityItems.length}&compact=1`);
+    if (version !== activityVersion || activityTab !== 'all') return;
+    const listRows = Array.isArray(rows) ? rows : [];
+    activityHasMore = listRows.length > activityPageSize;
+    const seen = new Set(activityItems.map(item => item.id));
+    const added = listRows.slice(0, activityPageSize).filter(item => !seen.has(item.id));
+    activityItems.push(...added);
+    const pager = $('activity-pager');
+    if (pager && pager.parentNode === list) {
+      const frag = document.createDocumentFragment();
+      for (const item of added) frag.append(buildActivityCard(item));
+      list.insertBefore(frag, pager);
+    } else {
+      renderActivityDrawer();
+    }
+  } finally {
+    activityLoadingMore = false;
+    const pager = $('activity-pager');
+    if (activityTab === 'all' && pager && pager.parentNode === list) pager.replaceWith(buildActivityPager());
+  }
+}
+
+async function loadActivityPanel({ tab = activityTab, refresh = false } = {}) {
+  if (tab === 'quota') {
+    await loadQuotaData({ refresh });
+    return;
+  }
   const version = ++activityVersion;
   const btn = $('refresh-activity');
   btn.classList.add('spinning');
   try {
-    const [act, appr, inter, sched] = await Promise.all([
-      api('/activity?limit=60'),
-      api('/approvals'),
-      api('/interactions'),
-      api('/schedules'),
-    ]);
-    if (version !== activityVersion) return;
-    activityItems = act ?? [];
-    approvalItems = appr ?? [];
-    interactionItems = inter ?? [];
-    scheduleItems = sched ?? [];
-    if (activityTab === 'quota') {
-      await loadQuotaData({ refresh: false });
+    if (tab === 'schedules') {
+      const sched = await api('/schedules');
+      if (version !== activityVersion) return;
+      scheduleItems = sched ?? [];
+      activityLoadedTabs.add('schedules');
+    } else if (tab === 'approvals') {
+      const [appr, inter] = await Promise.all([api('/approvals'), api('/interactions')]);
+      if (version !== activityVersion) return;
+      approvalItems = appr ?? [];
+      interactionItems = inter ?? [];
+      activityLoadedTabs.add('approvals');
     } else {
-      renderActivityDrawer();
+      const rows = await api(`/activity?limit=${activityPageSize + 1}&offset=0&compact=1`);
+      if (version !== activityVersion) return;
+      const listRows = Array.isArray(rows) ? rows : [];
+      const pageHasMore = listRows.length > activityPageSize;
+      const fresh = listRows.slice(0, activityPageSize);
+      if (!refresh && activityItems.length > activityPageSize) {
+        const freshIds = new Set(fresh.map(item => item.id));
+        activityItems = [...fresh, ...activityItems.filter(item => !freshIds.has(item.id))];
+      } else {
+        activityItems = fresh;
+        activityHasMore = pageHasMore;
+      }
+      activityLoadedTabs.add('all');
     }
+    if (activityTab === tab) renderActivityDrawer();
   } finally {
     if (version === activityVersion) btn.classList.remove('spinning');
   }
 }
 
+function switchActivityTab(tab) {
+  if (activityTab !== tab) $('activity-list').scrollTop = 0;
+  activityTab = tab;
+  renderActivityDrawer();
+  loadActivityPanel({ tab }).catch(err => notifyGlobal(err.message));
+}
+
 function openActivityDrawer(tab = activityTab) {
+  if (activityTab !== tab) $('activity-list').scrollTop = 0;
   activityTab = tab;
   const drawer = $('activity-drawer');
   drawer.inert = false;
   drawer.classList.add('is-open');
   drawer.setAttribute('aria-hidden', 'false');
-  loadActivityPanel().catch(err => notifyGlobal(err.message));
+  renderActivityDrawer();
+  loadActivityPanel({ tab }).catch(err => notifyGlobal(err.message));
 }
 
 function closeActivityDrawer() {
@@ -2527,6 +2720,15 @@ function closeActivityDrawer() {
   drawer.inert = true;
   if (hadFocus) $('toggle-activity')?.focus();
 }
+
+$('activity-list').addEventListener('scroll', () => {
+  const drawer = $('activity-drawer');
+  if (!drawer.classList.contains('is-open') || activityTab !== 'all' || !activityHasMore || activityLoadingMore) return;
+  const list = $('activity-list');
+  if (list.scrollHeight - list.scrollTop - list.clientHeight < 160) {
+    loadMoreActivity().catch(err => notifyGlobal(err.message));
+  }
+}, { passive: true });
 
 $('toggle-activity').onclick = () => {
   const drawer = $('activity-drawer');
@@ -2540,17 +2742,12 @@ $('toggle-schedules').onclick = () => {
 };
 $('close-activity').onclick = closeActivityDrawer;
 $('refresh-activity').onclick = () => {
-  if (activityTab === 'quota') loadQuotaData({ refresh: true }).catch(err => notifyGlobal(err.message));
-  else loadActivityPanel().catch(err => notifyGlobal(err.message));
+  loadActivityPanel({ tab: activityTab, refresh: true }).catch(err => notifyGlobal(err.message));
 };
-$('tab-all').onclick = () => { activityTab = 'all'; renderActivityDrawer(); };
-$('tab-approvals').onclick = () => { activityTab = 'approvals'; renderActivityDrawer(); };
-$('tab-schedules').onclick = () => { activityTab = 'schedules'; renderActivityDrawer(); };
-$('tab-quota').onclick = () => {
-  activityTab = 'quota';
-  renderActivityDrawer();
-  loadQuotaData({ refresh: false }).catch(err => notifyGlobal(err.message));
-};
+$('tab-all').onclick = () => switchActivityTab('all');
+$('tab-approvals').onclick = () => switchActivityTab('approvals');
+$('tab-schedules').onclick = () => switchActivityTab('schedules');
+$('tab-quota').onclick = () => switchActivityTab('quota');
 
 /* ---------- Global Emergency Stop ---------- */
 $('stop-all').onclick = async () => {
@@ -2800,12 +2997,182 @@ document.addEventListener('keydown', event => {
 /* ---------- Platform Settings & CLI Engine Updater ---------- */
 function renderSettingsTabs() {
   const isEngines = settingsTab === 'engines';
+  const isKeyProxy = settingsTab === 'key-proxy';
+  const isGeneral = settingsTab === 'general';
   $('settings-tab-engines').classList.toggle('is-active', isEngines);
   $('settings-tab-engines').setAttribute('aria-selected', String(isEngines));
-  $('settings-tab-general').classList.toggle('is-active', !isEngines);
-  $('settings-tab-general').setAttribute('aria-selected', String(!isEngines));
+  $('settings-tab-key-proxy').classList.toggle('is-active', isKeyProxy);
+  $('settings-tab-key-proxy').setAttribute('aria-selected', String(isKeyProxy));
+  $('settings-tab-general').classList.toggle('is-active', isGeneral);
+  $('settings-tab-general').setAttribute('aria-selected', String(isGeneral));
   $('settings-panel-engines').hidden = !isEngines;
-  $('platform-settings-form').hidden = isEngines;
+  $('key-proxy-form').hidden = !isKeyProxy;
+  $('platform-settings-form').hidden = !isGeneral;
+}
+
+function buildKeyProxyDraft(data) {
+  const providers = data?.providers ?? {};
+  return Object.fromEntries(Object.entries(providers).map(([name, cfg]) => [name, {
+    upstreamBaseUrl: cfg.upstreamBaseUrl ?? '',
+    cooldownMs: cfg.cooldownMs ?? 3600000,
+    keys: (cfg.keys ?? []).map(k => ({
+      id: k.id,
+      label: k.label ?? '',
+      maskedKey: k.maskedKey ?? '',
+      apiKey: '',
+      enabled: Boolean(k.enabled),
+      status: k.status ?? 'active',
+      requests: k.requests ?? 0,
+      rateLimits: k.rateLimits ?? 0,
+      cooldownRemainingMs: k.cooldownRemainingMs ?? 0,
+      lastError: k.lastError ?? null,
+      isNew: false,
+    })),
+  }]));
+}
+
+function renderKeyProxyPanel() {
+  const statusWrap = $('key-proxy-status');
+  const providerSelect = $('kp-provider-select');
+  const list = $('key-proxy-list');
+  if (!keyProxyData || !keyProxyDraft) {
+    statusWrap.replaceChildren(el('span', 'field-hint', '正在读取本机密钥代理状态…'));
+    list.replaceChildren();
+    return;
+  }
+
+  const runningBadge = keyProxyData.running
+    ? el('span', 'ver-badge is-update', `运行中 · 127.0.0.1:${keyProxyData.port}`)
+    : el('span', 'ver-badge is-native', '待命（按需启动）');
+  statusWrap.replaceChildren(
+    runningBadge,
+    el('span', 'field-hint', `活跃 SSH 隧道：${keyProxyData.activeTunnels ?? 0}`)
+  );
+
+  const names = Object.keys(keyProxyDraft);
+  if (!names.length) {
+    keyProxyDraft['opencode-go'] = { upstreamBaseUrl: 'https://opencode.ai/inference/go/openai/v1', cooldownMs: 3600000, keys: [] };
+    names.push('opencode-go');
+  }
+  if (!keyProxyDraft[keyProxyProvider]) keyProxyProvider = names[0];
+  providerSelect.replaceChildren(...names.map(name => new Option(name, name)));
+  providerSelect.value = keyProxyProvider;
+
+  const cfg = keyProxyDraft[keyProxyProvider];
+  $('kp-upstream-url').value = cfg.upstreamBaseUrl;
+  $('kp-cooldown-min').value = String(Math.max(1, Math.round((cfg.cooldownMs || 3600000) / 60000)));
+
+  if (!cfg.keys.length) {
+    list.replaceChildren(el('div', 'drawer-empty', '尚未配置任何 API Key，点击右上角「+ 添加 Key」开始配置'));
+    return;
+  }
+
+  const rows = cfg.keys.map((item, idx) => {
+    const row = el('div', 'kp-row' + (item.enabled ? '' : ' is-disabled'));
+    const top = el('div', 'kp-row-top');
+
+    const orderBox = el('div', 'kp-order-btns');
+    const upBtn = el('button', 'kp-order-btn', '↑');
+    upBtn.type = 'button';
+    upBtn.title = '提高优先级';
+    upBtn.disabled = idx === 0;
+    upBtn.onclick = () => {
+      [cfg.keys[idx - 1], cfg.keys[idx]] = [cfg.keys[idx], cfg.keys[idx - 1]];
+      keyProxyDirty = true;
+      renderKeyProxyPanel();
+    };
+    const downBtn = el('button', 'kp-order-btn', '↓');
+    downBtn.type = 'button';
+    downBtn.title = '降低优先级';
+    downBtn.disabled = idx === cfg.keys.length - 1;
+    downBtn.onclick = () => {
+      [cfg.keys[idx], cfg.keys[idx + 1]] = [cfg.keys[idx + 1], cfg.keys[idx]];
+      keyProxyDirty = true;
+      renderKeyProxyPanel();
+    };
+    orderBox.append(upBtn, downBtn);
+
+    const labelInput = el('input');
+    labelInput.type = 'text';
+    labelInput.value = item.label;
+    labelInput.placeholder = `Key #${idx + 1} 备注（如 主 Key）`;
+    labelInput.oninput = () => { item.label = labelInput.value; keyProxyDirty = true; };
+
+    const keyInput = el('input', 'mono-input');
+    keyInput.type = 'password';
+    keyInput.autocomplete = 'off';
+    keyInput.value = item.apiKey;
+    keyInput.placeholder = item.isNew ? '粘贴新 API Key（必填）' : `已保存 ${item.maskedKey || '****'}（留空保持不变）`;
+    keyInput.oninput = () => { item.apiKey = keyInput.value; keyProxyDirty = true; };
+
+    let badgeText = '可用';
+    let badgeClass = 'is-latest';
+    if (item.isNew) {
+      badgeText = '待保存';
+      badgeClass = 'is-update';
+    } else if (!item.enabled) {
+      badgeText = '已停用';
+      badgeClass = 'is-native';
+    } else if (item.status === 'cooldown' && item.cooldownRemainingMs > 0) {
+      const mins = Math.max(1, Math.ceil(item.cooldownRemainingMs / 60000));
+      badgeText = `冷却中 · ${mins}m`;
+      badgeClass = 'is-missing';
+    }
+    const badge = el('span', 'ver-badge ' + badgeClass, badgeText);
+    top.append(orderBox, labelInput, keyInput, badge);
+
+    const foot = el('div', 'kp-row-foot');
+    const meta = el('div', 'kp-row-meta');
+    meta.append(el('span', '', `#${idx + 1}`), el('span', '', `请求 ${item.requests} · 429 ${item.rateLimits}`));
+    if (item.lastError) meta.append(el('span', 'act-err', item.lastError));
+
+    const actions = el('div', 'kp-row-actions');
+    const toggle = el('label', 'toggle-label');
+    const chk = el('input');
+    chk.type = 'checkbox';
+    chk.checked = item.enabled;
+    chk.onchange = () => {
+      item.enabled = chk.checked;
+      keyProxyDirty = true;
+      renderKeyProxyPanel();
+    };
+    const track = el('span', 'toggle-track');
+    track.setAttribute('aria-hidden', 'true');
+    toggle.append(chk, track, el('span', '', item.enabled ? '启用' : '停用'));
+
+    const delBtn = el('button', 'kp-del-btn', '删除');
+    delBtn.type = 'button';
+    delBtn.onclick = () => {
+      cfg.keys.splice(idx, 1);
+      keyProxyDirty = true;
+      renderKeyProxyPanel();
+    };
+    actions.append(toggle, delBtn);
+    foot.append(meta, actions);
+    row.append(top, foot);
+    return row;
+  });
+  list.replaceChildren(...rows);
+}
+
+async function loadKeyProxy(forceReset = false) {
+  const btn = $('refresh-key-proxy');
+  btn.disabled = true;
+  btn.classList.add('spinning');
+  try {
+    const res = await api('/key-proxy');
+    keyProxyData = res;
+    if (forceReset || !keyProxyDraft || !keyProxyDirty) {
+      keyProxyDraft = buildKeyProxyDraft(res);
+      keyProxyDirty = false;
+    }
+    if ($('settings-dialog').open && settingsTab === 'key-proxy') renderKeyProxyPanel();
+  } catch (error) {
+    report(error, 'key-proxy-notice');
+  } finally {
+    btn.disabled = false;
+    btn.classList.remove('spinning');
+  }
 }
 
 function updateSettingsBadges() {
@@ -3007,26 +3374,127 @@ async function loadPlatformSettings(forceRender = false) {
 function openSettingsDialog(tab = 'engines') {
   settingsTab = tab;
   settingsFormDirty = false;
+  keyProxyDirty = false;
   renderSettingsTabs();
   report(null, 'settings-notice');
+  report(null, 'key-proxy-notice');
   if (!$('settings-dialog').open) $('settings-dialog').showModal();
   if (platformSettings) renderPlatformSettingsForm();
   loadPlatformSettings(false);
   loadEngineVersions(false);
+  if (tab === 'key-proxy') loadKeyProxy(true);
 }
 
 $('open-settings').onclick = () => openSettingsDialog('engines');
 $('close-settings-x').onclick = () => $('settings-dialog').close();
 $('cancel-settings').onclick = () => $('settings-dialog').close();
+$('cancel-key-proxy').onclick = () => $('settings-dialog').close();
 $('settings-dialog').onclose = () => nativeRequest?.abort();
 $('settings-dialog').addEventListener('click', event => {
   if (event.target === $('settings-dialog')) $('settings-dialog').close();
 });
 $('settings-tab-engines').onclick = () => { settingsTab = 'engines'; renderSettingsTabs(); };
+$('settings-tab-key-proxy').onclick = () => {
+  settingsTab = 'key-proxy';
+  renderSettingsTabs();
+  report(null, 'key-proxy-notice');
+  if (keyProxyData && keyProxyDraft) renderKeyProxyPanel();
+  loadKeyProxy(false);
+};
 $('settings-tab-general').onclick = () => {
   settingsTab = 'general';
   renderSettingsTabs();
   if (!settingsFormDirty) renderPlatformSettingsForm();
+};
+$('refresh-key-proxy').onclick = () => loadKeyProxy(false);
+$('kp-provider-select').onchange = event => {
+  keyProxyProvider = event.currentTarget.value;
+  renderKeyProxyPanel();
+};
+$('kp-upstream-url').addEventListener('input', event => {
+  if (keyProxyDraft?.[keyProxyProvider]) {
+    keyProxyDraft[keyProxyProvider].upstreamBaseUrl = event.currentTarget.value.trim();
+    keyProxyDirty = true;
+  }
+});
+$('kp-cooldown-min').addEventListener('input', event => {
+  const mins = Number(event.currentTarget.value);
+  if (keyProxyDraft?.[keyProxyProvider] && Number.isFinite(mins) && mins > 0) {
+    keyProxyDraft[keyProxyProvider].cooldownMs = Math.round(mins * 60000);
+    keyProxyDirty = true;
+  }
+});
+$('kp-add-key').onclick = () => {
+  if (!keyProxyDraft) keyProxyDraft = buildKeyProxyDraft(keyProxyData);
+  const cfg = keyProxyDraft[keyProxyProvider];
+  if (!cfg) return;
+  const seq = cfg.keys.length + 1;
+  cfg.keys.push({
+    id: 'key_' + Date.now().toString(36) + '_' + seq,
+    label: `备用 Key ${seq}`,
+    maskedKey: '',
+    apiKey: '',
+    enabled: true,
+    status: 'active',
+    requests: 0,
+    rateLimits: 0,
+    cooldownRemainingMs: 0,
+    lastError: null,
+    isNew: true,
+  });
+  keyProxyDirty = true;
+  renderKeyProxyPanel();
+  const inputs = $('key-proxy-list').querySelectorAll('input[type="password"]');
+  inputs[inputs.length - 1]?.focus();
+};
+$('key-proxy-form').onsubmit = async event => {
+  event.preventDefault();
+  if (!keyProxyDraft) return;
+  const saveBtn = $('save-key-proxy');
+  const providers = {};
+  for (const [name, cfg] of Object.entries(keyProxyDraft)) {
+    const upstreamBaseUrl = cfg.upstreamBaseUrl.trim();
+    const cooldownMs = Math.round(Number(cfg.cooldownMs));
+    if (!upstreamBaseUrl) {
+      report({ message: '请填写上游 API 地址' }, 'key-proxy-notice');
+      return;
+    }
+    if (!Number.isSafeInteger(cooldownMs) || cooldownMs <= 0) {
+      report({ message: '429 冷却时长必须为正整数分钟' }, 'key-proxy-notice');
+      return;
+    }
+    const keys = [];
+    for (let i = 0; i < cfg.keys.length; i++) {
+      const k = cfg.keys[i];
+      const typed = k.apiKey.trim();
+      if (k.isNew && !typed) {
+        report({ message: `第 ${i + 1} 条新增 Key 尚未填写 API Key` }, 'key-proxy-notice');
+        return;
+      }
+      keys.push({
+        id: k.id,
+        label: k.label.trim() || `Key ${i + 1}`,
+        enabled: Boolean(k.enabled),
+        ...(typed ? { apiKey: typed } : {}),
+      });
+    }
+    providers[name] = { upstreamBaseUrl, cooldownMs, keys };
+  }
+  saveBtn.disabled = true;
+  report(null, 'key-proxy-notice');
+  try {
+    const res = await api('/key-proxy', 'PUT', { providers });
+    keyProxyData = res;
+    keyProxyDraft = buildKeyProxyDraft(res);
+    keyProxyDirty = false;
+    renderKeyProxyPanel();
+    report({ message: '本机密钥代理配置已保存并生效' }, 'key-proxy-notice', 'success');
+    notifyGlobal('本机密钥代理配置已保存', 'success');
+  } catch (error) {
+    report(error, 'key-proxy-notice');
+  } finally {
+    saveBtn.disabled = false;
+  }
 };
 $('check-engine-versions').onclick = () => loadEngineVersions(true);
 $('platform-settings-form').addEventListener('input', () => { settingsFormDirty = true; });

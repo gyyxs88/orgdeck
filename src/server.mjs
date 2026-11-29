@@ -656,9 +656,12 @@ export function createHubServer({
       if (pathname === '/api/activity') {
         const limit = Number(url.searchParams.get('limit') ?? 50);
         if (!Number.isSafeInteger(limit) || limit < 0) invalid('limit');
+        const offset = Number(url.searchParams.get('offset') ?? 0);
+        if (!Number.isSafeInteger(offset) || offset < 0) invalid('offset');
+        const compact = url.searchParams.get('compact') === '1';
         const agentId = url.searchParams.get('agentId');
         const status = url.searchParams.get('status');
-        return reply(res, 200, db.listActivity({ limit: Math.min(limit, 200), agentId, status }));
+        return reply(res, 200, db.listActivity({ limit: Math.min(limit, 200), offset, agentId, status, compact }));
       }
       if (pathname.startsWith('/api/uploads/')) {
         const image = findUpload(uploadDir, pathname.slice('/api/uploads/'.length));

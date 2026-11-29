@@ -359,11 +359,18 @@ test('activity returns dispatch origin, summaries, elapsed milliseconds, orderin
   assert.deepEqual(await request(hub, '/api/activity?status=completed&agentId=' + target.id), [next]);
   assert.deepEqual(await request(hub, '/api/activity?status=failed&agentId=' + target.id), []);
   assert.equal((await request(hub, '/api/activity?limit=-1', { status: 400 })).error, 'INVALID_INPUT');
+  assert.equal((await request(hub, '/api/activity?offset=-1', { status: 400 })).error, 'INVALID_INPUT');
+  const [paged] = await request(hub, '/api/activity?limit=1&offset=1&compact=1');
+  assert.equal(paged.id, child.id);
+  assert.equal(paged.prompt, '📝'.repeat(300));
   hub.db.transaction(() => {
     for (let i = 0; i < 205; i++) hub.db.createRun({ agent_id: target.id, prompt: '批量历史', status: 'completed' });
   });
   assert.equal((await request(hub, '/api/activity')).length, 50);
   assert.equal((await request(hub, '/api/activity?limit=201')).length, 200);
+  const page2 = await request(hub, '/api/activity?limit=20&offset=20');
+  assert.equal(page2.length, 20);
+  assert.notEqual(page2[0].id, (await request(hub, '/api/activity?limit=20&offset=0'))[0].id);
 });
 
 test('retry creates a new human run, queues on request and validates original attachments', async t => {

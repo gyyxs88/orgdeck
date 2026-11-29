@@ -376,6 +376,23 @@
                 <input name="remoteBin" placeholder="opencode" disabled>
               </label>
             </div>
+            <div class="switch-row">
+              <label class="toggle-label" title="开启后通过 SSH 反向隧道复用本机密钥代理，远端服务器无需保存任何 API Key">
+                <input name="useKeyProxy" type="checkbox" disabled>
+                <span class="toggle-track" aria-hidden="true"></span>
+                <span>走本机密钥代理（免远端配 Key）</span>
+              </label>
+              <label class="toggle-label" title="新服务器安装的标准 OpenCode 二进制请勾选；沿用原有 opencode-orgdeck 包装脚本请保持关闭">
+                <input name="standaloneCli" type="checkbox" disabled>
+                <span class="toggle-track" aria-hidden="true"></span>
+                <span>标准独立 CLI 模式</span>
+              </label>
+            </div>
+            <div class="ssh-probe-row">
+              <button id="ssh-probe-btn" class="btn btn-subtle" type="button" disabled>检测远端环境</button>
+              <button id="ssh-bootstrap-btn" class="btn btn-primary" type="button" hidden disabled>一键安装 OpenCode</button>
+              <span id="ssh-probe-status" class="ssh-probe-status"></span>
+            </div>
           </div>
 
           <div id="codex-slim-fields" class="codex-slim-block" hidden>
@@ -595,6 +612,7 @@
             <span>引擎版本与升级</span>
             <span id="settings-updates-count" class="tab-count is-cron" hidden>0</span>
           </button>
+          <button id="settings-tab-key-proxy" class="drawer-tab" type="button" role="tab" aria-selected="false">密钥代理</button>
           <button id="settings-tab-general" class="drawer-tab" type="button" role="tab" aria-selected="false">平台基本配置</button>
         </div>
       </div>
@@ -614,6 +632,54 @@
       <div id="engine-version-list" class="engine-version-list"></div>
       <p class="field-hint">提示：升级前会自动检查该引擎无运行中任务并释放空闲常驻会话；<code>opencode-ssh</code> 跑在远端服务器，需登录对应主机执行 <code>opencode upgrade</code>。</p>
     </div>
+
+    <form id="key-proxy-form" class="modal-form" hidden>
+      <div class="modal-body">
+        <div class="settings-bar">
+          <div id="key-proxy-status" class="kp-status-bar">
+            <span class="field-hint">正在读取本机密钥代理状态…</span>
+          </div>
+          <button id="refresh-key-proxy" class="btn btn-subtle" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+            <span>刷新状态</span>
+          </button>
+        </div>
+
+        <div class="form-section">
+          <div class="field-grid two">
+            <label class="field">
+              <span>服务提供方（Provider）</span>
+              <select id="kp-provider-select" name="provider"></select>
+            </label>
+            <label class="field">
+              <span>429 冷却时长（分钟）</span>
+              <input id="kp-cooldown-min" name="cooldownMin" type="number" min="1" max="1440" value="60" required>
+            </label>
+          </div>
+          <label class="field">
+            <span>上游 API 地址（Base URL）</span>
+            <input id="kp-upstream-url" name="upstreamBaseUrl" class="mono-input" placeholder="https://opencode.ai/inference/go/openai/v1" required>
+          </label>
+        </div>
+
+        <div class="form-section">
+          <div class="kp-list-head">
+            <span class="field-hint">按从上到下顺序优先使用；触发 429 自动无感切到下一个可用 Key</span>
+            <button id="kp-add-key" class="btn btn-subtle" type="button">+ 添加 Key</button>
+          </div>
+          <div id="key-proxy-list" class="kp-list"></div>
+        </div>
+
+        <p id="key-proxy-notice" class="dialog-error" role="status"></p>
+      </div>
+      <div class="modal-footer">
+        <span class="field-hint">仅监听本机 127.0.0.1，Key 不落远端服务器</span>
+        <div class="modal-footer-right">
+          <button id="cancel-key-proxy" class="btn btn-ghost" type="button">关闭</button>
+          <button id="save-key-proxy" class="btn btn-primary" type="submit">保存代理配置</button>
+        </div>
+      </div>
+    </form>
 
     <form id="platform-settings-form" class="modal-form" hidden>
       <div class="modal-body">

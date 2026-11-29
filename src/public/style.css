@@ -1636,6 +1636,22 @@ dialog.lightbox img { display: block; max-width: 90vw; max-height: 88dvh; border
   color: var(--text-muted);
   font-size: 13px;
 }
+.drawer-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 4px 16px;
+}
+.drawer-load-more {
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 99px;
+  font-size: 12px;
+}
+.drawer-end-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
 
 .act-card {
   padding: 12px 13px;
@@ -1777,6 +1793,25 @@ dialog.lightbox img { display: block; max-width: 90vw; max-height: 88dvh; border
 
 /* Agent dialog textarea & SSH block */
 .ssh-block { display: flex; flex-direction: column; gap: 10px; }
+.ssh-probe-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ssh-probe-row .btn { height: 30px; font-size: 12px; padding: 0 11px; }
+.ssh-probe-status {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  flex: 1 1 220px;
+  min-width: 0;
+  word-break: break-word;
+}
+.ssh-probe-status[data-tone="success"] { color: var(--emerald); }
+.ssh-probe-status[data-tone="warn"] { color: var(--amber); }
+.ssh-probe-status[data-tone="error"] { color: var(--rose); }
+.ssh-probe-status[data-tone="info"] { color: var(--cyan); }
 .field-textarea {
   width: 100%;
   min-height: 76px;
@@ -2387,6 +2422,103 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
 .ver-badge.is-update { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.42); }
 .ver-badge.is-native { background: rgba(255, 255, 255, 0.06); color: var(--text-secondary); border: 1px solid var(--border-subtle); }
 .ver-badge.is-missing { background: var(--rose-soft); color: #fda4af; border: 1px solid rgba(251, 113, 133, 0.28); }
+
+.kp-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.kp-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.kp-list-head .btn { height: 28px; font-size: 12px; padding: 0 10px; }
+.kp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.kp-row {
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.032);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.kp-row.is-disabled { opacity: 0.65; }
+.kp-row-top {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1.2fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+.kp-order-btns {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.kp-order-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.kp-order-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-primary);
+}
+.kp-order-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.kp-row input[type="text"],
+.kp-row input[type="password"] {
+  height: 30px;
+  padding: 0 9px;
+  font-size: 12.5px;
+  min-width: 0;
+}
+.kp-row-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.kp-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.kp-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.kp-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.kp-del-btn:hover { color: var(--rose); }
 
 .upgrade-log {
   border-radius: 8px;
@@ -3204,11 +3336,24 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
 }
 :root[data-theme="light"] .act-card,
 :root[data-theme="light"] .engine-card,
+:root[data-theme="light"] .kp-row,
 :root[data-theme="light"] .quota-card,
 :root[data-theme="light"] .quota-agent-card {
   background: #ffffff;
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
 }
+:root[data-theme="light"] .kp-order-btn {
+  background: #f8fafc;
+  color: var(--text-secondary);
+}
+:root[data-theme="light"] .kp-order-btn:hover:not(:disabled) {
+  background: #eef2f7;
+  color: var(--text-primary);
+}
+:root[data-theme="light"] .ssh-probe-status[data-tone="success"] { color: #047857; }
+:root[data-theme="light"] .ssh-probe-status[data-tone="warn"] { color: #b45309; }
+:root[data-theme="light"] .ssh-probe-status[data-tone="error"] { color: #be123c; }
+:root[data-theme="light"] .ssh-probe-status[data-tone="info"] { color: #0369a1; }
 :root[data-theme="light"] .act-card:hover { background: #fafcff; }
 :root[data-theme="light"] .act-card.is-pending,
 :root[data-theme="light"] .interaction-card {

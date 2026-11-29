@@ -335,11 +335,14 @@ export class HubDatabase {
     `).all();
   }
 
-  listActivity({ limit, agentId, status }) {
+  listActivity({ limit, offset = 0, agentId, status, compact = false }) {
+    const promptCol = compact
+      ? "CASE WHEN run.status = 'pending_approval' THEN run.prompt ELSE substr(run.prompt, 1, 300) END AS prompt"
+      : 'run.prompt';
     return this.sqlite.prepare(`
       SELECT run.id, run.agent_id, ${runAgentNames}, agent.cwd AS agent_cwd,
         run.source, run.parent_run_id, run.chain_depth, run.status,
-        run.prompt, substr(run.prompt, 1, 300) AS prompt_summary, substr(run.final_text, 1, 300) AS final_text,
+        ${promptCol}, substr(run.prompt, 1, 300) AS prompt_summary, substr(run.final_text, 1, 300) AS final_text,
         run.error_message, run.approval_reason, run.model_used, run.effort_used,
         run.input_tokens, run.output_tokens, run.total_tokens,
         run.started_at, run.finished_at, run.created_at,
@@ -347,8 +350,8 @@ export class HubDatabase {
         run.session_mode
       FROM runs AS run ${runSources}
       WHERE (? IS NULL OR run.agent_id = ?) AND (? IS NULL OR run.status = ?)
-      ORDER BY run.created_at DESC, run.rowid DESC LIMIT ?
-    `).all(agentId, agentId, status, status, limit);
+      ORDER BY run.created_at DESC, run.rowid DESC LIMIT ? OFFSET ?
+    `).all(agentId, agentId, status, status, limit, offset);
   }
 
   getUsageSummary(sinceIso = null) {
