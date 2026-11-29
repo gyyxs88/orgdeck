@@ -1281,6 +1281,44 @@ details.trace-item pre {
 .answer-card th, .answer-card td { padding: 6px 10px; border: 1px solid var(--border-subtle); text-align: left; }
 .answer-card th { background: rgba(255, 255, 255, 0.04); }
 
+.answer-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 4px 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.answer-time {
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.answer-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: color var(--transition), background var(--transition), border-color var(--transition);
+}
+.answer-copy-btn .icon { width: 12px; height: 12px; }
+.answer-copy-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+.answer-copy-btn.is-copied {
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  border-color: rgba(52, 211, 153, 0.25);
+}
+
 .code-block { margin: 0.7em 0; border-radius: var(--radius-md); border: 1px solid var(--border-subtle); background: #080a10; overflow: hidden; }
 .code-head { display: flex; align-items: center; justify-content: space-between; padding: 5px 10px 5px 12px; background: rgba(255, 255, 255, 0.035); border-bottom: 1px solid var(--border-subtle); font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
 .code-copy { background: transparent; border: 0; color: var(--text-secondary); font-size: 11px; padding: 2px 7px; border-radius: 4px; cursor: pointer; }
@@ -3296,6 +3334,16 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
 :root[data-theme="light"] .answer-card h4 { color: #0f172a; }
 :root[data-theme="light"] .answer-card code { background: rgba(15, 23, 42, 0.07); color: #1e293b; }
 :root[data-theme="light"] .answer-card th { background: #f8fafc; }
+:root[data-theme="light"] .answer-copy-btn:hover {
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.1);
+  color: var(--text-primary);
+}
+:root[data-theme="light"] .answer-copy-btn.is-copied {
+  color: #047857;
+  background: rgba(5, 150, 105, 0.1);
+  border-color: rgba(5, 150, 105, 0.25);
+}
 :root[data-theme="light"] .code-block { background: #f8fafc; border-color: rgba(15, 23, 42, 0.12); }
 :root[data-theme="light"] .code-head { background: #eef2f7; color: #475569; }
 :root[data-theme="light"] .code-copy:hover { background: rgba(15, 23, 42, 0.08); color: #0f172a; }

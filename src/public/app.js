@@ -625,6 +625,75 @@ $('scroll-bottom-btn').onclick = () => {
   history.scrollTo({ top: history.scrollHeight, behavior: 'smooth' });
 };
 
+function formatChatTimestamp(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const hms = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  if (sameDay) return hms;
+  const md = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return d.getFullYear() === now.getFullYear() ? `${md} ${hms}` : `${d.getFullYear()}-${md} ${hms}`;
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.append(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  if (!ok) throw new Error('当前环境不支持自动复制，请手动选中复制');
+}
+
+const copyIconSvg = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+const checkIconSvg = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+
+function buildAnswerFooter(finishedAt, status, copyText) {
+  const hasTime = Boolean(finishedAt && !['running', 'queued', 'pending_approval'].includes(status));
+  const cleanCopy = (copyText ?? '').trim();
+  if (!hasTime && !cleanCopy) return null;
+
+  const foot = el('div', 'answer-foot');
+  if (hasTime) {
+    const prefix = status === 'completed' ? '回复于 ' : '结束于 ';
+    const timeEl = el('span', 'answer-time', prefix + formatChatTimestamp(finishedAt));
+    timeEl.title = new Date(finishedAt).toLocaleString();
+    foot.append(timeEl);
+  }
+  if (cleanCopy) {
+    const copyBtn = el('button', 'answer-copy-btn');
+    copyBtn.type = 'button';
+    copyBtn.title = '一键复制此条回复';
+    copyBtn.innerHTML = copyIconSvg + '<span>复制</span>';
+    let resetTimer;
+    copyBtn.onclick = async () => {
+      try {
+        await copyTextToClipboard(cleanCopy);
+        clearTimeout(resetTimer);
+        copyBtn.classList.add('is-copied');
+        copyBtn.innerHTML = checkIconSvg + '<span>已复制</span>';
+        resetTimer = setTimeout(() => {
+          copyBtn.classList.remove('is-copied');
+          copyBtn.innerHTML = copyIconSvg + '<span>复制</span>';
+        }, 1600);
+      } catch (error) {
+        report(error);
+      }
+    };
+    foot.append(copyBtn);
+  }
+  return foot;
+}
+
 function renderHistory() {
   const history = $('history');
   if (hasActiveSelectionIn(history)) {
@@ -680,7 +749,9 @@ function renderHistory() {
       tokSpan.title = `输入 ${(run.input_tokens ?? 0).toLocaleString()} / 输出 ${(run.output_tokens ?? 0).toLocaleString()}`;
       meta.append(tokSpan);
     }
-    meta.append(el('span', '', new Date(run.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })));
+    const createdSpan = el('span', '', formatChatTimestamp(run.created_at));
+    if (run.created_at) createdSpan.title = new Date(run.created_at).toLocaleString();
+    meta.append(createdSpan);
     userBlock.append(meta);
 
     if (run.prompt) userBlock.append(buildPromptBubble(run));
@@ -820,6 +891,14 @@ function renderHistory() {
     }
     if (run.error_message) failures.add(run.error_message);
     for (const err of failures) assistantBlock.append(el('div', 'run-error', err));
+
+    const terminalStatusEvent = records.filter(e => e.type === 'status' && !['running', 'queued', 'pending_approval'].includes(e.payload?.status)).at(-1);
+    const finishedAt = run.finished_at ?? terminalStatusEvent?.created_at ?? null;
+    const replyText = (final && final.trim())
+      ? final
+      : timeline.filter(b => b.kind === 'text' && b.text?.trim()).map(b => b.text.trim()).join('\n\n');
+    const answerFoot = buildAnswerFooter(finishedAt, status, replyText);
+    if (answerFoot) assistantBlock.append(answerFoot);
 
     if (['failed', 'stopped', 'rejected'].includes(status)) {
       const retryRow = el('div', 'turn-retry-row');
