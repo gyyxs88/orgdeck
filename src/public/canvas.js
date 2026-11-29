@@ -433,7 +433,9 @@ export class FlowCanvas {
     const x1 = fromPos.x + NODE_W;
     const y1 = fromPos.y + NODE_H / 2;
     const x2 = toPos.x;
-    const y2 = toPos.y + NODE_H / 2;
+    const rawY2 = toPos.y + NODE_H / 2;
+    // Keep a non-zero SVG bounding-box height so objectBoundingBox linearGradients render on horizontal edges.
+    const y2 = rawY2 === y1 ? rawY2 + 0.1 : rawY2;
     const dx = Math.max(70, Math.abs(x2 - x1) * 0.48);
     if (!reverse) {
       return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
