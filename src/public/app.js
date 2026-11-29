@@ -843,6 +843,29 @@ function renderHistory() {
   updateScrollBottomBtn();
 }
 
+/* ---------- Theme Toggle (Dark / Light) ---------- */
+const THEME_KEY = 'orgdeck_theme';
+function applyTheme(theme, persist = false) {
+  const mode = theme === 'light' ? 'light' : 'dark';
+  if (mode === 'light') document.documentElement.dataset.theme = 'light';
+  else delete document.documentElement.dataset.theme;
+  if (persist) {
+    try { localStorage.setItem(THEME_KEY, mode); } catch { /* ignore */ }
+  }
+  const btn = $('theme-toggle');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(mode === 'light'));
+    btn.title = mode === 'light' ? '切换深色主题' : '切换浅色主题';
+  }
+}
+applyTheme(localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark', false);
+if ($('theme-toggle')) {
+  $('theme-toggle').onclick = () => {
+    const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    applyTheme(next, true);
+  };
+}
+
 /* ---------- Optional Browser Desktop Notifications ---------- */
 const NOTIFY_KEY = 'agent_hub_desktop_notify_v1';
 let desktopNotify = localStorage.getItem(NOTIFY_KEY) === '1' && typeof Notification !== 'undefined' && Notification.permission === 'granted';
