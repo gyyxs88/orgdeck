@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { isAbsolute, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { engines } from './adapters/index.mjs';
+import { createAdapterFactory, engines } from './adapters/index.mjs';
 import { isMcpName } from './adapters/codex-app-server.mjs';
 import { remoteOpenCodeConfig } from './adapters/opencode-ssh.mjs';
 import { ApprovalRouter } from './approval-router.mjs';
@@ -235,7 +235,11 @@ export function createHubServer({
   const savedSettings = db.getSettings();
   let settings = { ...defaults, ...savedSettings };
   delete settings.wecom_webhook;
-  const scheduler = new AgentScheduler(db, { logDir: resolve(dataDir, 'logs'), uploadDir, getAdapter, getHubContext });
+  const scheduler = new AgentScheduler(db, {
+    logDir: resolve(dataDir, 'logs'), uploadDir,
+    getAdapter: getAdapter ?? createAdapterFactory({}, { codexIsolatedHome: resolve(dataDir, 'codex-home') }),
+    getHubContext,
+  });
   function applyAutoHandoffSettings() {
     scheduler.setAutoHandoff({ tokens: settings.auto_handoff_tokens, turns: settings.auto_handoff_turns });
   }

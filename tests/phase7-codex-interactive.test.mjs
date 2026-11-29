@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { buildAppServerArgs, CodexAppServerAdapter, discoverThreadControlMcps } from '../src/adapters/codex-app-server.mjs';
+import { buildAppServerArgs, CodexAppServerAdapter, discoverThreadControlMcps, prepareIsolatedCodexHome } from '../src/adapters/codex-app-server.mjs';
 import { createAdapterFactory } from '../src/adapters/index.mjs';
 import { normalizeUsage } from '../src/scheduler.mjs';
 import { createHubServer } from '../src/server.mjs';
@@ -108,7 +108,13 @@ test('Phase 7 launch overrides slim desktop context and preserve cloud apps by d
   for (const id of [...namedKeys, 'node_repl']) assert.ok(args.includes('mcp_servers.' + id + '.enabled=false'));
   const quotedOverride = 'mcp_servers={"codex-thread-control.remote"={enabled=false}}';
   assert.ok(args.indexOf(quotedOverride) >= 0 && args.indexOf(quotedOverride) < args.indexOf('mcp_servers.node_repl.enabled=false'));
-  for (const feature of ['computer_use', 'browser_use']) assert.equal(args[args.indexOf(feature) - 1], '--disable');
+  for (const feature of ['computer_use', 'browser_use', 'memories', 'ultrafast_mode', 'fast_mode']) {
+    assert.equal(args[args.indexOf(feature) - 1], '--disable');
+  }
+  assert.ok(args.includes('notify=[]'));
+  const fastArgs = buildAppServerArgs({ role: 'worker', service_tier: 'fast' }, { codexHome });
+  assert.ok(!fastArgs.includes('fast_mode'));
+  assert.equal(fastArgs[fastArgs.indexOf('ultrafast_mode') - 1], '--disable');
   for (const feature of ['default_mode_request_user_input', 'request_permissions_tool']) {
     assert.equal(args[args.indexOf(feature) - 1], '--enable');
   }
@@ -406,4 +412,47 @@ test('Phase 7 stop kills a stuck app-server when turn/completed never arrives', 
   assert.ok(code || signal);
   assert.equal(hub.adapter.sessions.has(agent.id), false);
   assert.equal(hub.calls('turn/interrupt').length, 1);
+});
+
+test('Phase 7 isolates CODEX_HOME from desktop AGENTS.md/memories and copies only the resumed rollout', async t => {
+  const sourceHome = scratch(t);
+  const isolatedHome = join(scratch(t), 'codex-home');
+  writeFileSync(join(sourceHome, 'auth.json'), '{"token":"old"}');
+  writeFileSync(join(sourceHome, 'config.toml'), 'service_tier = "ultrafast"\n[mcp_servers.codex-thread-control]\ncommand = "x"\n');
+  writeFileSync(join(sourceHome, 'models_cache.json'), '{"models":[]}');
+  writeFileSync(join(sourceHome, 'AGENTS.md'), '# Desktop global rules that must not leak');
+  writeFileSync(join(sourceHome, 'AGENTS.override.md'), '# Desktop override');
+  mkdirSync(join(sourceHome, 'memories'), { recursive: true });
+  writeFileSync(join(sourceHome, 'memories', 'MEMORY.md'), 'desktop memory');
+  mkdirSync(join(sourceHome, 'sessions', '2026', '11', '29'), { recursive: true });
+  const targetSession = '01a22517-78fa-72a3-9766-9693b9783e10';
+  const otherSession = '01a22517-0000-0000-0000-000000000000';
+  writeFileSync(join(sourceHome, 'sessions', '2026', '11', '29', `rollout-2026-11-29-${targetSession}.jsonl`), '{"id":"target"}\n');
+  writeFileSync(join(sourceHome, 'sessions', '2026', '11', '29', `rollout-2026-11-29-${otherSession}.jsonl`), '{"id":"other"}\n');
+
+  prepareIsolatedCodexHome(sourceHome, isolatedHome, targetSession);
+  assert.equal(readFileSync(join(isolatedHome, 'auth.json'), 'utf8'), '{"token":"old"}');
+  assert.ok(existsSync(join(isolatedHome, 'config.toml')));
+  assert.ok(existsSync(join(isolatedHome, 'models_cache.json')));
+  assert.equal(existsSync(join(isolatedHome, 'AGENTS.md')), false);
+  assert.equal(existsSync(join(isolatedHome, 'AGENTS.override.md')), false);
+  assert.equal(existsSync(join(isolatedHome, 'memories')), false);
+  assert.equal(existsSync(join(isolatedHome, 'sessions', '2026', '11', '29', `rollout-2026-11-29-${targetSession}.jsonl`)), true);
+  assert.equal(existsSync(join(isolatedHome, 'sessions', '2026', '11', '29', `rollout-2026-11-29-${otherSession}.jsonl`)), false);
+
+  // Newer refreshed token inside isolatedHome must not be overwritten by older desktop auth.json.
+  const future = new Date(Date.now() + 60_000);
+  writeFileSync(join(isolatedHome, 'auth.json'), '{"token":"refreshed-in-isolated"}');
+  utimesSync(join(isolatedHome, 'auth.json'), future, future);
+  prepareIsolatedCodexHome(sourceHome, isolatedHome);
+  assert.equal(readFileSync(join(isolatedHome, 'auth.json'), 'utf8'), '{"token":"refreshed-in-isolated"}');
+
+  // End-to-end launch passes CODEX_HOME=isolatedHome while reading thread-control MCPs from sourceHome.
+  const hub = await fixture(t, { adapterOptions: { codexHome: sourceHome, isolatedCodexHome: isolatedHome } });
+  const agent = await hub.add();
+  const run = await hub.send(agent, 'hello');
+  assert.equal((await hub.finished(run)).status, 'completed');
+  const launch = hub.wire().find(entry => entry.direction === 'launch');
+  assert.equal(launch.codexHome, isolatedHome);
+  assert.ok(launch.args.includes('mcp_servers.codex-thread-control.enabled=false'));
 });

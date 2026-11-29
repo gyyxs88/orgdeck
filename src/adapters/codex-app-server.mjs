@@ -1,6 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { CodexAdapter } from './codex.mjs';
 import { hubEnvironment, hubEnvNames, hubMcpArgs, killProcessTree, readLines, readNdjson, settlesWithin, spawnPiped } from './process-utils.mjs';
 
@@ -25,6 +25,48 @@ const toolItems = new Set([
 const tokenFields = ['inputTokens', 'outputTokens', 'totalTokens'];
 
 const defaultCodexHome = env => env.CODEX_HOME || join(homedir(), '.codex');
+const isolatedSyncFiles = ['auth.json', '.credentials.json', '.env', 'config.toml', 'opencodex-catalog.json', 'models_cache.json'];
+
+function findRolloutFile(dir, sessionId) {
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return null; }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const hit = findRolloutFile(full, sessionId);
+      if (hit) return hit;
+    } else if (entry.name.endsWith(`${sessionId}.jsonl`)) {
+      return full;
+    }
+  }
+  return null;
+}
+
+export function prepareIsolatedCodexHome(sourceHome, isolatedHome, resumeSessionId = null) {
+  if (!sourceHome || !isolatedHome || resolve(sourceHome) === resolve(isolatedHome)) return;
+  mkdirSync(isolatedHome, { recursive: true });
+  for (const name of isolatedSyncFiles) {
+    const src = join(sourceHome, name);
+    let srcStat;
+    try { srcStat = statSync(src); } catch { continue; }
+    if (!srcStat.isFile()) continue;
+    const dst = join(isolatedHome, name);
+    let dstStat;
+    try { dstStat = statSync(dst); } catch { /* Not copied yet. */ }
+    if (!dstStat || srcStat.mtimeMs > dstStat.mtimeMs ||
+        (srcStat.mtimeMs === dstStat.mtimeMs && dstStat.size !== srcStat.size)) {
+      copyFileSync(src, dst);
+    }
+  }
+  if (resumeSessionId && !findRolloutFile(join(isolatedHome, 'sessions'), resumeSessionId)) {
+    const srcRollout = findRolloutFile(join(sourceHome, 'sessions'), resumeSessionId);
+    if (srcRollout) {
+      const dstRollout = join(isolatedHome, relative(sourceHome, srcRollout));
+      mkdirSync(dirname(dstRollout), { recursive: true });
+      copyFileSync(srcRollout, dstRollout);
+    }
+  }
+}
 const extraConfig = agent => JSON.parse(agent.extra_config_json ?? '{}') ?? {};
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const bareMcpName = /^[\w-]+(?![\s\S])/;
@@ -67,6 +109,9 @@ export function buildAppServerArgs(agent, { hubContext, codexHome = defaultCodex
     for (const id of desktopPlugins) args.push('-c', 'plugins.' + id + '.enabled=false');
     disabled.add('node_repl');
   }
+  // Isolate OrgDeck Codex turns from desktop global memories, ultrafast defaults, and desktop turn-ended hooks.
+  args.push('--disable', 'memories', '--disable', 'ultrafast_mode', '-c', 'notify=[]');
+  if (agent.service_tier !== 'fast') args.push('--disable', 'fast_mode');
   // These tools are opt-in in Codex's default collaboration mode.
   args.push('--enable', 'default_mode_request_user_input', '--enable', 'request_permissions_tool');
   if (extra.disableApps === true) args.push('--disable', 'apps');
@@ -160,10 +205,15 @@ export class CodexAppServerAdapter extends CodexAdapter {
   #turns = new Map();
   #closing = false;
 
-  constructor({ command = 'codex', env = process.env, codexHome, idleTimeoutMs = 10 * 60 * 1000,
+  constructor({ command = 'codex', env = process.env, codexHome, isolatedCodexHome, idleTimeoutMs = 10 * 60 * 1000,
     interruptTimeoutMs = 5000, shutdownTimeoutMs = 1000, rpcTimeoutMs = 30000 } = {}) {
-    super({ command, env: codexHome ? { ...env, CODEX_HOME: codexHome } : env });
-    Object.assign(this, { codexHome: defaultCodexHome(this.env), idleTimeoutMs, interruptTimeoutMs, shutdownTimeoutMs, rpcTimeoutMs });
+    const sourceCodexHome = codexHome ?? defaultCodexHome(env);
+    const effectiveHome = isolatedCodexHome ?? codexHome;
+    super({ command, env: effectiveHome ? { ...env, CODEX_HOME: effectiveHome } : env });
+    Object.assign(this, {
+      codexHome: sourceCodexHome, isolatedCodexHome: isolatedCodexHome ?? null,
+      idleTimeoutMs, interruptTimeoutMs, shutdownTimeoutMs, rpcTimeoutMs,
+    });
   }
 
   setIdleTimeoutMs(ms) {
@@ -215,6 +265,7 @@ export class CodexAppServerAdapter extends CodexAdapter {
       session = undefined;
     }
     if (turn.finished) return;
+    if (this.isolatedCodexHome) prepareIsolatedCodexHome(this.codexHome, this.isolatedCodexHome, agent.session_id);
     session ??= this.#launch(agent, args, context, signature);
     clearTimeout(session.idleTimer);
     session.idleTimer = undefined;

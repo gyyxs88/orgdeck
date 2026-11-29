@@ -10,8 +10,9 @@ const defaultAdapters = {
 };
 export const engines = Object.freeze(['agy', 'codex', 'claude', 'opencode', 'opencode-ssh']);
 
-export function createAdapterFactory(overrides = {}) {
-  const adapters = new Map(Object.entries({ ...defaultAdapters, agy: new AgyAcpAdapter(), codex: new CodexAppServerAdapter(), ...overrides }));
+export function createAdapterFactory(overrides = {}, { codexIsolatedHome } = {}) {
+  const codex = overrides.codex ?? new CodexAppServerAdapter(codexIsolatedHome ? { isolatedCodexHome: codexIsolatedHome } : {});
+  const adapters = new Map(Object.entries({ ...defaultAdapters, agy: new AgyAcpAdapter(), codex, ...overrides }));
   return engine => {
     if (!adapters.has(engine)) throw new Error('Unknown engine: ' + engine);
     return adapters.get(engine);

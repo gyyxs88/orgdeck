@@ -7,7 +7,7 @@ const context = process.env.AGENT_HUB_CALLER_RUN_ID && {
   callerId: process.env.AGENT_HUB_CALLER_ID, runId: process.env.AGENT_HUB_CALLER_RUN_ID,
 };
 const record = entry => appendFileSync(wire, JSON.stringify({ pid: process.pid, ...entry }) + '\n');
-record({ direction: 'launch', args: process.argv.slice(2), context });
+record({ direction: 'launch', args: process.argv.slice(2), context, codexHome: process.env.CODEX_HOME });
 
 const send = message => console.log(JSON.stringify(message));
 const result = (id, result = {}) => send({ id, result });
