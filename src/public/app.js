@@ -559,7 +559,10 @@ function renderHistory() {
   }
   historyDeferred = false;
   const focusState = captureFocusState(history);
-  const openKeys = new Set([...history.querySelectorAll('details[open]')].map(d => d.dataset.key));
+  const openKeys = new Set([...history.querySelectorAll('details.trace-item[open]')].map(d => d.dataset.key));
+  const prevTraceGroups = new Map(
+    [...history.querySelectorAll('details.trace-group')].map(d => [d.dataset.key, { open: d.open, wasActive: d.dataset.active === '1' }])
+  );
   const follow = history.scrollHeight - history.scrollTop - history.clientHeight < 64;
   const scrollPos = history.scrollTop;
   const turns = [];
@@ -573,6 +576,8 @@ function renderHistory() {
     const thoughtBlocks = new Map();
     const steerNodes = [];
     const failures = new Set();
+    let toolCallCount = 0;
+    let thoughtCount = 0;
 
     for (const event of records) {
       const payload = event.payload;
@@ -594,6 +599,7 @@ function renderHistory() {
       } else if (event.type === 'thought' && payload.itemId && payload.delta) {
         let block = thoughtBlocks.get(payload.itemId);
         if (!block) {
+          thoughtCount++;
           const detail = el('details', 'trace-item');
           detail.dataset.key = 'thought:' + payload.itemId;
           detail.dataset.kind = 'thought';
@@ -608,6 +614,8 @@ function renderHistory() {
         }
         block.pre.textContent += payload.text ?? '';
       } else if (event.type === 'thought' || event.type === 'tool_call' || event.type === 'tool_result') {
+        if (event.type === 'tool_call') toolCallCount++;
+        else if (event.type === 'thought') thoughtCount++;
         const label = event.type === 'thought' ? '思考' : event.type === 'tool_call' ? '工具调用' : '工具结果';
         const name = payload.tool_name ?? payload.tool_name_or_id ?? payload.command ?? payload.type ?? '';
         const detail = el('details', 'trace-item');
@@ -659,9 +667,30 @@ function renderHistory() {
 
     const assistantBlock = el('div', 'turn-assistant-block');
     if (traceNodes.length) {
+      const isTraceActive = (status === 'running' || status === 'queued') && final == null;
+      const groupKey = 'trace-group:' + run.id;
+      const prevGroup = prevTraceGroups.get(groupKey);
+      const group = el('details', 'trace-group');
+      group.dataset.key = groupKey;
+      group.dataset.active = isTraceActive ? '1' : '0';
+      if (!prevGroup) group.open = isTraceActive;
+      else if (prevGroup.wasActive && !isTraceActive) group.open = false;
+      else group.open = prevGroup.open;
+
+      const stats = [];
+      if (toolCallCount > 0) stats.push(`${toolCallCount} 次工具调用`);
+      if (thoughtCount > 0) stats.push(`${thoughtCount} 段思考`);
+      if (!stats.length) stats.push(`${traceNodes.length} 条执行记录`);
+      const summary = el('summary');
+      summary.append(
+        el('span', 'trace-group-badge', isTraceActive ? '执行中' : '执行过程'),
+        el('span', 'trace-group-summary', stats.join(' · '))
+      );
+      if (!isTraceActive) summary.append(el('span', 'trace-group-hint', '点击展开'));
       const traceList = el('div', 'trace-list');
       traceList.append(...traceNodes);
-      assistantBlock.append(traceList);
+      group.append(summary, traceList);
+      assistantBlock.append(group);
     }
 
     if (parts.has('delta') && final?.trim().startsWith(parts.get('delta').trim())) parts.delete('delta');
@@ -1909,11 +1938,11 @@ function quotaLevel(pct) {
   return 'ok';
 }
 
-function buildQuotaBar(pct) {
+function buildQuotaBar(pct, tone = 'quota') {
   const safePct = Math.max(0, Math.min(100, pct ?? 0));
   const track = el('div', 'quota-bar-track');
   const fill = el('div', 'quota-bar-fill');
-  fill.dataset.level = quotaLevel(safePct);
+  fill.dataset.level = tone === 'share' ? 'share' : quotaLevel(safePct);
   fill.style.width = safePct + '%';
   track.append(fill);
   return track;
@@ -2049,7 +2078,7 @@ function renderQuotaDrawer(list) {
       pill.dataset.engine = row.engine;
       left.append(pill, el('span', 'quota-muted', `${row.run_count} 轮`));
       line.append(left, el('strong', 'quota-win-pct', `${formatTokens(row.total_tokens) || '0'} tok · ${share}%`));
-      engBox.append(line, buildQuotaBar(share));
+      engBox.append(line, buildQuotaBar(share, 'share'));
     }
     nodes.push(engBox);
   }
@@ -2071,7 +2100,7 @@ function renderQuotaDrawer(list) {
       left.append(roleBadge, engBadge);
       const tokText = row.total_tokens > 0 ? `${formatTokens(row.total_tokens)} tok (${share}%)` : '0 tok';
       top.append(left, el('strong', 'quota-win-pct', tokText));
-      card.append(top, buildQuotaBar(barPct));
+      card.append(top, buildQuotaBar(barPct, 'share'));
 
       const foot = el('div', 'quota-agent-foot');
       const ctxParts = [`${row.run_count} 轮`];
