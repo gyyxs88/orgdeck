@@ -1,0 +1,276 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { HubError } from './hub-error.mjs';
+
+const defaultProviders = {
+  'opencode-go': {
+    upstreamBaseUrl: 'https://opencode.ai/inference/go/openai/v1', cooldownMs: 3600000, keys: [],
+  },
+};
+const bodyLimit = 32 * 1024 * 1024;
+const hopHeaders = [
+  'connection', 'content-length', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
+];
+export const isKeyProxyProvider = name => typeof name === 'string' && /^[a-zA-Z0-9._-]+$/.test(name);
+const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
+const maskKey = apiKey => '****' + (apiKey.length > 4 ? apiKey.slice(-4) : '');
+const newStats = () => ({ cooldownUntil: null, requests: 0, rateLimits: 0, lastUsedAt: null, lastError: null });
+const remainingCooldown = (stats, now) => Math.max(0, (stats.cooldownUntil ?? now) - now);
+
+function invalid(field) {
+  throw new HubError(400, 'INVALID_INPUT', '无效的代理配置字段：' + field);
+}
+
+function validateProviders(providers, previous = {}) {
+  if (!isObject(providers)) invalid('providers');
+  return Object.fromEntries(Object.entries(providers).map(([name, provider]) => {
+    if (!isKeyProxyProvider(name) || !isObject(provider)) invalid('providers.' + name);
+    const { upstreamBaseUrl, cooldownMs, keys } = provider;
+    const url = typeof upstreamBaseUrl === 'string' && URL.parse(upstreamBaseUrl);
+    if (!url || !/^https?:\/\//i.test(upstreamBaseUrl) || url.username || url.password) invalid('upstreamBaseUrl');
+    if (!Number.isSafeInteger(cooldownMs) || cooldownMs <= 0) invalid('cooldownMs');
+    if (!Array.isArray(keys)) invalid('keys');
+    const oldKeys = new Map(previous[name]?.keys?.map(key => [key.id, key.apiKey]));
+    const ids = new Set();
+    return [name, { upstreamBaseUrl, cooldownMs, keys: keys.map(key => {
+      if (!isObject(key)) invalid('keys');
+      const { id, label, enabled } = key;
+      let { apiKey } = key;
+      if (typeof id !== 'string' || !id.trim() || ids.has(id)) invalid('keys.id');
+      if (typeof label !== 'string') invalid('keys.label');
+      if (typeof enabled !== 'boolean') invalid('keys.enabled');
+      const oldKey = oldKeys.get(id);
+      if (oldKey && (apiKey === undefined || apiKey === maskKey(oldKey))) apiKey = oldKey;
+      if (typeof apiKey !== 'string' || !apiKey.trim() || /[\0\r\n]/.test(apiKey)) invalid('keys.apiKey');
+      ids.add(id);
+      return { id, label, apiKey, enabled };
+    }) }];
+  }));
+}
+
+function filteredHeaders(headers, extra = []) {
+  const exclusions = new Set([...hopHeaders, ...extra,
+    ...(headers.get('connection') ?? '').toLowerCase().split(',').map(value => value.trim()),
+  ]);
+  return Object.fromEntries([...headers].filter(([name]) => !exclusions.has(name)));
+}
+
+function upstreamUrl(base, path, query) {
+  const url = new URL(base);
+  if (path) url.pathname = url.pathname.replace(/\/+$/, '') + path;
+  if (query) url.search += (url.search ? '&' : '?') + query.slice(1);
+  url.hash = '';
+  return url.href;
+}
+
+function cooldownUntil(retryAfter, now, fallback) {
+  if (retryAfter && /^\d+(?:\.\d+)?$/.test(retryAfter)) {
+    const delay = Math.ceil(Number(retryAfter) * 1000);
+    if (Number.isSafeInteger(now + delay)) return now + delay;
+  } else if (retryAfter && /^[a-z]{3}.*:/i.test(retryAfter)) {
+    const time = Date.parse(retryAfter);
+    if (Number.isFinite(time)) return Math.max(now, time);
+  }
+  return now + fallback;
+}
+
+async function readBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > bodyLimit) {
+      req.resume();
+      throw new HubError(413, 'TOO_LARGE', '请求超过 32 MiB');
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
+
+export class LocalKeyProxy {
+  #providers;
+  #stats = new Map();
+  #tokens = new Map();
+  #server;
+  #starting;
+  #closing;
+
+  constructor({ dataDir, fetchImpl = fetch, now = () => Date.now() }) {
+    this.configPath = join(dataDir, 'key-proxy.json');
+    this.fetch = fetchImpl;
+    this.now = now;
+    try {
+      this.#setProviders(validateProviders(JSON.parse(readFileSync(this.configPath, 'utf8')).providers));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      this.#setProviders(structuredClone(defaultProviders));
+    }
+  }
+
+  #setProviders(providers) {
+    this.#stats = new Map(Object.entries(providers).map(([name, { keys }]) => {
+      const previous = new Map(this.#providers?.[name]?.keys?.map(key => [key.id, key.apiKey]));
+      return [name, new Map(keys.map(({ id, apiKey }) =>
+        [id, previous.get(id) === apiKey ? this.#stats.get(name).get(id) : newStats()]))];
+    }));
+    this.#providers = providers;
+  }
+
+  getConfig() {
+    return { providers: structuredClone(this.#providers) };
+  }
+
+  saveProviders(providers) {
+    providers = validateProviders(providers, this.#providers);
+    mkdirSync(dirname(this.configPath), { recursive: true });
+    const tmp = this.configPath + '.' + randomBytes(8).toString('hex') + '.tmp';
+    try {
+      writeFileSync(tmp, JSON.stringify({ providers }, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+      renameSync(tmp, this.configPath);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+    this.#setProviders(providers);
+  }
+
+  get port() {
+    return this.#server?.address()?.port ?? null;
+  }
+
+  async ensureStarted() {
+    if (this.#closing) await this.#closing;
+    if (this.#starting) return this.#starting;
+    if (this.port) return this.port;
+    const server = this.#server = createServer((req, res) => {
+      this.#forward(req, res).catch(error => {
+        if (res.destroyed) return;
+        if (res.headersSent) return res.destroy();
+        const failure = error instanceof HubError ? error : new HubError(502, 'UPSTREAM_ERROR', '代理上游请求失败');
+        res.writeHead(failure.status, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: failure.code, message: failure.message }));
+      });
+    });
+    this.#starting = new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        server.removeListener('error', reject);
+        resolve(this.port);
+      });
+    }).finally(() => { this.#starting = null; });
+    return this.#starting;
+  }
+
+  async close() {
+    if (this.#closing) return this.#closing;
+    this.#tokens.clear();
+    this.#closing = (async () => {
+      await this.#starting?.catch(() => {});
+      const server = this.#server;
+      this.#server = null;
+      if (!server?.listening) return;
+      await new Promise((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve());
+        server.closeAllConnections();
+      });
+    })().finally(() => { this.#closing = null; });
+    return this.#closing;
+  }
+
+  getStatus() {
+    const now = this.now();
+    const providers = Object.fromEntries(Object.entries(this.#providers).map(([name, provider]) => [
+      name, { ...provider, keys: provider.keys.map(({ id, label, apiKey, enabled }) => {
+        const stats = this.#stats.get(name).get(id);
+        const cooldownRemainingMs = remainingCooldown(stats, now);
+        const status = !enabled ? 'disabled' : cooldownRemainingMs ? 'cooldown' : 'active';
+        return { id, label, maskedKey: maskKey(apiKey), enabled, status, ...stats, cooldownRemainingMs };
+      }) },
+    ]));
+    return { running: this.port !== null, port: this.port, activeTunnels: this.#tokens.size, providers };
+  }
+
+  issueToken({ agentId, runId, provider = 'opencode-go' }) {
+    if (!isKeyProxyProvider(provider) || !Object.hasOwn(this.#providers, provider) ||
+        !this.#providers[provider].keys.some(key => key.enabled && key.apiKey)) {
+      throw new HubError(400, 'KEY_PROXY_NOT_CONFIGURED', '代理服务商未配置可用密钥');
+    }
+    const port = this.port;
+    if (!port || this.#closing) throw new HubError(503, 'KEY_PROXY_NOT_RUNNING', '本机密钥代理尚未启动');
+    const bytes = randomBytes(32);
+    const token = bytes.toString('hex');
+    this.#tokens.set(token, { bytes, agentId, runId, provider });
+    return { token, provider, port, revoke: () => { this.#tokens.delete(token); } };
+  }
+
+  async #forward(req, res) {
+    const route = req.url.match(/^\/proxy\/([a-zA-Z0-9._-]+)(\/[^?]*)?(\?.*)?$/);
+    if (!route) throw new HubError(404, 'NOT_FOUND', '代理路径不存在');
+    const [, name, path, query] = route;
+    const bearer = req.headers.authorization?.match(/^Bearer ([0-9a-f]{64})$/i)?.[1];
+    let authorized = false;
+    if (bearer) {
+      const bytes = Buffer.from(bearer, 'hex');
+      for (const entry of this.#tokens.values()) {
+        if (timingSafeEqual(entry.bytes, bytes) && entry.provider === name) authorized = true;
+      }
+    }
+    if (!authorized) throw new HubError(401, 'UNAUTHORIZED', '代理凭证无效');
+    const body = await readBody(req);
+    if (res.destroyed) return;
+    const provider = Object.hasOwn(this.#providers, name) && this.#providers[name];
+    const now = this.now();
+    const candidates = (provider?.keys ?? []).filter(key => key.enabled && key.apiKey)
+      .map(key => ({ key, stats: this.#stats.get(name).get(key.id) }))
+      .sort((a, b) => remainingCooldown(a.stats, now) - remainingCooldown(b.stats, now));
+    if (!candidates.length) throw new HubError(400, 'KEY_PROXY_NOT_CONFIGURED', '代理服务商未配置可用密钥');
+
+    const headers = filteredHeaders(new Headers(req.headers), ['host', 'authorization']);
+    const controller = new AbortController();
+    res.once('close', () => controller.abort());
+    const url = upstreamUrl(provider.upstreamBaseUrl, path, query);
+    const init = { method: req.method, redirect: 'manual', signal: controller.signal };
+    if (body.length && !['GET', 'HEAD'].includes(req.method)) init.body = body;
+    for (let index = 0; index < candidates.length;) {
+      const { key, stats } = candidates[index];
+      stats.requests++;
+      stats.lastUsedAt = this.now();
+      let response;
+      try {
+        response = await this.fetch(url, { ...init, headers: { ...headers, authorization: 'Bearer ' + key.apiKey } });
+      } catch (error) {
+        if (!controller.signal.aborted) stats.lastError = 'Upstream request failed';
+        throw error;
+      }
+      stats.lastError = response.status >= 400 ? 'HTTP ' + response.status : null;
+      if (response.status === 429) {
+        stats.rateLimits++;
+        stats.cooldownUntil = cooldownUntil(response.headers.get('retry-after'), this.now(), provider.cooldownMs);
+        const retryAt = this.now();
+        const retry = candidates.findIndex((candidate, next) => next > index && !remainingCooldown(candidate.stats, retryAt));
+        if (retry !== -1) {
+          await response.body?.cancel();
+          index = retry;
+          continue;
+        }
+      }
+      const outgoing = filteredHeaders(response.headers, ['host']);
+      // Node fetch decodes supported compressed bodies while retaining the upstream headers.
+      if (response.body && /^(?:gzip|x-gzip|deflate|br)(?:\s*,\s*(?:gzip|x-gzip|deflate|br))*$/i.test(outgoing['content-encoding'])) {
+        delete outgoing['content-encoding'];
+      }
+      if (outgoing['set-cookie']) outgoing['set-cookie'] = response.headers.getSetCookie();
+      res.writeHead(response.status, outgoing);
+      if (response.body) {
+        res.flushHeaders();
+        await pipeline(Readable.fromWeb(response.body), res);
+      } else res.end();
+      return;
+    }
+  }
+}

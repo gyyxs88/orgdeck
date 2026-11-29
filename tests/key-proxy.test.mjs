@@ -1,0 +1,474 @@
+import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+import { OpenCodeSshAdapter } from '../src/adapters/opencode-ssh.mjs';
+import { LocalKeyProxy } from '../src/key-proxy.mjs';
+import { bootstrapRemoteOpenCode, probeRemoteOpenCode } from '../src/remote-bootstrap.mjs';
+import { createHubServer } from '../src/server.mjs';
+import { testHub, until } from './fixtures/hub.mjs';
+import { client, turn } from './fixtures/mcp.mjs';
+
+const key = (id, enabled = true) => ({ id, label: 'Key ' + id, apiKey: 'secret-' + id + '-1234', enabled });
+const provider = (...keys) => ({ upstreamBaseUrl: 'https://upstream.test/v1/', cooldownMs: 6000, keys });
+const go = 'opencode-go';
+const route = '/proxy/' + go;
+const request = (port, path, token, options) => fetch('http://127.0.0.1:' + port + path, {
+  ...options, headers: { ...options?.headers, ...(token && { authorization: 'Bearer ' + token }) },
+});
+
+function temp(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'orgdeck-key-proxy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function proxyFor(t, options) {
+  const proxy = new LocalKeyProxy({ dataDir: temp(t), ...options });
+  t.after(() => proxy.close());
+  return proxy;
+}
+
+test('key proxy saves readable config atomically, preserves masked secrets, and reports only masks', t => {
+  const dataDir = temp(t);
+  const proxy = new LocalKeyProxy({ dataDir });
+  assert.deepEqual(proxy.getConfig(), { providers: {
+    [go]: { upstreamBaseUrl: 'https://opencode.ai/inference/go/openai/v1', cooldownMs: 3600000, keys: [] },
+  } });
+  assert.throws(() => proxy.issueToken({ agentId: 'worker' }), { status: 400, code: 'KEY_PROXY_NOT_CONFIGURED' });
+  proxy.saveProviders({ [go]: provider(key('a'), key('off', false)) });
+  const { maskedKey } = proxy.getStatus().providers[go].keys[0];
+  proxy.saveProviders({ [go]: provider(
+    { id: 'a', label: 'Renamed', enabled: false, apiKey: maskedKey },
+    { id: 'off', label: 'Enabled', enabled: true },
+  ) });
+  const saved = JSON.parse(readFileSync(join(dataDir, 'key-proxy.json'), 'utf8'));
+  assert.deepEqual(saved.providers[go].keys, [
+    { ...key('a', false), label: 'Renamed' }, { ...key('off'), label: 'Enabled' },
+  ]);
+  assert.deepEqual(new LocalKeyProxy({ dataDir }).getConfig(), saved);
+  assert.deepEqual(readdirSync(dataDir), ['key-proxy.json']);
+  const status = proxy.getStatus();
+  assert.deepEqual(status.providers[go].keys.map(entry => entry.status), ['disabled', 'active']);
+  assert.ok(!JSON.stringify(status).includes('secret-'));
+  assert.ok(status.providers[go].keys.every(entry => !Object.hasOwn(entry, 'apiKey')));
+  for (const config of [null, { 'bad/name': provider(key('a')) },
+    { [go]: { ...provider(), upstreamBaseUrl: 'file:///etc' } },
+    { [go]: { ...provider(), cooldownMs: 0 } },
+    { [go]: provider({ id: 'new', enabled: true, label: 'missing key' }) },
+    { [go]: provider(key('a'), key('a')) }]) {
+    assert.throws(() => proxy.saveProviders(config), { status: 400, code: 'INVALID_INPUT' });
+  }
+  assert.deepEqual(proxy.getConfig(), saved);
+});
+
+test('key proxy shares startup, scopes bearer tokens to their provider, and revokes them on close', async t => {
+  const proxy = proxyFor(t, { fetchImpl: async () => new Response('authorized') });
+  proxy.saveProviders({ [go]: provider(key('a')), other: provider(key('b')) });
+  const [port, second] = await Promise.all([proxy.ensureStarted(), proxy.ensureStarted()]);
+  assert.equal(port, second);
+  const issued = proxy.issueToken({ agentId: 'worker', runId: 'run-1' });
+  assert.match(issued.token, /^[a-f0-9]{64}$/);
+  assert.equal(issued.port, port);
+  for (const [path, token] of [[route], [route, '0'.repeat(64)], ['/proxy/other', issued.token]]) {
+    const response = await request(port, path, token);
+    assert.equal(response.status, 401);
+    assert.equal((await response.json()).error, 'UNAUTHORIZED');
+  }
+  assert.equal(await (await request(port, route, issued.token)).text(), 'authorized');
+  issued.revoke();
+  assert.equal((await request(port, route, issued.token)).status, 401);
+  const other = proxy.issueToken({ provider: 'other' });
+  assert.equal(proxy.getStatus().activeTunnels, 1);
+  await proxy.close();
+  assert.equal(proxy.getStatus().running, false);
+  assert.equal(proxy.getStatus().activeTunnels, 0);
+  assert.equal((await request(await proxy.ensureStarted(), '/proxy/other', other.token)).status, 401);
+});
+
+test('key proxy retries 429 with the same body and headers and streams SSE before the upstream ends', { timeout: 5000 }, async t => {
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  const initialTime = now;
+  const requests = [];
+  let stream;
+  let rateLimited = true;
+  const proxy = proxyFor(t, { now: () => now, fetchImpl: async (url, init) => {
+    const headers = new Headers(init.headers);
+    requests.push({ url, method: init.method, headers, body: Buffer.from(init.body) });
+    if (!rateLimited) return new Response('recovered');
+    if (headers.get('authorization') === 'Bearer ' + key('a').apiKey) {
+      return new Response('first limit', { status: 429, headers: { 'Retry-After': '2' } });
+    }
+    if (headers.get('authorization') === 'Bearer ' + key('b').apiKey) {
+      return new Response('second limit', { status: 429, headers: { 'Retry-After': new Date(now + 4000).toUTCString() } });
+    }
+    return new Response(new ReadableStream({ start(controller) {
+      stream = controller;
+    } }), { headers: { 'content-type': 'text/event-stream', 'x-response': 'streamed', connection: 'x-hop', 'x-hop': 'never' } });
+  } });
+  proxy.saveProviders({ [go]: provider(key('off', false), key('a'), key('b'), key('c')) });
+  await proxy.ensureStarted();
+  const { port, token } = proxy.issueToken({ agentId: 'worker' });
+  const body = JSON.stringify({ stream: true, prompt: '中文' });
+  const send = () => request(port, route + '/chat/completions?stream=1', token, {
+    method: 'POST', body, headers: { 'x-opencode-session': 'session-1', 'x-session-affinity': 'same',
+      'content-type': 'application/json' },
+  });
+  const response = await send();
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'text/event-stream');
+  assert.equal(response.headers.get('x-response'), 'streamed');
+  assert.equal(response.headers.get('x-hop'), null);
+  const reader = response.body.getReader();
+  stream.enqueue(Buffer.from('data: first\n\n'));
+  assert.equal(Buffer.from((await reader.read()).value).toString(), 'data: first\n\n');
+  stream.enqueue(Buffer.from('data: second\n\n'));
+  stream.close();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), 'data: second\n\n');
+  assert.equal((await reader.read()).done, true);
+  assert.deepEqual(requests.map(item => item.headers.get('authorization')),
+    ['a', 'b', 'c'].map(id => 'Bearer ' + key(id).apiKey));
+  for (const item of requests) {
+    assert.equal(item.url, 'https://upstream.test/v1/chat/completions?stream=1');
+    assert.equal(item.method, 'POST');
+    assert.equal(item.body.toString(), body);
+    assert.equal(item.headers.get('x-opencode-session'), 'session-1');
+    assert.equal(item.headers.get('x-session-affinity'), 'same');
+    for (const name of ['connection', 'host', 'content-length']) assert.equal(item.headers.get(name), null);
+  }
+  const status = () => proxy.getStatus().providers[go].keys;
+  assert.deepEqual(status().map(item => [item.status, item.requests, item.rateLimits]),
+    [['disabled', 0, 0], ['cooldown', 1, 1], ['cooldown', 1, 1], ['active', 1, 0]]);
+  assert.equal(status()[1].cooldownUntil, initialTime + 2000);
+  assert.equal(status()[1].lastError, 'HTTP 429');
+  assert.equal(status()[2].cooldownRemainingMs, 4000);
+  rateLimited = false;
+  now += 2001;
+  assert.equal(await (await send()).text(), 'recovered');
+  assert.equal(requests.at(-1).headers.get('authorization'), 'Bearer ' + key('a').apiKey);
+  assert.equal(status()[1].status, 'active');
+  assert.equal(status()[1].lastUsedAt, now);
+  assert.equal(status()[2].status, 'cooldown');
+});
+
+test('key proxy relays the final 429 and makes a best-effort attempt on the earliest cooling key', async t => {
+  const calls = [];
+  const now = 1000;
+  const proxy = proxyFor(t, { now: () => now, fetchImpl: async (url, { headers }) => {
+    const first = headers.authorization === 'Bearer ' + key('a').apiKey;
+    calls.push(first ? 'a' : 'b');
+    return new Response(first ? 'quota A' : 'quota B', {
+      status: 429, headers: first ? { 'retry-after': '4' } : { 'retry-after': 'junk' },
+    });
+  } });
+  proxy.saveProviders({ [go]: provider(key('b'), key('a')) });
+  const port = await proxy.ensureStarted();
+  const { token } = proxy.issueToken({});
+  for (let i = 0; i < 2; i++) {
+    const response = await request(port, route, token);
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('retry-after'), '4');
+    assert.equal(await response.text(), 'quota A');
+  }
+  assert.deepEqual(calls, ['b', 'a', 'a']);
+  assert.deepEqual(proxy.getStatus().providers[go].keys.map(entry => entry.cooldownUntil), [now + 6000, now + 4000]);
+});
+
+test('key proxy rejects bodies larger than 32 MiB before sending them upstream', async t => {
+  const upstream = t.mock.fn(async () => new Response('unexpected'));
+  const proxy = proxyFor(t, { fetchImpl: upstream });
+  proxy.saveProviders({ [go]: provider(key('a')) });
+  const port = await proxy.ensureStarted();
+  const { token } = proxy.issueToken({});
+  const result = await request(port, route, token, { method: 'POST', body: Buffer.alloc(32 * 1024 * 1024 + 1) });
+  assert.equal(result.status, 413);
+  assert.equal((await result.json()).error, 'TOO_LARGE');
+  assert.equal(upstream.mock.callCount(), 0);
+});
+
+function mockSpawn(t, spawn) {
+  const mock = t.mock.method(childProcess, 'spawn', spawn);
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+function fakeChild() {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => child.emit('close', null);
+  return child;
+}
+
+function sshAgent(extra = {}) {
+  return { id: 'worker', cwd: "/srv/中文 o'clock", model: 'opencode-go/model', effort: 'high', session_id: 'session-id',
+    extra_config_json: JSON.stringify({ sshHost: 'compute', remoteBin: '/opt/opencode', ...extra }) };
+}
+
+function tunnelArgs(args) {
+  const [, remote, local] = args[args.indexOf('-R') + 1].match(/^127\.0\.0\.1:(\d+):127\.0\.0\.1:(\d+)$/);
+  const config = JSON.parse(args.at(-1).match(/OPENCODE_CONFIG_CONTENT='([^']+)'/)[1]);
+  return { remote: Number(remote), local: Number(local), config };
+}
+
+test('SSH adapter scopes port allocations to each host, injects inline config, and cleans up on every launch path', async t => {
+  const proxy = proxyFor(t, { fetchImpl: async () => new Response('ok') });
+  proxy.saveProviders({ 'custom.go': provider(key('a')) });
+  const calls = [];
+  let throwNext = false;
+  mockSpawn(t, (command, args) => {
+    if (throwNext) {
+      throwNext = false;
+      throw new Error('synchronous spawn failure');
+    }
+    const child = fakeChild();
+    calls.push({ args, child });
+    return child;
+  });
+  const adapter = new OpenCodeSshAdapter({ keyProxy: proxy, tunnelPortStart: 18910, tunnelPortEnd: 18911 });
+  const agent = sshAgent({ useKeyProxy: true, keyProxyProvider: 'custom.go', standaloneCli: true });
+  assert.throws(() => adapter.start(agent, 'message'), { code: 'KEY_PROXY_NOT_RUNNING' });
+  const localPort = await adapter.prepare(agent);
+  const first = adapter.start(agent, 'message', { runId: 'run-1' });
+  adapter.start(agent, 'also running');
+  adapter.start(sshAgent({ useKeyProxy: true, keyProxyProvider: 'custom.go', sshHost: 'other' }), 'other host');
+  assert.throws(() => adapter.start(agent, 'no port'), { code: 'SSH_TUNNEL_PORTS_EXHAUSTED' });
+  assert.deepEqual(calls.map(({ args }) => tunnelArgs(args).remote), [18910, 18911, 18910]);
+  assert.deepEqual(calls[0].args.slice(0, 10), [
+    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ExitOnForwardFailure=yes',
+    '-R', `127.0.0.1:18910:127.0.0.1:${localPort}`, '--', 'compute',
+  ]);
+  assert.match(calls[0].args.at(-1), /^cd '\/srv\/中文 o'\\''clock' && .* '\/opt\/opencode' run --format json --standalone --session 'session-id' --model 'opencode-go\/model#high'$/);
+  const { baseURL, apiKey } = tunnelArgs(calls[0].args).config.provider['custom.go'].options;
+  assert.equal(baseURL, 'http://127.0.0.1:18910/proxy/custom.go');
+  assert.match(apiKey, /^[0-9a-f]{64}$/);
+  assert.equal(first.stdin.read().toString(), 'message');
+  assert.equal((await request(localPort, '/proxy/custom.go', apiKey)).status, 200);
+  first.emit('error', new Error('async spawn failure'));
+  assert.equal((await request(localPort, '/proxy/custom.go', apiKey)).status, 401);
+  throwNext = true;
+  assert.throws(() => adapter.start(agent, 'fails'), /synchronous spawn failure/);
+  assert.equal(proxy.getStatus().activeTunnels, 2);
+  const replacement = adapter.start(agent, 'reused');
+  first.emit('close', 1);
+  assert.equal(tunnelArgs(calls.at(-1).args).remote, 18910);
+  assert.throws(() => adapter.start(agent, 'still full'), { code: 'SSH_TUNNEL_PORTS_EXHAUSTED' });
+  replacement.emit('close', 0);
+  for (const { child } of calls.slice(1, 3)) child.emit('close', 0);
+  assert.equal(proxy.getStatus().activeTunnels, 0);
+
+  adapter.start(sshAgent(), 'legacy');
+  const legacy = calls.at(-1).args;
+  assert.deepEqual(legacy.slice(0, -1), ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '--', 'compute']);
+  assert.equal(legacy.at(-1), "env OPENCODE_DISABLE_AUTOUPDATE=true '/opt/opencode' 'run' '--format' 'json' '--dir' " +
+    "'/srv/中文 o'\\''clock' '--thinking' '-s' 'session-id' '-m' 'opencode-go/model' '--variant' 'high'");
+});
+
+const probeLine = (bin = '', version = '', curl = 1, bwrap = 0) =>
+  `orgdeck-opencode\tLinux\tx86_64\t${bin}\t${curl}\t${bwrap}\t${version}\n`;
+
+function scriptedSsh(t, respond) {
+  const calls = [];
+  mockSpawn(t, (command, args) => {
+    const child = fakeChild();
+    const done = async () => {
+      const chunks = [];
+      for await (const chunk of child.stdin) chunks.push(chunk);
+      const call = { args, script: args.at(-1), input: Buffer.concat(chunks) };
+      calls.push(call);
+      const { stdout, stderr, code = 0 } = respond(call, calls.length - 1);
+      child.stdout.end(stdout);
+      child.stderr.end(stderr);
+      child.emit('close', code);
+    };
+    done().catch(error => {
+      child.emit('error', error);
+      child.emit('close', 1);
+    });
+    return child;
+  });
+  return calls;
+}
+
+test('SSH probe reports installed, missing and unreachable hosts and validates commands', async t => {
+  const calls = scriptedSsh(t, ({ args }) => {
+    if (args.at(-2) === 'installed') return { stdout: 'login banner\n' + probeLine('/opt/oc', '2.2.6', 1, 1) };
+    if (args.at(-2) === 'missing') return { stdout: probeLine('', '', 0) };
+    return { code: 255, stderr: 'ssh: access denied\n' };
+  });
+  const installed = await probeRemoteOpenCode('installed', { remoteBin: '/opt/oc' });
+  assert.deepEqual(installed, { sshHost: 'installed', reachable: true, os: 'Linux', arch: 'x86_64',
+    installed: true, binPath: '/opt/oc', version: '2.2.6', hasCurl: true, hasBwrap: true });
+  const missing = await probeRemoteOpenCode('missing');
+  assert.deepEqual(missing, { sshHost: 'missing', reachable: true, os: 'Linux', arch: 'x86_64',
+    installed: false, binPath: null, version: null, hasCurl: false, hasBwrap: false });
+  const offline = await probeRemoteOpenCode('offline');
+  assert.equal(offline.reachable, false);
+  assert.equal(offline.installed, false);
+  assert.match(offline.error, /access denied/);
+  assert.deepEqual(calls[0].args.slice(0, -1), ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '--', 'installed']);
+  assert.match(calls[0].script, /^BIN='\/opt\/oc'/);
+  assert.match(calls[0].script, /"\$FOUND" --version/);
+  assert.match(calls[0].script, /\$HOME\/\.local\/bin\/opencode/);
+  await assert.rejects(probeRemoteOpenCode('host;id'), { code: 'INVALID_INPUT' });
+  await assert.rejects(probeRemoteOpenCode('host', { remoteBin: '$(id)' }), { code: 'INVALID_INPUT' });
+  assert.equal(calls.length, 3);
+});
+
+test('SSH bootstrap skips existing OpenCode, uses the official installer, and reports a lack of curl', async t => {
+  const calls = scriptedSsh(t, ({ args }, index) => {
+    if (args.at(-2) === 'existing') return { stdout: probeLine('/opt/opencode', '2.2.6') };
+    if (args.at(-2) === 'no-curl') return { stdout: probeLine('', '', 0) };
+    if (index === 2) return { stdout: probeLine() };
+    if (index === 3) return { stdout: 'installed by script\n' };
+    return { stdout: probeLine('/home/worker/.opencode/bin/opencode', '1.2.3') };
+  });
+  assert.deepEqual(await bootstrapRemoteOpenCode('existing'), {
+    ok: true, alreadyInstalled: true, binPath: '/opt/opencode', version: '2.2.6', method: 'existing',
+  });
+  assert.match((await bootstrapRemoteOpenCode('no-curl')).log, /curl/);
+  const result = await bootstrapRemoteOpenCode('install', { method: 'installer' });
+  assert.deepEqual(result, { ok: true, binPath: '/home/worker/.opencode/bin/opencode', version: '1.2.3',
+    method: 'installer', alreadyInstalled: false, log: 'installed by script' });
+  assert.match(calls[3].script, /OPENCODE_NO_MODIFY_PATH=1 .*curl -fsSL https:\/\/opencode\.ai\/install \| bash -s -- --no-modify-path/);
+  assert.equal(calls[3].input.length, 0);
+});
+
+test('SSH bootstrap streams binary bytes over stdin and validates host, directory, and source file', async t => {
+  const dir = temp(t);
+  const binary = join(dir, 'opencode');
+  const bytes = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0, 0xfa, 0xff, 0x0a]);
+  writeFileSync(binary, bytes);
+  const installDir = '$HOME/tools';
+  const calls = scriptedSsh(t, ({ script }) => ({ stdout: script.startsWith('BIN=') ?
+    (script.startsWith('BIN="$HOME"') ? probeLine('/home/worker/tools/opencode', '2.2.6') : probeLine()) : '' }));
+  for (const method of ['auto', 'upload']) {
+    assert.deepEqual(await bootstrapRemoteOpenCode('upload', { method, localBinaryPath: binary, installDir }), {
+      ok: true, binPath: '/home/worker/tools/opencode', version: '2.2.6', method: 'upload', alreadyInstalled: false, log: '',
+    });
+  }
+  for (const call of [calls[1], calls[4]]) {
+    assert.deepEqual(call.input, bytes);
+    assert.ok(call.args.includes('-T'));
+    assert.match(call.script, /DIR="\$HOME"'\/tools'/);
+    assert.match(call.script, /mktemp "\$DIR\/opencode\.tmp\./);
+    assert.match(call.script, /cat > "\$TMP"/);
+    assert.match(call.script, /wc -c/);
+    assert.match(call.script, /chmod 700 "\$TMP" && mv -f "\$TMP" "\$DIR\/opencode"/);
+  }
+  await assert.rejects(bootstrapRemoteOpenCode('bad host'), { code: 'INVALID_INPUT' });
+  for (const unsafe of ['relative', '/etc/../tmp', '$HOME/$(id)', '/tmp;id', '/tmp\n']) {
+    await assert.rejects(bootstrapRemoteOpenCode('upload', { installDir: unsafe }), { code: 'INVALID_INPUT' });
+  }
+  await assert.rejects(bootstrapRemoteOpenCode('upload', { method: 'invalid' }), { code: 'INVALID_INPUT' });
+  assert.equal(calls.length, 6);
+  for (const localBinaryPath of [undefined, dir, join(dir, 'missing')]) {
+    await assert.rejects(bootstrapRemoteOpenCode('upload', { method: 'upload', localBinaryPath }), { code: 'INVALID_INPUT' });
+  }
+  assert.equal(calls.length, 9);
+});
+
+test('the default hub adapter starts the proxy lazily and closes it with the hub without a listener', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'orgdeck-key-proxy-hub-'));
+  const keyProxy = new LocalKeyProxy({ dataDir });
+  const hub = createHubServer({ dataDir, keyProxy, enableCron: false });
+  let closed = false;
+  t.after(async () => {
+    if (!closed) await hub.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const worker = hub.db.createAgent({ name: 'Remote', role: 'worker', engine: 'opencode-ssh', cwd: '/srv/work',
+    extra_config_json: JSON.stringify({ sshHost: 'compute', useKeyProxy: true }), auto_report_to: null });
+  const issue = t.mock.method(keyProxy, 'issueToken');
+  const calls = scriptedSsh(t, () => ({ stdout: JSON.stringify({ type: 'step_finish', part: { reason: 'stop' } }) + '\n' }));
+  assert.equal(keyProxy.port, null);
+  const { run: failed } = hub.scheduler.sendTask(worker.id, 'unconfigured');
+  await until(() => hub.db.getRun(failed.id).status === 'failed');
+  assert.equal(calls.length, 0);
+  keyProxy.saveProviders({ [go]: provider(key('a')) });
+  const { run } = hub.scheduler.sendTask(worker.id, 'work');
+  await until(() => hub.db.getRun(run.id).status === 'completed');
+  assert.deepEqual(calls[0].input, Buffer.from('work'));
+  assert.equal(tunnelArgs(calls[0].args).local, keyProxy.port);
+  assert.deepEqual(issue.mock.calls.at(-1).arguments, [{ agentId: worker.id, runId: run.id, provider: go }]);
+  assert.equal(keyProxy.getStatus().activeTunnels, 0);
+  await hub.close();
+  closed = true;
+  assert.equal(keyProxy.port, null);
+});
+
+test('hub REST and authenticated MCP expose validated proxy configuration and remote tools', async t => {
+  const calls = [];
+  const remoteBootstrap = {
+    probeRemoteOpenCode(sshHost, { remoteBin }) {
+      calls.push({ sshHost, remoteBin });
+      return { sshHost, reachable: true, binPath: remoteBin ?? '/usr/bin/opencode' };
+    },
+    bootstrapRemoteOpenCode(sshHost, options) {
+      calls.push({ sshHost, ...options });
+      return { ok: true, method: options.method ?? 'installer' };
+    },
+  };
+  const hub = await testHub(t, { remoteBootstrap });
+  const api = (path, method = 'GET', body) => fetch(hub.url + '/api' + path, {
+    method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const initial = await (await api('/key-proxy')).json();
+  assert.equal(initial.running, false);
+  assert.deepEqual(initial.providers[go].keys, []);
+  assert.equal((await api('/key-proxy', 'PUT', { providers: [] })).status, 400);
+  const saved = await (await api('/key-proxy', 'PUT', { providers: { [go]: provider(key('a')) } })).json();
+  assert.ok(saved.providers[go].keys[0].maskedKey.endsWith('1234'));
+  assert.ok(!JSON.stringify(saved).includes(key('a').apiKey));
+  assert.deepEqual(await (await api('/key-proxy')).json(), saved);
+  assert.equal((await api('/ssh/probe', 'POST', { sshHost: 'host;whoami' })).status, 400);
+  assert.equal((await api('/ssh/probe', 'POST', { sshHost: 'host', remoteBin: '/bin/bad\n' })).status, 400);
+  assert.deepEqual(await (await api('/ssh/probe', 'POST', { sshHost: 'host', remoteBin: '/opt/oc' })).json(),
+    { sshHost: 'host', reachable: true, binPath: '/opt/oc' });
+  assert.equal((await api('/ssh/bootstrap', 'POST', { sshHost: 'host', method: 'anything' })).status, 400);
+  assert.equal((await api('/ssh/bootstrap', 'POST', { sshHost: 'host', localBinaryPath: 42 })).status, 400);
+  assert.deepEqual(await (await api('/ssh/bootstrap', 'POST',
+    { sshHost: 'host', method: 'upload', localBinaryPath: 'local/oc' })).json(), { ok: true, method: 'upload' });
+
+  const gm = hub.db.listAgents().find(agent => agent.role === 'gm');
+  const { context } = await turn(hub, gm);
+  const mcp = client(t, context);
+  const { tools } = await mcp.request('tools/list');
+  assert.deepEqual(tools.find(tool => tool.name === 'bootstrap_remote_opencode').inputSchema.properties.method.enum,
+    ['auto', 'installer']);
+  assert.match(tools.find(tool => tool.name === 'create_agent').inputSchema.properties.extra_config_json.description,
+    /useKeyProxy.*keyProxyProvider.*standaloneCli/);
+  assert.deepEqual(await mcp.tool('probe_remote_opencode', { sshHost: 'mcp-host' }),
+    { isError: false, value: { sshHost: 'mcp-host', reachable: true, binPath: '/usr/bin/opencode' } });
+  assert.deepEqual(await mcp.tool('bootstrap_remote_opencode', { sshHost: 'mcp-host' }),
+    { isError: false, value: { ok: true, method: 'installer' } });
+  for (const extra of [{ method: 'upload' }, { method: 'auto', localBinaryPath: 'local/oc' }]) {
+    const rejected = await mcp.tool('bootstrap_remote_opencode', { sshHost: 'mcp-host', ...extra });
+    assert.equal(rejected.isError, true);
+    assert.equal(rejected.value.status, 400);
+  }
+  assert.deepEqual(calls, [
+    { sshHost: 'host', remoteBin: '/opt/oc' },
+    { sshHost: 'host', method: 'upload', localBinaryPath: 'local/oc' },
+    { sshHost: 'mcp-host', remoteBin: undefined },
+    { sshHost: 'mcp-host', method: undefined },
+  ]);
+
+  const agent = { name: 'Remote', role: 'worker', engine: 'opencode-ssh', cwd: '/srv' };
+  for (const extra of [{ useKeyProxy: 'true' }, { keyProxyProvider: 'nice/bad' }, { standaloneCli: 1 }]) {
+    assert.equal((await api('/agents', 'POST', { ...agent, extra_config_json: { sshHost: 'host', ...extra } })).status, 400);
+  }
+  const extra = { sshHost: 'host', useKeyProxy: true, keyProxyProvider: go, standaloneCli: true };
+  const response = await api('/agents', 'POST', { ...agent, extra_config_json: extra });
+  assert.equal(response.status, 201);
+  assert.deepEqual(JSON.parse((await response.json()).extra_config_json), extra);
+});

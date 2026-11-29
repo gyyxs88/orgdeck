@@ -6,13 +6,15 @@ import { OpenCodeSshAdapter } from './opencode-ssh.mjs';
 
 const defaultAdapters = {
   claude: new ClaudeAdapter(),
-  opencode: new OpenCodeAdapter(), 'opencode-ssh': new OpenCodeSshAdapter(),
+  opencode: new OpenCodeAdapter(),
 };
 export const engines = Object.freeze(['agy', 'codex', 'claude', 'opencode', 'opencode-ssh']);
 
-export function createAdapterFactory(overrides = {}, { codexIsolatedHome } = {}) {
+export function createAdapterFactory(overrides = {}, { codexIsolatedHome, keyProxy } = {}) {
   const codex = overrides.codex ?? new CodexAppServerAdapter(codexIsolatedHome ? { isolatedCodexHome: codexIsolatedHome } : {});
-  const adapters = new Map(Object.entries({ ...defaultAdapters, agy: new AgyAcpAdapter(), codex, ...overrides }));
+  const adapters = new Map(Object.entries({
+    ...defaultAdapters, agy: new AgyAcpAdapter(), codex, 'opencode-ssh': new OpenCodeSshAdapter({ keyProxy }), ...overrides,
+  }));
   return engine => {
     if (!adapters.has(engine)) throw new Error('Unknown engine: ' + engine);
     return adapters.get(engine);

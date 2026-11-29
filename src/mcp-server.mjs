@@ -13,7 +13,11 @@ const configFields = {
   system_prompt: { type: ['string', 'null'], maxLength: 16000 },
   handoff_summary: { type: ['string', 'null'], maxLength: 16000, description: '上一班次工作交接单摘要。' },
   require_approval: { type: 'boolean', description: '开启后，来自总经理或部门经理的派发必须人工批准。' },
-  extra_config_json: { type: ['object', 'null'], description: 'opencode-ssh 需要 sshHost，可选 remoteBin。' },
+  extra_config_json: {
+    type: ['object', 'null'],
+    description: 'opencode-ssh 需要 sshHost，可选 remoteBin、useKeyProxy（启用本机密钥代理）、' +
+      'keyProxyProvider（默认 opencode-go）、standaloneCli（启用 OpenCode v2 独立运行模式）。',
+  },
 };
 const scheduleFields = {
   agentId: string, name: string, cron_expr: string, prompt: string, enabled: boolean,
@@ -56,6 +60,12 @@ const tools = [
   tool('delete_agent', '删除有权管理的下属角色。运行中的角色无法删除。', { agentId: string }, ['agentId']),
   tool('list_engine_options', '查询各引擎的模型、思考强度和速度档位。', { refresh: boolean }),
   tool('list_ssh_hosts', '查询本机 SSH 配置中的主机别名。', {}),
+  tool('probe_remote_opencode', '检测 SSH 主机上的 OpenCode 路径、版本和运行环境。', {
+    sshHost: string, remoteBin: string,
+  }, ['sshHost']),
+  tool('bootstrap_remote_opencode', '使用官方安装器在 SSH 主机上准备 OpenCode。', {
+    sshHost: string, method: { enum: ['auto', 'installer'] },
+  }, ['sshHost']),
   tool('list_schedules', '列出有权管理的定时任务，可按角色筛选。', { agentId: string }),
   tool('create_schedule', '为指定角色创建定时任务。', scheduleFields, ['agentId', 'name', 'cron_expr', 'prompt']),
   tool('update_schedule', '更新定时任务。可通过 agentId 更改执行角色。', {
@@ -86,6 +96,7 @@ const instructions = '总经理负责派发、验收与决定后续安排，项�
   '收到逐级审批任务时，能自行决断的直接调用 decide_approval 放行或驳回；涉及高风险或拿不准的，附清晰建议调用 escalate_approval 升级给上级，处理完立即结束本轮。';
 const respond = (id, payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\n');
 const error = (id, code, message) => respond(id, { error: { code, message } });
+const remoteToolTimeouts = { probe_remote_opencode: 20000, bootstrap_remote_opencode: 125000 };
 
 async function call(name, args) {
   const { AGENT_HUB_URL, AGENT_HUB_TOKEN, AGENT_HUB_CALLER_ID, AGENT_HUB_CALLER_RUN_ID } = process.env;
@@ -99,7 +110,7 @@ async function call(name, args) {
         'x-hub-caller-id': AGENT_HUB_CALLER_ID, 'x-hub-caller-run-id': AGENT_HUB_CALLER_RUN_ID,
       },
       body: JSON.stringify({ name, arguments: args }),
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(remoteToolTimeouts[name] ?? 10000),
       redirect: 'error',
     });
     data = await response.json();

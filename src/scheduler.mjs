@@ -647,8 +647,10 @@ export class AgentScheduler {
           ({ exitCode, failure, final, interrupted } = result);
           sessionId = result.sessionId ?? sessionId;
         } else {
+          if (typeof adapter.prepare === 'function') await adapter.prepare(agent);
+          if (active.stopping) throw new Error('CLI startup cancelled');
           const parse = adapter.createParser();
-          const child = active.child = adapter.start(agent, effectivePrompt, { hubContext, attachments });
+          const child = active.child = adapter.start(agent, effectivePrompt, { hubContext, attachments, runId: active.run.id });
           let spawnError;
           child.on('error', error => { spawnError = error; });
           const closed = new Promise(resolve => child.once('close', resolve));

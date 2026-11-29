@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAdapterFactory, engines } from './adapters/index.mjs';
 import { isMcpName } from './adapters/codex-app-server.mjs';
-import { remoteOpenCodeConfig } from './adapters/opencode-ssh.mjs';
+import { remoteOpenCodeConfig, validateRemoteBin, validateSshHost } from './adapters/opencode-ssh.mjs';
 import { ApprovalRouter } from './approval-router.mjs';
 import { cliEngines, createCliManager } from './cli-manager.mjs';
 import { HubCoordinator } from './coordinator.mjs';
@@ -14,8 +14,10 @@ import { CronService, parseCron } from './cron.mjs';
 import { HubDatabase } from './db.mjs';
 import { createEngineOptions, efforts } from './engine-options.mjs';
 import { HubError } from './hub-error.mjs';
+import { LocalKeyProxy } from './key-proxy.mjs';
 import { listDirectories, listSshHosts, pickDirectory } from './local-fs.mjs';
 import { createQuotaService } from './quota.mjs';
+import { bootstrapRemoteOpenCode, probeRemoteOpenCode } from './remote-bootstrap.mjs';
 import { AgentScheduler, sessionModes } from './scheduler.mjs';
 import { findUpload, saveUpload, uploadBodyLimit } from './uploads.mjs';
 
@@ -224,6 +226,7 @@ export function createHubServer({
   dataDir = resolve(root, 'data'), getAdapter, heartbeatMs = 15000, defaultCwd = resolve(root), maxChainDepth, sshHome,
   cronIntervalMs, enableCron = true, engineOptions = createEngineOptions(), cliManager = createCliManager(),
   quotaService = createQuotaService(), gmSystemPrompt = defaultGmSystemPrompt,
+  keyProxy = new LocalKeyProxy({ dataDir }), remoteBootstrap = { probeRemoteOpenCode, bootstrapRemoteOpenCode },
 } = {}) {
   const internalToken = randomBytes(32).toString('hex');
   const uploadDir = resolve(dataDir, 'uploads');
@@ -238,7 +241,7 @@ export function createHubServer({
   delete settings.wecom_webhook;
   const scheduler = new AgentScheduler(db, {
     logDir: resolve(dataDir, 'logs'), uploadDir,
-    getAdapter: getAdapter ?? createAdapterFactory({}, { codexIsolatedHome: resolve(dataDir, 'codex-home') }),
+    getAdapter: getAdapter ?? createAdapterFactory({}, { codexIsolatedHome: resolve(dataDir, 'codex-home'), keyProxy }),
     getHubContext,
   });
   function applyAutoHandoffSettings() {
@@ -472,6 +475,23 @@ export function createHubServer({
     return args.decision === 'approve' ? scheduler.approveRun(id, reason) : coordinator.reject(id, reason, { byAgent: caller });
   }
 
+  function probeSsh({ sshHost, remoteBin }) {
+    validateSshHost(sshHost);
+    if (remoteBin !== undefined) validateRemoteBin(remoteBin);
+    return remoteBootstrap.probeRemoteOpenCode(sshHost, { remoteBin });
+  }
+
+  function bootstrapSsh(args, { mcp = false } = {}) {
+    const { sshHost, method, localBinaryPath } = args;
+    validateSshHost(sshHost);
+    const methods = mcp ? ['auto', 'installer'] : ['auto', 'installer', 'upload'];
+    if (method !== undefined && !methods.includes(method)) invalid('method');
+    if (mcp && Object.hasOwn(args, 'localBinaryPath')) invalid('localBinaryPath');
+    if (localBinaryPath !== undefined &&
+        (typeof localBinaryPath !== 'string' || !localBinaryPath || localBinaryPath.includes('\0'))) invalid('localBinaryPath');
+    return remoteBootstrap.bootstrapRemoteOpenCode(sshHost, { method, ...(localBinaryPath !== undefined && { localBinaryPath }) });
+  }
+
   async function callMcp(req) {
     const [token, callerId, runId] = hubHeaders.map(header => req.headers[header]);
     if (!isLoopback(req.socket.remoteAddress) || typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token) ||
@@ -498,6 +518,8 @@ export function createHubServer({
       return await loadEngineOptions(args.refresh === true);
     }
     if (name === 'list_ssh_hosts') return { hosts: await listSshHosts(sshHome) };
+    if (name === 'probe_remote_opencode') return probeSsh(args);
+    if (name === 'bootstrap_remote_opencode') return bootstrapSsh(args, { mcp: true });
     if (['list_schedules', 'create_schedule', 'update_schedule', 'delete_schedule', 'run_schedule'].includes(name)) {
       return callScheduleMcp(caller, name, args);
     }
@@ -570,6 +592,17 @@ export function createHubServer({
     if (hubHeaders.some(header => req.headers[header] !== undefined)) {
       throw new HubError(403, 'FORBIDDEN', '内部管理凭证只可用于 MCP 调用');
     }
+    if (pathname === '/api/key-proxy') {
+      if (method === 'GET') return reply(res, 200, keyProxy.getStatus());
+      if (method === 'PUT') {
+        const { providers } = await readBody(req);
+        if (!providers || typeof providers !== 'object' || Array.isArray(providers)) invalid('providers');
+        await keyProxy.saveProviders(providers);
+        return reply(res, 200, keyProxy.getStatus());
+      }
+    }
+    if (method === 'POST' && pathname === '/api/ssh/probe') return reply(res, 200, await probeSsh(await readBody(req)));
+    if (method === 'POST' && pathname === '/api/ssh/bootstrap') return reply(res, 200, await bootstrapSsh(await readBody(req)));
     if (pathname === '/api/settings') {
       if (method === 'GET') return reply(res, 200, settingsResponse());
       if (method === 'PATCH') {
@@ -821,11 +854,14 @@ export function createHubServer({
       server.close(error => error && error.code !== 'ERR_SERVER_NOT_RUNNING' ? reject(error) : resolve());
     });
     server.closeIdleConnections?.();
-    await Promise.all([stopped, scheduler.close()]);
-    db.close();
+    try {
+      await Promise.all([stopped, scheduler.close()]);
+    } finally {
+      try { await keyProxy.close(); } finally { db.close(); }
+    }
   }
 
-  return { server, scheduler, coordinator, approvalRouter, cron, db, close };
+  return { server, scheduler, coordinator, approvalRouter, cron, db, keyProxy, close };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
