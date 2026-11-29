@@ -335,6 +335,65 @@ export class HubDatabase {
     `).all(agentId, agentId, status, status, limit);
   }
 
+  getUsageSummary(sinceIso = null) {
+    const byEngine = this.sqlite.prepare(`
+      SELECT agent.engine AS engine,
+        count(run.id) AS run_count,
+        coalesce(sum(run.input_tokens), 0) AS input_tokens,
+        coalesce(sum(run.output_tokens), 0) AS output_tokens,
+        coalesce(sum(run.total_tokens), 0) AS total_tokens
+      FROM runs AS run
+      JOIN agents AS agent ON agent.id = run.agent_id
+      WHERE (? IS NULL OR run.created_at >= ?)
+      GROUP BY agent.engine
+      ORDER BY total_tokens DESC, run_count DESC
+    `).all(sinceIso, sinceIso);
+
+    const byAgent = this.sqlite.prepare(`
+      SELECT agent.id AS agent_id, agent.name AS agent_name, agent.role AS agent_role,
+        agent.engine AS agent_engine, agent.archived AS archived,
+        agent.session_id AS session_id, agent.session_turns AS session_turns,
+        agent.session_input_tokens AS session_input_tokens,
+        agent.session_context_window AS session_context_window,
+        count(run.id) AS run_count,
+        coalesce(sum(run.input_tokens), 0) AS input_tokens,
+        coalesce(sum(run.output_tokens), 0) AS output_tokens,
+        coalesce(sum(run.total_tokens), 0) AS total_tokens,
+        max(run.created_at) AS last_run_at
+      FROM agents AS agent
+      LEFT JOIN runs AS run ON run.agent_id = agent.id AND (? IS NULL OR run.created_at >= ?)
+      WHERE agent.archived = 0 OR run.id IS NOT NULL
+      GROUP BY agent.id
+      ORDER BY total_tokens DESC, run_count DESC, agent.created_at ASC
+    `).all(sinceIso, sinceIso);
+
+    const totals = byEngine.reduce((acc, row) => ({
+      run_count: acc.run_count + row.run_count,
+      input_tokens: acc.input_tokens + row.input_tokens,
+      output_tokens: acc.output_tokens + row.output_tokens,
+      total_tokens: acc.total_tokens + row.total_tokens,
+    }), { run_count: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0 });
+
+    const sixHoursAgo = new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
+    const recentFailures = this.sqlite.prepare(`
+      SELECT agent.engine AS engine, agent.name AS agent_name, run.error_message AS error_message, run.finished_at AS finished_at
+      FROM runs AS run
+      JOIN agents AS agent ON agent.id = run.agent_id
+      WHERE run.status = 'failed' AND run.error_message IS NOT NULL AND run.created_at >= ?
+      ORDER BY run.created_at DESC, run.rowid DESC
+      LIMIT 30
+    `).all(sixHoursAgo);
+    const rateLimitPattern = /rate.?limit|quota|429|额度|限流|exhausted|usage.?limit|too many requests/i;
+    const rateLimitByEngine = new Map();
+    for (const row of recentFailures) {
+      if (!rateLimitByEngine.has(row.engine) && rateLimitPattern.test(row.error_message)) {
+        rateLimitByEngine.set(row.engine, row);
+      }
+    }
+
+    return { totals, byEngine, byAgent, recentRateLimitErrors: [...rateLimitByEngine.values()] };
+  }
+
   nextQueued(agentId) {
     return this.sqlite.prepare(`
       SELECT * FROM runs WHERE agent_id = ? AND status = 'queued' ORDER BY priority DESC, created_at, rowid LIMIT 1

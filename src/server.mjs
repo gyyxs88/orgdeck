@@ -15,6 +15,7 @@ import { HubDatabase } from './db.mjs';
 import { createEngineOptions, efforts } from './engine-options.mjs';
 import { HubError } from './hub-error.mjs';
 import { listDirectories, listSshHosts, pickDirectory } from './local-fs.mjs';
+import { createQuotaService } from './quota.mjs';
 import { AgentScheduler, sessionModes } from './scheduler.mjs';
 import { findUpload, saveUpload, uploadBodyLimit } from './uploads.mjs';
 
@@ -220,7 +221,7 @@ export const defaultGmSystemPrompt = `你是本公司的「总经理（GM）」�
 export function createHubServer({
   dataDir = resolve(root, 'data'), getAdapter, heartbeatMs = 15000, defaultCwd = resolve(root), maxChainDepth, sshHome,
   cronIntervalMs, enableCron = true, engineOptions = createEngineOptions(), cliManager = createCliManager(),
-  gmSystemPrompt = defaultGmSystemPrompt,
+  quotaService = createQuotaService(), gmSystemPrompt = defaultGmSystemPrompt,
 } = {}) {
   const internalToken = randomBytes(32).toString('hex');
   const uploadDir = resolve(dataDir, 'uploads');
@@ -587,6 +588,26 @@ export function createHubServer({
       if (pathname === '/api/approvals') return reply(res, 200, db.listApprovals());
       if (pathname === '/api/interactions') return reply(res, 200, scheduler.listPendingInteractions(url.searchParams.get('agentId')));
       if (pathname === '/api/schedules') return reply(res, 200, db.listSchedules(url.searchParams.get('agentId')));
+      if (pathname === '/api/quota') {
+        const range = url.searchParams.get('range') ?? 'today';
+        if (!['today', 'week', 'all'].includes(range)) invalid('range');
+        let sinceIso = null;
+        if (range === 'today') {
+          const start = new Date();
+          start.setHours(0, 0, 0, 0);
+          sinceIso = start.toISOString();
+        } else if (range === 'week') {
+          sinceIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+        }
+        const refresh = url.searchParams.get('refresh') === '1';
+        const enginesQuota = await quotaService.getEnginesQuota({ refresh });
+        return reply(res, 200, {
+          range,
+          fetchedAt: new Date().toISOString(),
+          engines: enginesQuota,
+          usage: db.getUsageSummary(sinceIso),
+        });
+      }
       if (pathname === '/api/activity') {
         const limit = Number(url.searchParams.get('limit') ?? 50);
         if (!Number.isSafeInteger(limit) || limit < 0) invalid('limit');

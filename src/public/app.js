@@ -35,6 +35,10 @@ let activityItems = [];
 let approvalItems = [];
 let interactionItems = [];
 let scheduleItems = [];
+let quotaData = null;
+let quotaRange = 'today';
+let quotaLoading = false;
+let quotaVersion = 0;
 let editingScheduleId = null;
 let platformSettings = null;
 let platformRuntime = null;
@@ -1884,6 +1888,239 @@ function buildActivityCard(item) {
   return card;
 }
 
+function formatResetTime(iso) {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const diffMin = Math.max(0, Math.round((ts - Date.now()) / 60000));
+  const days = Math.floor(diffMin / 1440);
+  const hours = Math.floor((diffMin % 1440) / 60);
+  const mins = diffMin % 60;
+  const rel = days > 0 ? `${days}天${hours}小时后` : hours > 0 ? `${hours}小时${mins}分后` : `${mins}分钟后`;
+  const dt = new Date(ts);
+  const abs = `${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')} ` +
+    `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+  return `${abs}（${rel}）`;
+}
+
+function quotaLevel(pct) {
+  if (pct >= 90) return 'high';
+  if (pct >= 70) return 'warn';
+  return 'ok';
+}
+
+function buildQuotaBar(pct) {
+  const safePct = Math.max(0, Math.min(100, pct ?? 0));
+  const track = el('div', 'quota-bar-track');
+  const fill = el('div', 'quota-bar-fill');
+  fill.dataset.level = quotaLevel(safePct);
+  fill.style.width = safePct + '%';
+  track.append(fill);
+  return track;
+}
+
+function renderQuotaDrawer(list) {
+  const scrollPos = list.scrollTop;
+  if (!quotaData && quotaLoading) {
+    list.replaceChildren(el('div', 'drawer-empty', '正在查询引擎配额与消耗数据…'));
+    return;
+  }
+  if (!quotaData) {
+    list.replaceChildren(el('div', 'drawer-empty', '暂无额度数据，点击右上角刷新按钮查询'));
+    return;
+  }
+
+  const nodes = [];
+  const rateLimits = new Map((quotaData.usage?.recentRateLimitErrors ?? []).map(item => [item.engine, item]));
+
+  const head = el('div', 'quota-section-head');
+  head.append(el('span', 'drawer-section-label', '引擎账号实时配额'));
+  if (quotaData.fetchedAt) {
+    const t = new Date(quotaData.fetchedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    head.append(el('span', 'quota-updated-at', '更新于 ' + t));
+  }
+  nodes.push(head);
+
+  for (const eng of quotaData.engines ?? []) {
+    const card = el('div', 'quota-card' + (eng.supported ? ' is-live' : ' is-note'));
+    const top = el('div', 'quota-card-top');
+    const left = el('div', 'quota-card-title');
+    const engBadge = el('span', 'pill pill-engine', eng.engine);
+    engBadge.dataset.engine = eng.engine;
+    left.append(engBadge);
+
+    if (eng.supported && eng.ok) {
+      if (eng.planType) left.append(el('span', 'quota-plan-pill', String(eng.planType).toUpperCase()));
+      const limited = eng.ordinaryUsageAllowed === false || eng.spendControlReached || Boolean(eng.rateLimitReachedType);
+      const st = el('span', 'quota-status-pill', limited ? '已受限' : '可用');
+      st.dataset.level = limited ? 'high' : 'ok';
+      left.append(st);
+      top.append(left);
+
+      const metaBadges = el('div', 'quota-badges');
+      if (eng.credits?.hasCredits) {
+        const bal = eng.credits.unlimited ? '无限' : (eng.credits.balance != null ? Math.round(eng.credits.balance).toLocaleString() : '—');
+        metaBadges.append(el('span', 'quota-meta-chip', 'Credits ' + bal));
+      }
+      if (eng.resetCreditsAvailable > 0) {
+        metaBadges.append(el('span', 'quota-meta-chip', `重置券 ×${eng.resetCreditsAvailable}`));
+      }
+      if (metaBadges.childNodes.length) top.append(metaBadges);
+      card.append(top);
+
+      const renderWindow = (win, prefix = '') => {
+        const pct = win.usedPercent ?? 0;
+        const row = el('div', 'quota-win-row');
+        const label = prefix ? `${prefix} · ${win.label}` : win.label;
+        row.append(el('span', 'quota-win-label', label), el('strong', 'quota-win-pct', `已用 ${pct}%`));
+        card.append(row, buildQuotaBar(pct));
+        const sub = el('div', 'quota-win-sub');
+        sub.append(
+          el('span', '', `剩余 ${Math.max(0, 100 - pct)}%`),
+          el('span', '', win.resetsAt ? '重置：' + formatResetTime(win.resetsAt) : '')
+        );
+        card.append(sub);
+      };
+
+      if (eng.windows?.length) {
+        for (const win of eng.windows) renderWindow(win);
+      } else {
+        card.append(el('div', 'quota-note-text', '当前账号未返回周期限额窗口'));
+      }
+      for (const bucket of eng.extraBuckets ?? []) {
+        for (const win of bucket.windows ?? []) renderWindow(win, bucket.name);
+      }
+    } else if (eng.supported && !eng.ok) {
+      const errBadge = el('span', 'quota-status-pill', '查询失败');
+      errBadge.dataset.level = 'warn';
+      left.append(errBadge);
+      top.append(left);
+      card.append(top, el('div', 'quota-note-text', eng.error || '暂时无法读取配额'));
+    } else {
+      const rl = rateLimits.get(eng.engine);
+      if (rl) {
+        const rlBadge = el('span', 'quota-status-pill', '近期限流');
+        rlBadge.dataset.level = 'high';
+        rlBadge.title = `${rl.agent_name}：${rl.error_message}`;
+        left.append(rlBadge);
+      }
+      top.append(left);
+      card.append(top, el('div', 'quota-note-text', eng.note || '未开放云端配额接口'));
+    }
+    nodes.push(card);
+  }
+
+  // Local usage aggregation section
+  const usageHead = el('div', 'quota-section-head');
+  usageHead.append(el('span', 'drawer-section-label', '本地消耗统计'));
+  const rangeBar = el('div', 'quota-range-tabs');
+  for (const [key, label] of [['today', '今日'], ['week', '近 7 天'], ['all', '累计']]) {
+    const btn = el('button', 'quota-range-btn' + (quotaRange === key ? ' is-active' : ''), label);
+    btn.type = 'button';
+    btn.onclick = () => {
+      if (quotaRange === key) return;
+      quotaRange = key;
+      loadQuotaData({ refresh: false }).catch(err => notifyGlobal(err.message));
+    };
+    rangeBar.append(btn);
+  }
+  usageHead.append(rangeBar);
+  nodes.push(usageHead);
+
+  const usage = quotaData.usage ?? { totals: { run_count: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0 }, byEngine: [], byAgent: [] };
+  const totals = usage.totals ?? {};
+  const summaryCard = el('div', 'quota-summary-strip');
+  summaryCard.append(
+    el('div', 'quota-summary-item', `运行 ${totals.run_count ?? 0} 轮`),
+    el('div', 'quota-summary-item is-strong', `总计 ${totals.total_tokens > 0 ? formatTokens(totals.total_tokens) + ' tok' : '0 tok'}`),
+    el('div', 'quota-summary-item', `入 ${formatTokens(totals.input_tokens) || '0'} / 出 ${formatTokens(totals.output_tokens) || '0'}`)
+  );
+  nodes.push(summaryCard);
+
+  const totalTok = totals.total_tokens || 0;
+  if (usage.byEngine?.length) {
+    const engBox = el('div', 'quota-card');
+    engBox.append(el('div', 'quota-sub-title', '按引擎消耗分布'));
+    for (const row of usage.byEngine) {
+      const share = totalTok > 0 ? Math.round((row.total_tokens / totalTok) * 100) : 0;
+      const line = el('div', 'quota-win-row');
+      const left = el('div', 'quota-card-title');
+      const pill = el('span', 'pill pill-engine', row.engine);
+      pill.dataset.engine = row.engine;
+      left.append(pill, el('span', 'quota-muted', `${row.run_count} 轮`));
+      line.append(left, el('strong', 'quota-win-pct', `${formatTokens(row.total_tokens) || '0'} tok · ${share}%`));
+      engBox.append(line, buildQuotaBar(share));
+    }
+    nodes.push(engBox);
+  }
+
+  if (usage.byAgent?.length) {
+    nodes.push(el('div', 'drawer-section-label', `按角色明细（${usage.byAgent.length}）`));
+    const maxAgentTok = Math.max(1, ...usage.byAgent.map(a => a.total_tokens || 0));
+    for (const row of usage.byAgent) {
+      const share = totalTok > 0 ? Math.round((row.total_tokens / totalTok) * 100) : 0;
+      const barPct = row.total_tokens > 0 ? Math.max(4, Math.round((row.total_tokens / maxAgentTok) * 100)) : 0;
+      const card = el('div', 'quota-agent-card');
+      const top = el('div', 'quota-win-row');
+      const left = el('div', 'quota-card-title');
+      left.append(el('span', 'quota-agent-name', row.agent_name));
+      const roleBadge = el('span', 'pill pill-role', roleNames[row.agent_role] ?? row.agent_role);
+      roleBadge.dataset.role = row.agent_role;
+      const engBadge = el('span', 'pill pill-engine', row.agent_engine);
+      engBadge.dataset.engine = row.agent_engine;
+      left.append(roleBadge, engBadge);
+      const tokText = row.total_tokens > 0 ? `${formatTokens(row.total_tokens)} tok (${share}%)` : '0 tok';
+      top.append(left, el('strong', 'quota-win-pct', tokText));
+      card.append(top, buildQuotaBar(barPct));
+
+      const foot = el('div', 'quota-agent-foot');
+      const ctxParts = [`${row.run_count} 轮`];
+      if (row.session_id && row.session_input_tokens > 0) {
+        const ctxStr = row.session_context_window > 0
+          ? `${formatTokens(row.session_input_tokens)}/${formatTokens(row.session_context_window)} (${Math.round((row.session_input_tokens / row.session_context_window) * 100)}%)`
+          : formatTokens(row.session_input_tokens);
+        ctxParts.push('上下文 ' + ctxStr);
+      }
+      foot.append(el('span', 'quota-muted', ctxParts.join(' · ')));
+      const btns = el('div', 'quota-agent-actions');
+      const locBtn = el('button', 'act-btn', '定位');
+      locBtn.type = 'button';
+      locBtn.onclick = () => canvas.focusAgent(row.agent_id);
+      const chatBtn = el('button', 'act-btn', '对话');
+      chatBtn.type = 'button';
+      chatBtn.onclick = () => openChatModal(row.agent_id);
+      btns.append(locBtn, chatBtn);
+      foot.append(btns);
+      card.append(foot);
+      nodes.push(card);
+    }
+  } else {
+    nodes.push(el('div', 'drawer-empty', '该时间范围内暂无运行消耗记录'));
+  }
+
+  list.replaceChildren(...nodes);
+  list.scrollTop = scrollPos;
+}
+
+async function loadQuotaData({ refresh = false } = {}) {
+  const version = ++quotaVersion;
+  quotaLoading = true;
+  const btn = $('refresh-activity');
+  btn.classList.add('spinning');
+  if (activityTab === 'quota' && !quotaData) renderActivityDrawer();
+  try {
+    const res = await api('/quota?range=' + encodeURIComponent(quotaRange) + (refresh ? '&refresh=1' : ''));
+    if (version !== quotaVersion) return;
+    quotaData = res;
+    if (activityTab === 'quota') renderActivityDrawer();
+  } finally {
+    if (version === quotaVersion) {
+      quotaLoading = false;
+      btn.classList.remove('spinning');
+    }
+  }
+}
+
 function renderActivityDrawer() {
   const list = $('activity-list');
   const focusState = captureFocusState(list);
@@ -1895,6 +2132,13 @@ function renderActivityDrawer() {
   $('tab-approvals').setAttribute('aria-selected', String(activityTab === 'approvals'));
   $('tab-schedules').classList.toggle('is-active', activityTab === 'schedules');
   $('tab-schedules').setAttribute('aria-selected', String(activityTab === 'schedules'));
+  $('tab-quota').classList.toggle('is-active', activityTab === 'quota');
+  $('tab-quota').setAttribute('aria-selected', String(activityTab === 'quota'));
+
+  if (activityTab === 'quota') {
+    renderQuotaDrawer(list);
+    return;
+  }
 
   if (activityTab === 'schedules') {
     renderScheduleDrawer(list);
@@ -1970,7 +2214,11 @@ async function loadActivityPanel() {
     approvalItems = appr ?? [];
     interactionItems = inter ?? [];
     scheduleItems = sched ?? [];
-    renderActivityDrawer();
+    if (activityTab === 'quota') {
+      await loadQuotaData({ refresh: false });
+    } else {
+      renderActivityDrawer();
+    }
   } finally {
     if (version === activityVersion) btn.classList.remove('spinning');
   }
@@ -2001,10 +2249,18 @@ $('toggle-schedules').onclick = () => {
   else openActivityDrawer('schedules');
 };
 $('close-activity').onclick = closeActivityDrawer;
-$('refresh-activity').onclick = () => loadActivityPanel().catch(err => notifyGlobal(err.message));
+$('refresh-activity').onclick = () => {
+  if (activityTab === 'quota') loadQuotaData({ refresh: true }).catch(err => notifyGlobal(err.message));
+  else loadActivityPanel().catch(err => notifyGlobal(err.message));
+};
 $('tab-all').onclick = () => { activityTab = 'all'; renderActivityDrawer(); };
 $('tab-approvals').onclick = () => { activityTab = 'approvals'; renderActivityDrawer(); };
 $('tab-schedules').onclick = () => { activityTab = 'schedules'; renderActivityDrawer(); };
+$('tab-quota').onclick = () => {
+  activityTab = 'quota';
+  renderActivityDrawer();
+  loadQuotaData({ refresh: false }).catch(err => notifyGlobal(err.message));
+};
 
 /* ---------- Global Emergency Stop ---------- */
 $('stop-all').onclick = async () => {
