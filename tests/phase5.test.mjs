@@ -300,18 +300,20 @@ test('agent API supports reparenting and rejects invalid hierarchies on create a
   assert.equal((await patch(hub, workerPath, { parent_agent_id: null })).parent_agent_id, null);
 
   const otherWorker = dbAgent(hub);
+  assert.equal((await patch(hub, '/agents/' + managerA.id, { parent_agent_id: managerB.id })).parent_agent_id, managerB.id);
   for (const [agent, parentId, message] of [
     [worker, worker.id, '不能将自己设为直属上级'],
     [gm, managerA.id, '总经理不能设置直属上级'],
-    [managerA, worker.id, '项目主管的直属上级只能是总经理'],
-    [managerA, managerB.id, '项目主管的直属上级只能是总经理'],
+    [managerA, worker.id, '项目主管的直属上级只能是总经理或其他项目主管'],
+    [managerB, managerA.id, '不能将下属设为直属上级（会产生循环层级）'],
     [worker, otherWorker.id, '员工的直属上级只能是项目主管或总经理'],
     [worker, 'missing', '指定的直属上级不存在'],
   ]) {
     assert.deepEqual(await patch(hub, '/agents/' + agent.id, { parent_agent_id: parentId }, 400),
       { error: 'INVALID_PARENT', message });
   }
-  for (const [role, parentId] of [['gm', gm.id], ['manager', managerA.id], ['worker', worker.id], ['worker', 'missing']]) {
+  assert.equal((await patch(hub, '/agents/' + managerA.id, { parent_agent_id: gm.id })).parent_agent_id, gm.id);
+  for (const [role, parentId] of [['gm', gm.id], ['manager', worker.id], ['worker', worker.id], ['worker', 'missing']]) {
     assert.equal((await create(role, parentId, 400)).error, 'INVALID_PARENT');
   }
   assert.equal(hub.db.getAgent(worker.id).parent_agent_id, null);

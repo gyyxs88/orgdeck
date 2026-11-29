@@ -117,7 +117,9 @@ test('GM can assign reporting on creation and only GM can reparent across manage
   const silent = await gmMcp.call('create_agent', { ...workerFields, parent_agent_id: manager.id, auto_report_to: null });
   assert.deepEqual([silent.parent_agent_id, silent.auto_report_to], [manager.id, null]);
   await gmMcp.expectError('create_agent', { ...workerFields, parent_agent_id: worker.id }, 400, 'INVALID_PARENT');
-  await gmMcp.expectError('create_agent', { ...fields, role: 'manager', parent_agent_id: peer.id }, 400, 'INVALID_PARENT');
+  const subManager = await gmMcp.call('create_agent', { ...fields, role: 'manager', parent_agent_id: peer.id });
+  assert.deepEqual([subManager.parent_agent_id, subManager.auto_report_to], [peer.id, peer.id]);
+  await gmMcp.expectError('create_agent', { ...fields, role: 'manager', parent_agent_id: worker.id }, 400, 'INVALID_PARENT');
   await gmMcp.expectError('create_agent', { ...workerFields, parent_agent_id: 'missing' }, 400, 'INVALID_PARENT');
   await gmMcp.expectError('create_agent', { ...fields, role: 'gm' }, 403, 'FORBIDDEN');
 

@@ -132,12 +132,24 @@ export class ApprovalRouter {
     return null;
   }
 
+  #isAncestor(ancestorId, agent) {
+    const visited = new Set([agent.id]);
+    let parentId = agent.parent_agent_id;
+    while (parentId && !visited.has(parentId)) {
+      if (parentId === ancestorId) return true;
+      visited.add(parentId);
+      parentId = this.db.getAgent(parentId)?.parent_agent_id;
+    }
+    return false;
+  }
+
   #mayDecide(caller, assigneeId, initiatorId, includeSubordinateReviews) {
     if (!assigneeId || caller.id === initiatorId) return false;
     if (caller.id === assigneeId) return true;
-    if (caller.role !== 'gm' || !includeSubordinateReviews) return false;
+    if (!includeSubordinateReviews || !reviewerRoles.has(caller.role)) return false;
     const assignee = this.db.getAgent(assigneeId);
-    return assignee?.role === 'manager' && assignee.parent_agent_id === caller.id;
+    if (!assignee || assignee.role !== 'manager') return false;
+    return caller.role === 'gm' || this.#isAncestor(caller.id, assignee);
   }
 
   #forbidden() {

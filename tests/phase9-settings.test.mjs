@@ -138,7 +138,7 @@ test('settings defaults, PATCH, hot application and persistence through SQLite r
     status: 200,
     body: {
       settings: {
-        max_chain_depth: Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 6), idle_session_minutes: 10,
+        max_chain_depth: Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 12), idle_session_minutes: 10,
         default_cwd: fixture.dataDir, approval_escalation_minutes: 0,
         ...handoffDefaults,
       },

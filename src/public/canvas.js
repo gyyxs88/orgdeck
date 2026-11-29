@@ -4,7 +4,8 @@ const COLLAPSE_KEY = 'agent_hub_collapsed_managers_v1';
 
 const NODE_W = 286;
 const NODE_H = 152;
-const COL_X = { gm: 100, manager: 520, worker: 940 };
+const START_X = 100;
+const COL_GAP = 420;
 const ROW_GAP = 36;
 const GROUP_GAP = 56;
 
@@ -135,8 +136,16 @@ export class FlowCanvas {
   focusAgent(agentId) {
     const agent = this.agents.find(a => a.id === agentId);
     if (!agent) return;
-    if (agent.role === 'worker' && agent.parent_agent_id && this.collapsed.has(agent.parent_agent_id)) {
-      this.collapsed.delete(agent.parent_agent_id);
+    const byId = new Map(this.agents.map(a => [a.id, a]));
+    let expanded = false;
+    const visited = new Set([agentId]);
+    let parentId = agent.parent_agent_id;
+    while (parentId && !visited.has(parentId)) {
+      if (this.collapsed.delete(parentId)) expanded = true;
+      visited.add(parentId);
+      parentId = byId.get(parentId)?.parent_agent_id;
+    }
+    if (expanded) {
       localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...this.collapsed]));
       this.#layoutAndRender();
     }
@@ -271,93 +280,153 @@ export class FlowCanvas {
     return agent.session_id ? '会话就绪 · 点击卡片沟通' : '全新空闲 · 点击卡片开始对话';
   }
 
+  #isDescendant(ancestorId, nodeId, byId = new Map(this.agents.map(a => [a.id, a]))) {
+    if (!ancestorId || !nodeId || ancestorId === nodeId) return false;
+    const visited = new Set([nodeId]);
+    let cur = byId.get(nodeId);
+    while (cur?.parent_agent_id) {
+      if (cur.parent_agent_id === ancestorId) return true;
+      if (visited.has(cur.parent_agent_id)) break;
+      visited.add(cur.parent_agent_id);
+      cur = byId.get(cur.parent_agent_id);
+    }
+    return false;
+  }
+
+  #effectiveParentId(agent, byId, primaryGm) {
+    if (agent.role === 'gm') return null;
+    if (agent.parent_agent_id && agent.parent_agent_id !== agent.id && byId.has(agent.parent_agent_id) &&
+        !this.#isDescendant(agent.id, agent.parent_agent_id, byId)) {
+      return agent.parent_agent_id;
+    }
+    return primaryGm && primaryGm.id !== agent.id ? primaryGm.id : null;
+  }
+
   #visibleAgents() {
     const byId = new Map(this.agents.map(a => [a.id, a]));
     return this.agents.filter(agent => {
-      if (agent.role !== 'worker') return true;
-      const parent = byId.get(agent.parent_agent_id);
-      return !(parent && this.collapsed.has(parent.id));
+      const visited = new Set([agent.id]);
+      let parentId = agent.parent_agent_id;
+      while (parentId && !visited.has(parentId)) {
+        if (this.collapsed.has(parentId)) return false;
+        visited.add(parentId);
+        parentId = byId.get(parentId)?.parent_agent_id;
+      }
+      return true;
     });
   }
 
   #computeTopology() {
-    const gms = this.agents.filter(a => a.role === 'gm');
-    const managers = this.agents.filter(a => a.role === 'manager');
-    const workers = this.agents.filter(a => a.role === 'worker');
-    const primaryGm = gms[0];
     const byId = new Map(this.agents.map(a => [a.id, a]));
+    const primaryGm = this.agents.find(a => a.role === 'gm') ?? null;
+    const childrenByParent = new Map();
+    const roots = [];
 
-    const workersByManager = new Map();
-    const orphanWorkers = [];
-    for (const w of workers) {
-      const parent = byId.get(w.parent_agent_id);
-      if (parent && parent.role === 'manager') {
-        if (!workersByManager.has(parent.id)) workersByManager.set(parent.id, []);
-        workersByManager.get(parent.id).push(w);
+    for (const agent of this.agents) {
+      const parentId = this.#effectiveParentId(agent, byId, primaryGm);
+      if (parentId) {
+        if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
+        childrenByParent.get(parentId).push(agent);
       } else {
-        orphanWorkers.push(w);
+        roots.push(agent);
       }
     }
 
-    // Auto positions for nodes without saved manual position
+    const roleOrder = { gm: 0, manager: 1, worker: 2 };
+    for (const list of childrenByParent.values()) {
+      list.sort((a, b) => (roleOrder[a.role] ?? 9) - (roleOrder[b.role] ?? 9));
+    }
+    roots.sort((a, b) => (roleOrder[a.role] ?? 9) - (roleOrder[b.role] ?? 9));
+
+    const descendantCounts = new Map();
+    const countDescendants = (id, stack = new Set()) => {
+      if (descendantCounts.has(id)) return descendantCounts.get(id);
+      if (stack.has(id)) return 0;
+      stack.add(id);
+      let total = 0;
+      for (const child of childrenByParent.get(id) ?? []) {
+        total += 1 + countDescendants(child.id, stack);
+      }
+      stack.delete(id);
+      descendantCounts.set(id, total);
+      return total;
+    };
+    for (const agent of this.agents) countDescendants(agent.id);
+
+    const visibleChildren = id => (this.collapsed.has(id) ? [] : (childrenByParent.get(id) ?? []));
+    const heights = new Map();
+    const measureHeight = (id, stack = new Set()) => {
+      if (heights.has(id)) return heights.get(id);
+      if (stack.has(id)) return NODE_H;
+      stack.add(id);
+      const kids = visibleChildren(id);
+      let h = NODE_H;
+      if (kids.length) {
+        let sum = 0;
+        for (let i = 0; i < kids.length; i++) {
+          const ch = measureHeight(kids[i].id, stack);
+          if (i > 0) {
+            const prevHasKids = visibleChildren(kids[i - 1].id).length > 0;
+            const curHasKids = visibleChildren(kids[i].id).length > 0;
+            sum += (prevHasKids || curHasKids) ? GROUP_GAP : ROW_GAP;
+          }
+          sum += ch;
+        }
+        h = Math.max(NODE_H, sum);
+      }
+      stack.delete(id);
+      heights.set(id, h);
+      return h;
+    };
+
     const autoPos = new Map();
-    let cursorY = 120;
-
-    for (const m of managers) {
-      const kids = this.collapsed.has(m.id) ? [] : (workersByManager.get(m.id) ?? []);
-      const blockH = Math.max(NODE_H, kids.length * NODE_H + Math.max(0, kids.length - 1) * ROW_GAP);
-      const managerY = cursorY + (blockH - NODE_H) / 2;
-      autoPos.set(m.id, { x: COL_X.manager, y: managerY });
-
-      let wy = cursorY;
-      for (const w of kids) {
-        autoPos.set(w.id, { x: COL_X.worker, y: wy });
-        wy += NODE_H + ROW_GAP;
+    const place = (id, depth, topY, stack = new Set()) => {
+      if (stack.has(id)) return;
+      stack.add(id);
+      const blockH = measureHeight(id);
+      autoPos.set(id, { x: START_X + depth * COL_GAP, y: topY + (blockH - NODE_H) / 2 });
+      const kids = visibleChildren(id);
+      let y = topY;
+      for (let i = 0; i < kids.length; i++) {
+        const kid = kids[i];
+        if (i > 0) {
+          const prevHasKids = visibleChildren(kids[i - 1].id).length > 0;
+          const curHasKids = visibleChildren(kid.id).length > 0;
+          y += (prevHasKids || curHasKids) ? GROUP_GAP : ROW_GAP;
+        }
+        place(kid.id, depth + 1, y, stack);
+        y += measureHeight(kid.id);
       }
-      cursorY += blockH + GROUP_GAP;
-    }
+      stack.delete(id);
+    };
 
-    for (const w of orphanWorkers) {
-      autoPos.set(w.id, { x: COL_X.worker, y: cursorY });
-      cursorY += NODE_H + ROW_GAP;
-    }
-
-    const totalH = Math.max(NODE_H, cursorY - 120 - GROUP_GAP);
-    const gmBlockH = gms.length * NODE_H + Math.max(0, gms.length - 1) * GROUP_GAP;
-    let gy = 120 + Math.max(0, (totalH - gmBlockH) / 2);
-    for (const g of gms) {
-      autoPos.set(g.id, { x: COL_X.gm, y: gy });
-      gy += NODE_H + GROUP_GAP;
+    let rootY = 120;
+    for (const root of roots) {
+      const h = measureHeight(root.id);
+      place(root.id, 0, rootY);
+      rootY += h + GROUP_GAP;
     }
 
     for (const [id, pos] of autoPos) {
       if (!this.positions.has(id)) this.positions.set(id, pos);
     }
 
-    // Build directed edges: GM -> Manager, Manager -> Worker, GM -> direct Worker
+    const visible = this.#visibleAgents();
+    const visibleIds = new Set(visible.map(a => a.id));
     const edges = [];
-    const visibleIds = new Set(this.#visibleAgents().map(a => a.id));
-
-    for (const m of managers) {
-      const bossId = (m.parent_agent_id && visibleIds.has(m.parent_agent_id))
-        ? m.parent_agent_id
-        : (primaryGm?.id ?? null);
-      if (bossId && bossId !== m.id && visibleIds.has(m.id)) {
-        edges.push({ key: bossId + '->' + m.id, from: bossId, to: m.id, tier: 'gm-manager' });
+    for (const agent of visible) {
+      const bossId = this.#effectiveParentId(agent, byId, primaryGm);
+      if (bossId && bossId !== agent.id && visibleIds.has(bossId)) {
+        edges.push({
+          key: bossId + '->' + agent.id,
+          from: bossId,
+          to: agent.id,
+          tier: agent.role === 'manager' ? 'gm-manager' : 'manager-worker',
+        });
       }
     }
 
-    for (const w of workers) {
-      if (!visibleIds.has(w.id)) continue;
-      const bossId = (w.parent_agent_id && visibleIds.has(w.parent_agent_id))
-        ? w.parent_agent_id
-        : (primaryGm?.id ?? null);
-      if (bossId && bossId !== w.id) {
-        edges.push({ key: bossId + '->' + w.id, from: bossId, to: w.id, tier: 'manager-worker' });
-      }
-    }
-
-    return { workersByManager, edges };
+    return { descendantCounts, edges };
   }
 
   #bezierPath(fromPos, toPos, reverse = false) {
@@ -373,7 +442,7 @@ export class FlowCanvas {
   }
 
   #layoutAndRender() {
-    const { workersByManager, edges } = this.#computeTopology();
+    const { descendantCounts, edges } = this.#computeTopology();
     this.edges = edges;
 
     const visible = this.#visibleAgents();
@@ -381,7 +450,7 @@ export class FlowCanvas {
     this.nodeEls.clear();
 
     for (const agent of visible) {
-      const card = this.#buildNodeCard(agent, workersByManager.get(agent.id) ?? []);
+      const card = this.#buildNodeCard(agent, descendantCounts.get(agent.id) ?? 0);
       this.nodesLayer.append(card);
       this.nodeEls.set(agent.id, card);
     }
@@ -426,7 +495,7 @@ export class FlowCanvas {
     }
   }
 
-  #buildNodeCard(agent, subordinates) {
+  #buildNodeCard(agent, descendantCount) {
     const pos = this.positions.get(agent.id) ?? { x: 100, y: 120 };
     const card = el('div', 'flow-node role-' + agent.role);
     card.dataset.id = agent.id;
@@ -507,7 +576,7 @@ export class FlowCanvas {
     if (agent.role !== 'worker') {
       const addBtn = el('button', 'node-icon-btn');
       addBtn.type = 'button';
-      addBtn.title = agent.role === 'gm' ? '在此总经理下新建项目主管' : '在此主管下新建员工';
+      addBtn.title = agent.role === 'gm' ? '在此总经理下新建项目主管' : '在此主管下新建下属（子主管或员工）';
       addBtn.innerHTML = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
       addBtn.onclick = e => { e.stopPropagation(); this.callbacks.onAddSubordinate(agent); };
       actions.append(addBtn);
@@ -561,11 +630,11 @@ export class FlowCanvas {
       footRight.append(timer);
     }
 
-    if (agent.role === 'manager' && subordinates.length > 0) {
+    if (agent.role === 'manager' && descendantCount > 0) {
       const isCollapsed = this.collapsed.has(agent.id);
-      const foldBtn = el('button', 'node-fold-btn', `${subordinates.length} 员工 ${isCollapsed ? '▸' : '▾'}`);
+      const foldBtn = el('button', 'node-fold-btn', `${descendantCount} 下属 ${isCollapsed ? '▸' : '▾'}`);
       foldBtn.type = 'button';
-      foldBtn.title = isCollapsed ? '展开名下员工' : '折叠名下员工';
+      foldBtn.title = isCollapsed ? `展开名下 ${descendantCount} 个下属` : `折叠名下 ${descendantCount} 个下属`;
       foldBtn.onclick = e => {
         e.stopPropagation();
         if (this.collapsed.has(agent.id)) this.collapsed.delete(agent.id);
@@ -591,18 +660,16 @@ export class FlowCanvas {
   }
 
   #validConnectTargets(source, direction) {
+    const byId = new Map(this.agents.map(a => [a.id, a]));
     return this.#visibleAgents().filter(target => {
       if (target.id === source.id) return false;
       if (direction === 'in') {
-        if (source.parent_agent_id === target.id) return false;
-        if (source.role === 'manager') return target.role === 'gm';
-        if (source.role === 'worker') return target.role === 'manager' || target.role === 'gm';
-        return false;
+        if (source.role === 'gm' || source.parent_agent_id === target.id) return false;
+        if (target.role !== 'gm' && target.role !== 'manager') return false;
+        return !this.#isDescendant(source.id, target.id, byId);
       }
-      if (target.parent_agent_id === source.id) return false;
-      if (source.role === 'gm') return target.role === 'manager' || target.role === 'worker';
-      if (source.role === 'manager') return target.role === 'worker';
-      return false;
+      if (source.role === 'worker' || target.role === 'gm' || target.parent_agent_id === source.id) return false;
+      return !this.#isDescendant(target.id, source.id, byId);
     });
   }
 

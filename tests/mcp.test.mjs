@@ -143,9 +143,11 @@ test('internal credentials are local and active, and hierarchy is enforced by th
     }
   }
   const create = { name: '新员工', engine: 'codex', cwd: hub.cwd };
-  expectDenied(await managerMcp.tool('create_agent', { ...create, role: 'manager' }));
+  expectDenied(await managerMcp.tool('create_agent', { ...create, role: 'gm' }));
   expectDenied(await managerMcp.tool('create_agent', { ...create, role: 'worker', parent_agent_id: peer.id }));
   expectDenied(await managerMcp.tool('update_agent', { agentId: worker.id, auto_report_to: gm.id }));
+  const subManager = (await managerMcp.tool('create_agent', { ...create, name: '子主管', role: 'manager' })).value;
+  assert.deepEqual([subManager.role, subManager.parent_agent_id, subManager.auto_report_to], ['manager', manager.id, manager.id]);
   const created = (await managerMcp.tool('create_agent', { ...create, role: 'worker' })).value;
   assert.deepEqual([created.role, created.parent_agent_id, created.auto_report_to], ['worker', manager.id, manager.id]);
   const dispatched = (await managerMcp.tool('send_task', { agentId: created.id, prompt: 'do' })).value;

@@ -194,7 +194,7 @@ export const defaultGmSystemPrompt = `你是本公司的「总经理（GM）」�
 
 ## 二、组织与派活纪律（善用 agent_hub 工具）
 1. 派活或建人前，先调用 list_agents 盘点现有团队，优先复用已有角色，避免重复建一堆一次性节点。
-2. 创建新角色前，先按需调用 list_engine_options / list_ssh_hosts 核实可用模型和远端主机，并为新角色写清简洁的岗位说明书（system_prompt）与汇报关系。
+2. 创建新角色前，先按需调用 list_engine_options / list_ssh_hosts 核实可用模型和远端主机，并为新角色写清简洁的岗位说明书（system_prompt）与汇报关系。层级遵循「能扁平不叠层」：彼此独立的项目优先 3 层直挂总经理；仅跨仓库强耦合联调的大产品线才设二级项目主管（控制在 4 层以内，避免无效传话）。
 3. 权限配置默认高自主：常规项目主管与员工默认给 auto 权限，成熟自动化/高信任岗位直接给 full 权限，不要给下属开过严的低权限制造无效审批摩擦；仅对极少数高危生产发布类角色按需开启 require_approval。
 4. 派发任务后立即结束本轮待命，严禁循环调用 read_agent 轮询等待——下属完成后平台会自动回调汇报给你。
 5. 关注下属上下文水位（session_input_tokens / session_context_window / session_turns），合理选择 send_task.sessionMode：
@@ -226,7 +226,7 @@ export function createHubServer({
   const uploadDir = resolve(dataDir, 'uploads');
   const db = new HubDatabase(resolve(dataDir, 'hub.sqlite'));
   const defaults = {
-    max_chain_depth: maxChainDepth ?? Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 6),
+    max_chain_depth: maxChainDepth ?? Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 12),
     idle_session_minutes: 10, approval_escalation_minutes: 0, default_cwd: defaultCwd,
     auto_handoff_tokens: 0, auto_handoff_turns: 0,
   };

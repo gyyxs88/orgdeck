@@ -1223,11 +1223,32 @@ function showDialog(agent, defaultParent = null) {
   updateDirectoryFields(form);
   form.elements.role.disabled = Boolean(agent);
 
+  const isDescendantAgent = (ancestorId, targetId) => {
+    if (!ancestorId || !targetId || ancestorId === targetId) return false;
+    const byId = new Map(allAgents.map(a => [a.id, a]));
+    const visited = new Set([targetId]);
+    let cur = byId.get(targetId);
+    while (cur?.parent_agent_id) {
+      if (cur.parent_agent_id === ancestorId) return true;
+      if (visited.has(cur.parent_agent_id)) break;
+      visited.add(cur.parent_agent_id);
+      cur = byId.get(cur.parent_agent_id);
+    }
+    return false;
+  };
   const primaryGm = allAgents.find(a => a.role === 'gm');
   for (const [key, empty] of [['parent_agent_id', '无上级'], ['auto_report_to', '关闭自动汇报']]) {
     const select = form.elements[key];
     select.replaceChildren(new Option(empty, ''));
-    for (const target of allAgents.filter(target => target.id !== agent?.id)) {
+    const candidates = allAgents.filter(target => {
+      if (target.id === agent?.id) return false;
+      if (key === 'parent_agent_id') {
+        if (target.role === 'worker') return false;
+        if (agent && isDescendantAgent(agent.id, target.id)) return false;
+      }
+      return true;
+    });
+    for (const target of candidates) {
       select.add(new Option(target.name + ' · ' + roleNames[target.role] + (target.archived ? ' · 已归档' : ''), target.id));
     }
     if (agent) select.value = agent[key] ?? '';
@@ -2397,7 +2418,7 @@ async function triggerEngineUpgrade(engine) {
 function renderPlatformSettingsForm() {
   if (!platformSettings) return;
   const form = $('platform-settings-form');
-  form.elements.max_chain_depth.value = String(platformSettings.max_chain_depth ?? 6);
+  form.elements.max_chain_depth.value = String(platformSettings.max_chain_depth ?? 12);
   form.elements.idle_session_minutes.value = String(platformSettings.idle_session_minutes ?? 10);
   form.elements.approval_escalation_minutes.value = String(platformSettings.approval_escalation_minutes ?? 0);
   form.elements.auto_handoff_tokens.value = String(platformSettings.auto_handoff_tokens ?? 0);

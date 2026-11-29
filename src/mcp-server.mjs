@@ -71,12 +71,12 @@ const tools = [
     targetType: approvalTargetType, id: string, decision: { enum: ['approve', 'reject'] }, reason: string,
     response: { type: 'object' },
   }, ['targetType', 'id']),
-  tool('escalate_approval', '当你无法自行决断（涉及高风险操作、生产改动、外部费用或需要更高层拍板）时，附上你的分析与建议，将审批请求升级给直属上级（项目主管升级给总经理，总经理升级给人工老板）。', {
+  tool('escalate_approval', '当你无法自行决断（涉及高风险操作、生产改动、外部费用或需要更高层拍板）时，附上你的分析与建议，将审批请求升级给直属上级（逐级向上升级，最终由总经理升级给人工老板）。', {
     targetType: approvalTargetType, id: string, note: string,
   }, ['targetType', 'id', 'note']),
 ];
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
-const instructions = '总经理负责派发、验收与决定后续安排，部门经理负责本项目和直属员工。派发任务给下属后立即结束本轮待命，禁止轮询等待，下属完成后平台会自动回调通知你。' +
+const instructions = '总经理负责派发、验收与决定后续安排，项目主管负责所辖项目与下属团队（可按需下设子项目主管或员工）。派发任务给下属后立即结束本轮待命，禁止轮询等待，下属完成后平台会自动回调通知你。' +
   '派活前可查看下属 session_input_tokens 与 session_turns，切无关新项目用 sessionMode: "fresh"，同项目进入下一阶段或上下文偏满时用 sessionMode: "handoff"，临时独立查询用 "ephemeral"。' +
   '收到逐级审批（独立临时会话）时，常规安全操作可直接拍板，需要核对项目前因后果时再按提示里的 runId/agentId 调用 read_run 或 read_agent 按需查阅。' +
   '收到逐级审批任务时，能自行决断的直接调用 decide_approval 放行或驳回；涉及高风险或拿不准的，附清晰建议调用 escalate_approval 升级给上级，处理完立即结束本轮。';

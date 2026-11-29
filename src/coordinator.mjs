@@ -4,9 +4,6 @@ const listFields = [
   'id', 'name', 'role', 'engine', 'cwd', 'model', 'effort', 'permission_mode', 'status',
   'auto_report_to', 'parent_agent_id', 'last_error', 'session_turns', 'session_input_tokens', 'session_context_window', 'handoff_updated_at',
 ];
-const subordinate = (caller, target) => target.role === 'worker' && target.parent_agent_id === caller.id;
-const canManageSchedules = (caller, target) => target.id === caller.id ||
-  (caller.role === 'gm' ? target.role !== 'gm' : subordinate(caller, target));
 const summarize = (text, limit = 1000) => text?.length > limit ? text.slice(0, limit) + '…' : text ?? null;
 
 function forbidden() {
@@ -15,7 +12,7 @@ function forbidden() {
 
 export class HubCoordinator {
   constructor(db, scheduler, {
-    maxChainDepth = Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 6), onChainDepthExceeded,
+    maxChainDepth = Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 12), onChainDepthExceeded,
   } = {}) {
     if (!Number.isSafeInteger(maxChainDepth) || maxChainDepth < 0) {
       throw new RangeError('AGENT_HUB_MAX_CHAIN_DEPTH 必须是非负整数');
@@ -25,6 +22,27 @@ export class HubCoordinator {
     this.maxChainDepth = maxChainDepth;
     this.onChainDepthExceeded = onChainDepthExceeded;
     this.unsubscribe = scheduler.onRunFinished(run => this.report(run), { includeStopAll: false });
+  }
+
+  isDescendant(ancestorId, targetId) {
+    if (!ancestorId || !targetId || ancestorId === targetId) return false;
+    const visited = new Set([targetId]);
+    let current = this.db.getAgent(targetId);
+    while (current?.parent_agent_id) {
+      if (current.parent_agent_id === ancestorId) return true;
+      if (visited.has(current.parent_agent_id)) break;
+      visited.add(current.parent_agent_id);
+      current = this.db.getAgent(current.parent_agent_id);
+    }
+    return false;
+  }
+
+  #isSubordinate(caller, target) {
+    return target.role !== 'gm' && this.isDescendant(caller.id, target.id);
+  }
+
+  #canManageSchedules(caller, target) {
+    return target.id === caller.id || (caller.role === 'gm' ? target.role !== 'gm' : this.#isSubordinate(caller, target));
   }
 
   caller(callerId, runId) {
@@ -37,12 +55,12 @@ export class HubCoordinator {
 
   list(caller, includeArchived) {
     return this.db.listAgents(includeArchived)
-      .filter(agent => caller.role === 'gm' || agent.id === caller.id || subordinate(caller, agent))
+      .filter(agent => caller.role === 'gm' || agent.id === caller.id || this.#isSubordinate(caller, agent))
       .map(agent => Object.fromEntries(listFields.map(key => [key, agent[key]])));
   }
 
   create(caller, fields) {
-    if (fields.role !== 'worker' && (caller.role !== 'gm' || fields.role !== 'manager')) forbidden();
+    if (fields.role !== 'worker' && fields.role !== 'manager') forbidden();
     if (fields.parent_agent_id === undefined) fields.parent_agent_id = caller.id;
     this.checkParentTarget(caller, fields.parent_agent_id);
     this.validateParent(fields.role, fields.parent_agent_id);
@@ -52,7 +70,10 @@ export class HubCoordinator {
   }
 
   checkParentTarget(caller, parentId) {
-    if (caller.role === 'manager' && parentId !== undefined && parentId !== caller.id) forbidden();
+    if (caller.role !== 'manager' || parentId === undefined) return;
+    if (parentId === caller.id) return;
+    const parent = parentId ? this.db.getAgent(parentId) : null;
+    if (!parent || parent.role !== 'manager' || !this.#isSubordinate(caller, parent)) forbidden();
   }
 
   validateParent(role, parentId, selfId = null) {
@@ -61,18 +82,21 @@ export class HubCoordinator {
     if (role === 'gm') throw new HubError(400, 'INVALID_PARENT', '总经理不能设置直属上级');
     const parent = this.db.getAgent(parentId);
     if (!parent) throw new HubError(400, 'INVALID_PARENT', '指定的直属上级不存在');
-    if (role === 'manager' && parent.role !== 'gm') {
-      throw new HubError(400, 'INVALID_PARENT', '项目主管的直属上级只能是总经理');
+    if (parent.role !== 'manager' && parent.role !== 'gm') {
+      const message = role === 'manager'
+        ? '项目主管的直属上级只能是总经理或其他项目主管'
+        : '员工的直属上级只能是项目主管或总经理';
+      throw new HubError(400, 'INVALID_PARENT', message);
     }
-    if (role === 'worker' && parent.role !== 'manager' && parent.role !== 'gm') {
-      throw new HubError(400, 'INVALID_PARENT', '员工的直属上级只能是项目主管或总经理');
+    if (selfId && this.isDescendant(selfId, parentId)) {
+      throw new HubError(400, 'INVALID_PARENT', '不能将下属设为直属上级（会产生循环层级）');
     }
   }
 
   checkReportTarget(caller, id) {
     if (id == null || caller.role === 'gm' || id === caller.id) return;
     const target = this.db.getAgent(id);
-    if (!target || !subordinate(caller, target)) forbidden();
+    if (!target || !this.#isSubordinate(caller, target)) forbidden();
   }
 
   validateReportTarget(id, selfId = null) {
@@ -89,7 +113,7 @@ export class HubCoordinator {
     const changesAgent = action === 'update_agent' || action === 'delete_agent';
     const allowed = caller.role === 'gm'
       ? target.id !== caller.id && (!changesAgent || target.role !== 'gm')
-      : subordinate(caller, target);
+      : this.#isSubordinate(caller, target);
     if (!allowed) forbidden();
     return target;
   }
@@ -97,7 +121,7 @@ export class HubCoordinator {
   scheduleTarget(caller, agentId) {
     const target = this.db.getAgent(agentId);
     if (!target) throw new HubError(404, 'NOT_FOUND', '角色不存在');
-    if (!canManageSchedules(caller, target)) forbidden();
+    if (!this.#canManageSchedules(caller, target)) forbidden();
     return target;
   }
 
@@ -107,7 +131,7 @@ export class HubCoordinator {
       return this.db.listSchedules(agentId);
     }
     const allowedIds = new Set(this.db.listAgents(true)
-      .filter(agent => canManageSchedules(caller, agent)).map(agent => agent.id));
+      .filter(agent => this.#canManageSchedules(caller, agent)).map(agent => agent.id));
     return this.db.listSchedules().filter(schedule => allowedIds.has(schedule.agent_id));
   }
 
