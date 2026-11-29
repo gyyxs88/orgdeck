@@ -601,9 +601,10 @@ export function createHubServer({
         }
         const refresh = url.searchParams.get('refresh') === '1';
         const enginesQuota = await quotaService.getEnginesQuota({ refresh });
+        const codexEntry = enginesQuota.find(e => e.engine === 'codex');
         return reply(res, 200, {
           range,
-          fetchedAt: new Date().toISOString(),
+          fetchedAt: codexEntry?.fetchedAt ?? new Date().toISOString(),
           engines: enginesQuota,
           usage: db.getUsageSummary(sinceIso),
         });
@@ -673,7 +674,12 @@ export function createHubServer({
       const [, id, action] = runAction;
       const body = await readBody(req, { allowEmpty: true });
       if (action !== 'reject' && body.queue !== undefined && typeof body.queue !== 'boolean') invalid('queue');
-      if (action === 'retry') return reply(res, 202, scheduler.retryRun(id, body.queue === true));
+      if (action === 'retry') {
+        if (body.idempotencyKey !== undefined && (typeof body.idempotencyKey !== 'string' || !body.idempotencyKey.trim())) {
+          invalid('idempotencyKey');
+        }
+        return reply(res, 202, scheduler.retryRun(id, body.queue === true, { idempotencyKey: body.idempotencyKey }));
+      }
       if (body.reason !== undefined && typeof body.reason !== 'string') invalid('reason');
       const reason = body.reason?.trim() || undefined;
       return reply(res, 200, action === 'approve' ? scheduler.approveRun(id, reason) : coordinator.reject(id, reason));
@@ -718,7 +724,14 @@ export function createHubServer({
       const [, id, action] = match;
       if (method === 'GET' && action === 'runs') {
         getAgent(id);
-        return reply(res, 200, db.listRuns(id));
+        const rawLimit = url.searchParams.get('limit');
+        let limit = null;
+        if (rawLimit !== null) {
+          limit = Number(rawLimit);
+          if (!Number.isSafeInteger(limit) || limit < 1) invalid('limit');
+          limit = Math.min(limit, 500);
+        }
+        return reply(res, 200, db.listRuns(id, limit));
       }
       if (method === 'POST' && action === 'send') {
         const body = await readBody(req);
@@ -737,10 +750,15 @@ export function createHubServer({
         return reply(res, result.duplicate ? 200 : 202, result.run);
       }
       if (method === 'POST' && action === 'handoff') return reply(res, 202, scheduler.handoffAgent(id).run);
-      if (method === 'POST' && action === 'stop') return reply(res, 202, await scheduler.stopAgent(id));
+      if (method === 'POST' && action === 'stop') {
+        const body = await readBody(req, { allowEmpty: true });
+        if (body.runId !== undefined && (typeof body.runId !== 'string' || !body.runId.trim())) invalid('runId');
+        return reply(res, 202, await scheduler.stopAgent(id, body.runId ?? null));
+      }
       if (method === 'POST' && action === 'steer') {
-        const { prompt, attachments = [] } = await readBody(req);
+        const { prompt, attachments = [], runId } = await readBody(req);
         taskFields({ prompt });
+        if (runId !== undefined && (typeof runId !== 'string' || !runId.trim())) invalid('runId');
         if (!Array.isArray(attachments)) invalid('attachments');
         const attachmentIds = attachments.map(item => {
           const id = typeof item === 'string' ? item : item?.id;
@@ -749,7 +767,7 @@ export function createHubServer({
           }
           return id;
         });
-        return reply(res, 200, await scheduler.steerAgent(id, prompt, attachmentIds));
+        return reply(res, 200, await scheduler.steerAgent(id, prompt, attachmentIds, runId ?? null));
       }
       if (!action && method === 'PATCH') {
         const body = await readBody(req);

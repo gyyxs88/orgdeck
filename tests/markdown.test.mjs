@@ -80,4 +80,59 @@ test('renderMarkdown preserves ordered list numbering across nested sub-lists an
   assert.equal(ols[0].start, undefined);
   assert.equal(ols[1].start, 2);
   assert.equal(ols[2].start, 3);
+
+  const contMd = ['7. 第一步', '   补充说明', '8. 第二步'].join('\n');
+  const cont = renderMarkdown(contMd);
+  assert.equal(cont.children.length, 1);
+  assert.equal(cont.children[0].tag, 'ol');
+  assert.equal(cont.children[0].start, 7);
+  assert.equal(cont.children[0].children.length, 2);
+});
+
+test('renderMarkdown handles inline escapes, nested ticks, parens URLs, multi-fences and escaped-pipe tables', t => {
+  const prevDocument = globalThis.document;
+  globalThis.document = fakeDom();
+  t.after(() => { globalThis.document = prevDocument; });
+
+  const textOf = node => (node.textContent || '') + (node.children || []).map(textOf).join('');
+
+  // Inline escapes, triple emphasis, double backticks, parenthesized URL, blocked javascript: URL.
+  const inline = renderMarkdown('***重点*** \\*原样\\* ``a ` b`` [ref](https://example.com/a_(b)_c) [bad](javascript:alert(1))');
+  const p = inline.children[0];
+  assert.equal(p.children[0].tag, 'strong');
+  assert.equal(p.children[0].children[0].tag, 'em');
+  assert.equal(textOf(p.children[0]), '重点');
+  assert.ok(p.children.some(c => c.tag === '#text' && c.textContent.includes('*原样*')));
+  assert.ok(p.children.some(c => c.tag === 'code' && c.textContent === 'a ` b'));
+  const link = p.children.find(c => c.tag === 'a');
+  assert.equal(link.href, 'https://example.com/a_(b)_c');
+  assert.equal(p.children.filter(c => c.tag === 'a').length, 1);
+
+  // 4-backtick fence containing 3-backtick fence, plus tilde fence.
+  const fences = renderMarkdown('````md\n```js\n1\n```\n````\n\n~~~py\nprint(1)\n~~~');
+  assert.equal(fences.children.length, 2);
+  assert.equal(fences.children[0].className, 'code-block');
+  assert.ok(textOf(fences.children[0]).includes('```js'));
+  assert.equal(fences.children[1].className, 'code-block');
+  assert.ok(textOf(fences.children[1]).includes('print(1)'));
+
+  // Escaped pipe in table header + mismatched row width + following heading not swallowed.
+  const tableMd = [
+    '| 路径 \\| 别名 | 状态 |',
+    '| --- | --- |',
+    '| A | B | C |',
+    '| only-one |',
+    '# 下一步 | 检查',
+  ].join('\n');
+  const doc = renderMarkdown(tableMd);
+  assert.equal(doc.children.length, 2);
+  assert.equal(doc.children[0].tag, 'table');
+  const ths = doc.children[0].children[0].children[0].children;
+  assert.equal(ths.length, 2);
+  assert.equal(textOf(ths[0]), '路径 | 别名');
+  const rows = doc.children[0].children[1].children;
+  assert.equal(rows[0].children.length, 2);
+  assert.equal(rows[1].children.length, 2);
+  assert.equal(doc.children[1].tag, 'h1');
+  assert.equal(textOf(doc.children[1]), '下一步 | 检查');
 });

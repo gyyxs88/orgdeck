@@ -150,9 +150,12 @@ export function createQuotaService({
   async function getCodexQuota(refresh = false) {
     if (!refresh && cached && Date.now() < expiresAt) return cached;
     pending ??= Promise.resolve().then(() => readCodexRateLimits()).then(result => {
-      cached = { ...result, fetchedAt: new Date().toISOString() };
-      expiresAt = Date.now() + cacheTtlMs;
-      return cached;
+      const entry = { ...result, fetchedAt: new Date().toISOString() };
+      if (entry.ok) {
+        cached = entry;
+        expiresAt = Date.now() + cacheTtlMs;
+      }
+      return entry;
     }).catch(error => ({
       engine: 'codex', supported: true, ok: false, windows: [], extraBuckets: [],
       credits: null, resetCreditsAvailable: 0, error: error.message, fetchedAt: new Date().toISOString(),

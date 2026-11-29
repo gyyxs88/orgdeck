@@ -2656,3 +2656,21 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
   align-items: center;
   gap: 4px;
 }
+.act-text.is-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  max-height: none;
+  overflow: visible;
+  white-space: pre-wrap;
+}
+.act-expand-btn {
+  align-self: flex-start;
+  padding: 1px 8px;
+  border-radius: 99px;
+  border: 1px solid rgba(129, 140, 248, 0.3);
+  background: rgba(99, 102, 241, 0.14);
+  color: #c7d2fe;
+  font-size: 11px;
+  cursor: pointer;
+}
+.act-expand-btn:hover { background: rgba(99, 102, 241, 0.26); color: #fff; }

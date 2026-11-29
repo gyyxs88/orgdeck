@@ -92,3 +92,52 @@ test('GET /api/quota caches live probe, supports refresh and aggregates usage by
   assert.equal(probes, 2);
   assert.equal(refreshed.engines.find(e => e.engine === 'codex').windows[0].usedPercent, 10);
 });
+
+test('transient quota probe failure is not cached and historical usage keeps engine_used after engine switch', async t => {
+  let attempts = 0;
+  const quotaService = createQuotaService({
+    cacheTtlMs: 60_000,
+    readCodexRateLimits: async () => {
+      attempts++;
+      if (attempts === 1) return { engine: 'codex', supported: true, ok: false, windows: [], extraBuckets: [], error: 'timeout' };
+      return normalizeCodexRateLimits({
+        ordinaryUsageAllowed: true,
+        rateLimits: { limitId: 'codex', planType: 'pro', primary: { usedPercent: 7, windowDurationMins: 10080 } },
+      });
+    },
+  });
+
+  const hub = await testHub(t, { quotaService, enableCron: false });
+  const [gm] = hub.db.listAgents();
+  const worker = hub.db.createAgent({ name: '研发', role: 'worker', engine: 'codex', cwd: hub.cwd, parent_agent_id: gm.id });
+
+  // First probe fails; second immediately recovers without waiting for TTL.
+  const first = await fetch(hub.url + '/api/quota?range=all').then(r => r.json());
+  assert.equal(first.engines[0].ok, false);
+  const second = await fetch(hub.url + '/api/quota?range=all').then(r => r.json());
+  assert.equal(second.engines[0].ok, true);
+  assert.equal(attempts, 2);
+
+  // Run completed under codex stays attributed to codex even after switching worker engine to agy.
+  const run = hub.db.createRun({ agent_id: worker.id, prompt: '旧引擎任务', status: 'completed' });
+  hub.db.updateRun(run.id, { engine_used: 'codex', input_tokens: 800, output_tokens: 200, total_tokens: 1000 });
+  hub.db.updateAgent(worker.id, { engine: 'agy' });
+  const usage = (await fetch(hub.url + '/api/quota?range=all').then(r => r.json())).usage;
+  assert.equal(usage.byEngine.find(e => e.engine === 'codex')?.total_tokens, 1000);
+  assert.equal(usage.byEngine.find(e => e.engine === 'agy'), undefined);
+
+  // Runs limit pagination & retry idempotency & stale runId stop guard.
+  const r2 = hub.db.createRun({ agent_id: worker.id, prompt: '任务2', status: 'failed' });
+  const r3 = hub.db.createRun({ agent_id: worker.id, prompt: '任务3', status: 'completed' });
+  const limited = await fetch(hub.url + `/api/agents/${worker.id}/runs?limit=2`).then(r => r.json());
+  assert.deepEqual(limited.map(r => r.id), [r2.id, r3.id]);
+
+  const activeRun = hub.scheduler.sendTask(worker.id, '运行中').run;
+  const staleStop = await fetch(hub.url + `/api/agents/${worker.id}/stop`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ runId: 'old-run-id' }),
+  });
+  assert.equal(staleStop.status, 409);
+  assert.equal((await staleStop.json()).error, 'TURN_CHANGED');
+  assert.equal(hub.db.getRun(activeRun.id).status, 'running');
+  hub.finish(worker.id);
+});

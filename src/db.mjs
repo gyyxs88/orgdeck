@@ -11,7 +11,7 @@ const agentFields = [
   'session_turns', 'session_input_tokens', 'session_context_window', 'handoff_summary', 'handoff_updated_at', 'handoff_pending',
 ];
 const runFields = [
-  'status', 'model_used', 'effort_used', 'permission_used', 'exit_code', 'final_text',
+  'status', 'engine_used', 'model_used', 'effort_used', 'permission_used', 'exit_code', 'final_text',
   'error_message', 'approval_reason', 'input_tokens', 'output_tokens', 'total_tokens',
   'log_path', 'started_at', 'finished_at', 'priority', 'approval_assignee_id', 'escalation_trail_json', 'session_mode',
 ];
@@ -77,6 +77,7 @@ export class HubDatabase {
         prompt TEXT NOT NULL,
         attachments_json TEXT,
         status TEXT NOT NULL,
+        engine_used TEXT,
         model_used TEXT,
         effort_used TEXT,
         permission_used TEXT,
@@ -138,7 +139,7 @@ export class HubDatabase {
       });
       this.#addColumns('runs', {
         parent_run_id: 'TEXT', chain_depth: 'INTEGER NOT NULL DEFAULT 0', attachments_json: 'TEXT', approval_reason: 'TEXT',
-        input_tokens: 'INTEGER', output_tokens: 'INTEGER', total_tokens: 'INTEGER',
+        engine_used: 'TEXT', input_tokens: 'INTEGER', output_tokens: 'INTEGER', total_tokens: 'INTEGER',
         priority: 'INTEGER NOT NULL DEFAULT 0', approval_assignee_id: 'TEXT', escalation_trail_json: 'TEXT',
         session_mode: "TEXT NOT NULL DEFAULT 'continue'",
       });
@@ -292,8 +293,12 @@ export class HubDatabase {
     return this.sqlite.prepare('SELECT * FROM runs WHERE idempotency_key = ?').get(key);
   }
 
-  listRuns(agentId) {
-    return this.sqlite.prepare('SELECT * FROM runs WHERE agent_id = ? ORDER BY created_at, rowid').all(agentId);
+  listRuns(agentId, limit = null) {
+    if (limit == null) {
+      return this.sqlite.prepare('SELECT * FROM runs WHERE agent_id = ? ORDER BY created_at, rowid').all(agentId);
+    }
+    return this.sqlite.prepare('SELECT * FROM runs WHERE agent_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+      .all(agentId, limit).reverse();
   }
 
   recentRuns(agentId, limit) {
@@ -337,7 +342,7 @@ export class HubDatabase {
 
   getUsageSummary(sinceIso = null) {
     const byEngine = this.sqlite.prepare(`
-      SELECT agent.engine AS engine,
+      SELECT coalesce(run.engine_used, agent.engine) AS engine,
         count(run.id) AS run_count,
         coalesce(sum(run.input_tokens), 0) AS input_tokens,
         coalesce(sum(run.output_tokens), 0) AS output_tokens,
@@ -345,7 +350,7 @@ export class HubDatabase {
       FROM runs AS run
       JOIN agents AS agent ON agent.id = run.agent_id
       WHERE (? IS NULL OR run.created_at >= ?)
-      GROUP BY agent.engine
+      GROUP BY coalesce(run.engine_used, agent.engine)
       ORDER BY total_tokens DESC, run_count DESC
     `).all(sinceIso, sinceIso);
 
@@ -376,7 +381,7 @@ export class HubDatabase {
 
     const sixHoursAgo = new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString();
     const recentFailures = this.sqlite.prepare(`
-      SELECT agent.engine AS engine, agent.name AS agent_name, run.error_message AS error_message, run.finished_at AS finished_at
+      SELECT coalesce(run.engine_used, agent.engine) AS engine, agent.name AS agent_name, run.error_message AS error_message, run.finished_at AS finished_at
       FROM runs AS run
       JOIN agents AS agent ON agent.id = run.agent_id
       WHERE run.status = 'failed' AND run.error_message IS NOT NULL AND run.created_at >= ?

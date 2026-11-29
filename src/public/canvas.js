@@ -59,8 +59,10 @@ export class FlowCanvas {
     this.callbacks = { onOpenChat, onEditAgent, onAddSubordinate, onStopAgent, onOpenApprovals, onOpenSchedules, onReparent };
     this.agents = [];
     this.liveNotes = new Map();
-    this.positions = new Map(Object.entries(loadJson(POS_KEY, {})));
+    this.manualPositions = new Map(Object.entries(loadJson(POS_KEY, {})));
+    this.positions = new Map(this.manualPositions);
     this.collapsed = new Set(loadJson(COLLAPSE_KEY, []));
+    this.edgeFlashes = new Map();
     this.edges = [];
     this.nodeEls = new Map();
     this.edgeEls = new Map();
@@ -81,6 +83,11 @@ export class FlowCanvas {
       return;
     }
     this.agents = agents;
+    const byId = new Map(agents.map(a => [a.id, a]));
+    for (const id of [...this.liveNotes.keys()]) {
+      const a = byId.get(id);
+      if (!a || (a.status !== 'running' && a.status !== 'stopping')) this.liveNotes.delete(id);
+    }
     this.#layoutAndRender();
     if (!this.hasFitted && agents.length) {
       this.hasFitted = true;
@@ -115,6 +122,7 @@ export class FlowCanvas {
   }
 
   autoLayout() {
+    this.manualPositions.clear();
     this.positions.clear();
     localStorage.removeItem(POS_KEY);
     this.#layoutAndRender();
@@ -125,7 +133,7 @@ export class FlowCanvas {
     const rect = this.viewport.getBoundingClientRect();
     const cx = clientX !== undefined ? clientX - rect.left : rect.width / 2;
     const cy = clientY !== undefined ? clientY - rect.top : rect.height / 2;
-    const nextScale = Math.min(1.8, Math.max(0.35, this.scale * factor));
+    const nextScale = Math.min(1.8, Math.max(0.15, this.scale * factor));
     const ratio = nextScale / this.scale;
     this.tx = cx - (cx - this.tx) * ratio;
     this.ty = cy - (cy - this.ty) * ratio;
@@ -187,7 +195,7 @@ export class FlowCanvas {
     const padY = 120;
     const bw = Math.max(maxX - minX, 320);
     const bh = Math.max(maxY - minY, 200);
-    const scale = Math.min(1.08, Math.max(0.4, Math.min((rect.width - padX * 2) / bw, (rect.height - padY * 2) / bh)));
+    const scale = Math.min(1.08, Math.max(0.15, Math.min((rect.width - padX * 2) / bw, (rect.height - padY * 2) / bh)));
 
     this.scale = scale;
     this.tx = (rect.width - bw * scale) / 2 - minX * scale;
@@ -212,11 +220,17 @@ export class FlowCanvas {
       const toPos = this.positions.get(edge.to);
       if (!fromPos || !toPos) return;
       pathD = this.#bezierPath(fromPos, toPos, reverse);
+      const flashCls = kind === 'callback' ? 'flash-callback' : 'flash-dispatch';
+      const until = Date.now() + 1550;
+      this.edgeFlashes.set(edge.key, { flashCls, until });
       const edgeGroup = this.edgeEls.get(edge.key);
-      if (edgeGroup) {
-        edgeGroup.classList.add('edge-flash', kind === 'callback' ? 'flash-callback' : 'flash-dispatch');
-        setTimeout(() => edgeGroup.classList.remove('edge-flash', 'flash-callback', 'flash-dispatch'), 1550);
-      }
+      if (edgeGroup) edgeGroup.classList.add('edge-flash', flashCls);
+      setTimeout(() => {
+        if (this.edgeFlashes.get(edge.key)?.until === until) {
+          this.edgeFlashes.delete(edge.key);
+          this.edgeEls.get(edge.key)?.classList.remove('edge-flash', 'flash-callback', 'flash-dispatch');
+        }
+      }, 1550);
     } else {
       const p1 = this.positions.get(fromId);
       const p2 = this.positions.get(toId);
@@ -242,7 +256,7 @@ export class FlowCanvas {
       });
       const motion = svgEl('animateMotion', {
         dur: '1.15s',
-        begin: (i * 0.09) + 's',
+        begin: 'indefinite',
         fill: 'freeze',
         calcMode: 'spline',
         keySplines: '0.25 0.1 0.25 1',
@@ -253,6 +267,8 @@ export class FlowCanvas {
       motion.append(mpath);
       circle.append(motion);
       this.pulsesSvg.append(circle);
+      if (typeof motion.beginElementAt === 'function') motion.beginElementAt(i * 0.09);
+      else if (typeof motion.beginElement === 'function') motion.beginElement();
       particles.push(circle);
     }
 
@@ -308,9 +324,11 @@ export class FlowCanvas {
       const visited = new Set([agent.id]);
       let parentId = agent.parent_agent_id;
       while (parentId && !visited.has(parentId)) {
+        const parent = byId.get(parentId);
+        if (!parent) break;
         if (this.collapsed.has(parentId)) return false;
         visited.add(parentId);
-        parentId = byId.get(parentId)?.parent_agent_id;
+        parentId = parent.parent_agent_id;
       }
       return true;
     });
@@ -407,8 +425,9 @@ export class FlowCanvas {
       rootY += h + GROUP_GAP;
     }
 
-    for (const [id, pos] of autoPos) {
-      if (!this.positions.has(id)) this.positions.set(id, pos);
+    this.positions = new Map(autoPos);
+    for (const [id, pos] of this.manualPositions) {
+      if (byId.has(id)) this.positions.set(id, pos);
     }
 
     const visible = this.#visibleAgents();
@@ -479,6 +498,8 @@ export class FlowCanvas {
       const active = target?.status === 'running' || target?.status === 'stopping';
       const errored = target?.status === 'error';
 
+      const activeFlash = this.edgeFlashes.get(edge.key);
+      const flashClasses = activeFlash && activeFlash.until > Date.now() ? ['edge-flash', activeFlash.flashCls] : [];
       const g = svgEl('g', {
         class: [
           'flow-edge',
@@ -486,6 +507,7 @@ export class FlowCanvas {
           active ? 'is-active' : '',
           errored ? 'is-error' : '',
           source?.status === 'running' ? 'source-active' : '',
+          ...flashClasses,
         ].filter(Boolean).join(' '),
       });
 
@@ -767,8 +789,11 @@ export class FlowCanvas {
         this.#finishInteraction();
       };
 
-      const onUp = () => {
-        const chosen = hoveredTarget;
+      const onUp = e => {
+        const rect = this.viewport.getBoundingClientRect();
+        const wx = (e.clientX - rect.left - this.tx) / this.scale;
+        const wy = (e.clientY - rect.top - this.ty) / this.scale;
+        const chosen = hitTestTarget(wx, wy);
         cleanup();
         if (!chosen) return;
         const child = direction === 'in' ? sourceAgent : chosen;
@@ -807,27 +832,40 @@ export class FlowCanvas {
         if (!moved) return;
         const next = { x: Math.round(origin.x + dx), y: Math.round(origin.y + dy) };
         this.positions.set(agent.id, next);
+        this.manualPositions.set(agent.id, next);
         card.style.left = next.x + 'px';
         card.style.top = next.y + 'px';
         this.#renderEdges();
       };
 
-      const onUp = () => {
+      const detach = () => {
         card.classList.remove('is-dragging');
         card.removeEventListener('pointermove', onMove);
         card.removeEventListener('pointerup', onUp);
-        card.removeEventListener('pointercancel', onUp);
+        card.removeEventListener('pointercancel', onCancel);
+      };
+
+      const onUp = () => {
+        detach();
         if (moved) {
-          localStorage.setItem(POS_KEY, JSON.stringify(Object.fromEntries(this.positions)));
+          localStorage.setItem(POS_KEY, JSON.stringify(Object.fromEntries(this.manualPositions)));
           this.#finishInteraction();
         } else {
           this.callbacks.onOpenChat(agent.id);
         }
       };
 
+      const onCancel = () => {
+        detach();
+        if (moved) {
+          localStorage.setItem(POS_KEY, JSON.stringify(Object.fromEntries(this.manualPositions)));
+          this.#finishInteraction();
+        }
+      };
+
       card.addEventListener('pointermove', onMove);
       card.addEventListener('pointerup', onUp);
-      card.addEventListener('pointercancel', onUp);
+      card.addEventListener('pointercancel', onCancel);
     });
   }
 

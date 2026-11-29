@@ -229,11 +229,14 @@ export class AgentScheduler {
     for (const entry of this.pendingInteractions.values()) if (entry.active === active) entry.cancel();
   }
 
-  async steerAgent(agentId, prompt, attachmentIds = []) {
+  async steerAgent(agentId, prompt, attachmentIds = [], expectedRunId = null) {
     if (!this.db.getAgent(agentId)) throw new HubError(404, 'NOT_FOUND', '角色不存在');
     const notRunning = () => new HubError(409, 'NOT_RUNNING', '角色没有运行中的轮次');
     const active = this.activeRuns.get(agentId);
     if (!active || active.stopping) throw notRunning();
+    if (expectedRunId && active.run.id !== expectedRunId) {
+      throw new HubError(409, 'TURN_CHANGED', '目标轮次已切换，未发送插话');
+    }
     if (!active.steer) throw new HubError(400, 'STEER_UNSUPPORTED', '当前引擎不支持中途插话');
     const paths = this.#attachmentPaths(attachmentIds);
     try {
@@ -364,12 +367,12 @@ export class AgentScheduler {
     return run;
   }
 
-  retryRun(runId, queue, { source = 'user', parentRunId, chainDepth } = {}) {
+  retryRun(runId, queue, { source = 'user', parentRunId, chainDepth, idempotencyKey } = {}) {
     const run = this.#requireRunStatus(runId, ['failed', 'stopped', 'rejected']);
     const attachmentIds = JSON.parse(run.attachments_json ?? '[]');
     this.#attachmentPaths(attachmentIds);
     return this.sendTask(run.agent_id, run.prompt, {
-      source, parentRunId, chainDepth, queue, attachmentIds, sessionMode: run.session_mode,
+      source, parentRunId, chainDepth, queue, attachmentIds, sessionMode: run.session_mode, idempotencyKey,
     }).run;
   }
 
@@ -380,10 +383,13 @@ export class AgentScheduler {
     return run;
   }
 
-  async stopAgent(agentId) {
+  async stopAgent(agentId, expectedRunId = null) {
     if (!this.db.getAgent(agentId)) throw new HubError(404, 'NOT_FOUND', '角色不存在');
     const active = this.activeRuns.get(agentId);
     if (!active) throw new HubError(409, 'NOT_RUNNING', '角色没有运行中的轮次');
+    if (expectedRunId && active.run.id !== expectedRunId) {
+      throw new HubError(409, 'TURN_CHANGED', '目标轮次已结束，未停止新轮次');
+    }
     if (active.stopRequest) return active.stopRequest;
     if (active.stopping) return active.run;
     active.stopRequest = this.#stopActive(agentId, active);
@@ -506,7 +512,7 @@ export class AgentScheduler {
       }
       const started = this.db.updateRun(next.id, {
         ...(needsHandoff ? undefined : fields),
-        status: 'running', model_used: agent.model, effort_used: agent.effort, permission_used: agent.permission_mode,
+        status: 'running', engine_used: agent.engine, model_used: agent.model, effort_used: agent.effort, permission_used: agent.permission_mode,
         started_at: new Date().toISOString(), log_path: join(this.logDir, next.id + '.jsonl'),
       });
       const runningAgent = this.db.updateAgent(agent.id, {

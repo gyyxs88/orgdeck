@@ -5,32 +5,137 @@ function el(tag, className, text) {
   return node;
 }
 
-function appendInline(parent, text) {
-  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
-  let last = 0;
-  for (const match of text.matchAll(pattern)) {
-    if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
-    const token = match[0];
-    if (token.startsWith('`')) {
-      parent.append(el('code', '', token.slice(1, -1)));
-    } else if (token.startsWith('**')) {
-      const strong = el('strong');
-      appendInline(strong, token.slice(2, -2));
-      parent.append(strong);
-    } else if (token.startsWith('*')) {
-      const em = el('em');
-      appendInline(em, token.slice(1, -1));
-      parent.append(em);
-    } else if (match[2] && match[3]) {
-      const link = el('a', '', match[2]);
-      link.href = match[3];
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      parent.append(link);
+const escapable = new Set(['\\', '`', '*', '_', '{', '}', '[', ']', '(', ')', '#', '+', '-', '.', '!', '|', '~']);
+
+function findClosingDelimiter(text, from, delim) {
+  for (let i = from; i <= text.length - delim.length; i++) {
+    if (text[i] === '\\' && i + 1 < text.length) { i++; continue; }
+    if (text[i] === '`') {
+      let ticks = 0;
+      while (i + ticks < text.length && text[i + ticks] === '`') ticks++;
+      const close = text.indexOf('`'.repeat(ticks), i + ticks);
+      if (close >= 0) { i = close + ticks - 1; continue; }
+      i += ticks - 1;
+      continue;
     }
-    last = match.index + token.length;
+    if (text.startsWith(delim, i)) {
+      // Avoid matching a longer run of '*' as a shorter delimiter (e.g. '**' inside '***').
+      if (delim[0] === '*' && text[i + delim.length] === '*') continue;
+      return i;
+    }
   }
-  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+  return -1;
+}
+
+function parseLink(text, start) {
+  let i = start + 1;
+  let bracketDepth = 1;
+  while (i < text.length && bracketDepth > 0) {
+    if (text[i] === '\\' && i + 1 < text.length) { i += 2; continue; }
+    if (text[i] === '[') bracketDepth++;
+    else if (text[i] === ']') bracketDepth--;
+    i++;
+  }
+  if (bracketDepth !== 0 || text[i] !== '(') return null;
+  const label = text.slice(start + 1, i - 1);
+  let j = i + 1;
+  let parenDepth = 1;
+  while (j < text.length && parenDepth > 0) {
+    if (text[j] === '\\' && j + 1 < text.length) { j += 2; continue; }
+    if (/\s/.test(text[j])) return null;
+    if (text[j] === '(') parenDepth++;
+    else if (text[j] === ')') parenDepth--;
+    j++;
+  }
+  if (parenDepth !== 0) return null;
+  const href = text.slice(i + 1, j - 1);
+  if (!/^https?:\/\/\S+$/i.test(href)) return null;
+  return { label, href, end: j };
+}
+
+function appendInline(parent, text) {
+  let buf = '';
+  const flush = () => {
+    if (buf) {
+      parent.append(document.createTextNode(buf));
+      buf = '';
+    }
+  };
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length && escapable.has(text[i + 1])) {
+      buf += text[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      let ticks = 0;
+      while (i + ticks < text.length && text[i + ticks] === '`') ticks++;
+      const marker = '`'.repeat(ticks);
+      let search = i + ticks;
+      let close = -1;
+      while (search < text.length) {
+        const idx = text.indexOf(marker, search);
+        if (idx < 0) break;
+        const beforeOk = idx === i + ticks || text[idx - 1] !== '`';
+        const afterOk = idx + ticks === text.length || text[idx + ticks] !== '`';
+        if (beforeOk && afterOk) { close = idx; break; }
+        search = idx + 1;
+      }
+      if (close >= 0) {
+        flush();
+        let codeText = text.slice(i + ticks, close);
+        if (codeText.length >= 2 && codeText.startsWith(' ') && codeText.endsWith(' ') && codeText.trim()) {
+          codeText = codeText.slice(1, -1);
+        }
+        parent.append(el('code', '', codeText));
+        i = close + ticks;
+        continue;
+      }
+      buf += marker;
+      i += ticks;
+      continue;
+    }
+    if (ch === '[') {
+      const link = parseLink(text, i);
+      if (link) {
+        flush();
+        const a = el('a');
+        a.href = link.href;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        appendInline(a, link.label);
+        parent.append(a);
+        i = link.end;
+        continue;
+      }
+    }
+    if (ch === '*') {
+      const delim = text.startsWith('***', i) ? '***' : text.startsWith('**', i) ? '**' : '*';
+      const close = findClosingDelimiter(text, i + delim.length, delim);
+      if (close > i + delim.length) {
+        flush();
+        const inner = text.slice(i + delim.length, close);
+        if (delim === '***') {
+          const strong = el('strong');
+          const em = el('em');
+          appendInline(em, inner);
+          strong.append(em);
+          parent.append(strong);
+        } else {
+          const node = el(delim === '**' ? 'strong' : 'em');
+          appendInline(node, inner);
+          parent.append(node);
+        }
+        i = close + delim.length;
+        continue;
+      }
+    }
+    buf += ch;
+    i++;
+  }
+  flush();
 }
 
 function buildCodeBlock(lang, code) {
@@ -41,10 +146,13 @@ function buildCodeBlock(lang, code) {
   copy.type = 'button';
   copy.onclick = async () => {
     try {
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
       await navigator.clipboard.writeText(code);
       copy.textContent = '已复制';
-      setTimeout(() => { copy.textContent = '复制'; }, 1400);
-    } catch { /* ignore */ }
+    } catch {
+      copy.textContent = '复制失败';
+    }
+    setTimeout(() => { copy.textContent = '复制'; }, 1400);
   };
   head.append(copy);
   const pre = el('pre');
@@ -53,11 +161,52 @@ function buildCodeBlock(lang, code) {
   return wrap;
 }
 
+const fenceStartRe = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const headingRe = /^ {0,3}(#{1,6})\s+(.*)$/;
+const hrRe = /^ {0,3}(-{3,}|\*{3,}|_{3,})\s*$/;
+const blockquoteRe = /^ {0,3}>\s?/;
 const listItemRe = /^(\s*)([-*+]|\d+\.)\s+(.*)$/;
+
+function isBlockStart(lines, i) {
+  const line = lines[i];
+  return fenceStartRe.test(line) || headingRe.test(line) || hrRe.test(line) ||
+    blockquoteRe.test(line) || listItemRe.test(line) ||
+    (line.includes('|') && i + 1 < lines.length && isTableSeparatorRow(line, lines[i + 1]));
+}
+
+function splitTableRow(row) {
+  const trimmed = row.trim();
+  const inner = trimmed.replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+  const cells = [];
+  let cur = '';
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === '\\' && inner[i + 1] === '|') {
+      cur += '|';
+      i++;
+    } else if (inner[i] === '|') {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += inner[i];
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isTableSeparatorRow(headerLine, sepLine) {
+  const trimmed = sepLine.trim();
+  if (!trimmed.includes('-') || !/^[\s|:-]+$/.test(trimmed)) return false;
+  const headerCols = splitTableRow(headerLine);
+  const sepCols = splitTableRow(sepLine);
+  if (!headerCols.length || headerCols.length !== sepCols.length) return false;
+  return sepCols.every(col => /^:?-{1,}:?$/.test(col));
+}
 
 function parseList(lines, startIndex) {
   const first = lines[startIndex].match(listItemRe);
   const baseIndent = first[1].length;
+  const contentCol = first[1].length + first[2].length + 1;
   const ordered = /\d+\./.test(first[2]);
   const list = el(ordered ? 'ol' : 'ul');
   if (ordered) {
@@ -70,37 +219,44 @@ function parseList(lines, startIndex) {
       let next = i + 1;
       while (next < lines.length && !lines[next].trim()) next++;
       const peek = next < lines.length ? lines[next].match(listItemRe) : null;
-      if (peek && peek[1].length === baseIndent && /\d+\./.test(peek[2]) === ordered) {
+      if (peek && (peek[1].length > baseIndent || (peek[1].length === baseIndent && /\d+\./.test(peek[2]) === ordered))) {
         i = next;
         continue;
       }
       break;
     }
     const m = lines[i].match(listItemRe);
-    if (!m) break;
-    const indent = m[1].length;
-    const itemOrdered = /\d+\./.test(m[2]);
-    if (indent < baseIndent) break;
-    if (indent === baseIndent && itemOrdered !== ordered) break;
-    if (indent > baseIndent) {
-      const parentLi = list.lastElementChild ?? list.children?.[list.children.length - 1];
-      if (!parentLi) break;
-      const nested = parseList(lines, i);
-      parentLi.append(nested.node);
-      i = nested.nextIndex;
+    if (m) {
+      const indent = m[1].length;
+      const itemOrdered = /\d+\./.test(m[2]);
+      if (indent < baseIndent) break;
+      if (indent === baseIndent && itemOrdered !== ordered) break;
+      if (indent > baseIndent) {
+        const parentLi = list.lastElementChild ?? list.children?.[list.children.length - 1];
+        if (!parentLi) break;
+        const nested = parseList(lines, i);
+        parentLi.append(nested.node);
+        i = nested.nextIndex;
+        continue;
+      }
+      const li = el('li');
+      appendInline(li, m[3]);
+      list.append(li);
+      i++;
       continue;
     }
-    const li = el('li');
-    appendInline(li, m[3]);
-    list.append(li);
-    i++;
+    // Indented continuation line inside the current list item.
+    const leadingSpaces = lines[i].match(/^(\s*)/)[1].length;
+    const parentLi = list.lastElementChild ?? list.children?.[list.children.length - 1];
+    if (parentLi && leadingSpaces >= Math.min(contentCol, baseIndent + 2) && !isBlockStart(lines, i)) {
+      parentLi.append(el('br'));
+      appendInline(parentLi, lines[i].trim());
+      i++;
+      continue;
+    }
+    break;
   }
   return { node: list, nextIndex: i };
-}
-
-function isTableSeparator(line) {
-  const trimmed = line.trim();
-  return trimmed.includes('-') && /^[\s|:-]+$/.test(trimmed);
 }
 
 export function renderMarkdown(text) {
@@ -112,24 +268,27 @@ export function renderMarkdown(text) {
     const line = lines[i];
     if (!line.trim()) { i++; continue; }
 
-    const fence = line.match(/^```(.*)$/);
+    const fence = line.match(fenceStartRe);
     if (fence) {
-      const lang = fence[1].trim();
+      const fenceChar = fence[1][0];
+      const fenceLen = fence[1].length;
+      const lang = fence[2].trim();
+      const closeRe = new RegExp('^ {0,3}' + fenceChar + '{' + fenceLen + ',}\\s*$');
       const buf = [];
       i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) buf.push(lines[i++]);
+      while (i < lines.length && !closeRe.test(lines[i])) buf.push(lines[i++]);
       if (i < lines.length) i++;
       container.append(buildCodeBlock(lang, buf.join('\n')));
       continue;
     }
 
-    if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+    if (hrRe.test(line)) {
       container.append(el('hr'));
       i++;
       continue;
     }
 
-    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    const heading = line.match(headingRe);
     if (heading) {
       const h = el('h' + heading[1].length);
       appendInline(h, heading[2]);
@@ -138,23 +297,27 @@ export function renderMarkdown(text) {
       continue;
     }
 
-    if (/^>\s?/.test(line)) {
+    if (blockquoteRe.test(line)) {
       const bq = el('blockquote');
       const parts = [];
-      while (i < lines.length && /^>\s?/.test(lines[i])) parts.push(lines[i++].replace(/^>\s?/, ''));
+      while (i < lines.length && blockquoteRe.test(lines[i])) parts.push(lines[i++].replace(blockquoteRe, ''));
       const p = el('p');
-      appendInline(p, parts.join('\n'));
+      parts.forEach((seg, idx) => {
+        if (idx > 0) p.append(el('br'));
+        appendInline(p, seg);
+      });
       bq.append(p);
       container.append(bq);
       continue;
     }
 
-    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
-      const parseRow = row => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparatorRow(line, lines[i + 1])) {
+      const headerCols = splitTableRow(line);
+      const colCount = headerCols.length;
       const table = el('table');
       const thead = el('thead');
       const hr = el('tr');
-      for (const cell of parseRow(line)) {
+      for (const cell of headerCols) {
         const th = el('th');
         appendInline(th, cell);
         hr.append(th);
@@ -163,11 +326,12 @@ export function renderMarkdown(text) {
       table.append(thead);
       i += 2;
       const tbody = el('tbody');
-      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|') && !isBlockStart(lines, i)) {
+        const cells = splitTableRow(lines[i++]);
         const tr = el('tr');
-        for (const cell of parseRow(lines[i++])) {
+        for (let c = 0; c < colCount; c++) {
           const td = el('td');
-          appendInline(td, cell);
+          appendInline(td, cells[c] ?? '');
           tr.append(td);
         }
         tbody.append(tr);
@@ -184,19 +348,19 @@ export function renderMarkdown(text) {
       continue;
     }
 
+    if (/^(?: {4}|\t)/.test(line)) {
+      const buf = [];
+      while (i < lines.length && (/^(?: {4}|\t)/.test(lines[i]) || (!lines[i].trim() && i + 1 < lines.length && /^(?: {4}|\t)/.test(lines[i + 1])))) {
+        buf.push(lines[i++].replace(/^(?: {4}|\t)/, ''));
+      }
+      container.append(buildCodeBlock('code', buf.join('\n')));
+      continue;
+    }
+
     const para = [];
     do {
       para.push(lines[i++]);
-    } while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^```/.test(lines[i]) &&
-      !/^#{1,6}\s+/.test(lines[i]) &&
-      !/^>\s?/.test(lines[i]) &&
-      !/^\s*([-*+]|\d+\.)\s+/.test(lines[i]) &&
-      !/^(-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i]) &&
-      !(lines[i].includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
-    );
+    } while (i < lines.length && lines[i].trim() && !isBlockStart(lines, i));
     const p = el('p');
     para.forEach((seg, idx) => {
       if (idx > 0) p.append(el('br'));

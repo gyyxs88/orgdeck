@@ -38,8 +38,25 @@ let scheduleItems = [];
 let quotaData = null;
 let quotaRange = 'today';
 let quotaLoading = false;
+let quotaError = null;
 let quotaVersion = 0;
 let editingScheduleId = null;
+let handoffAgentId = null;
+let savingAgent = false;
+let savingSchedule = false;
+const retryingRuns = new Map();
+const expandedApprovals = new Set();
+
+function generateId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') crypto.getRandomValues(bytes);
+  else for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 let platformSettings = null;
 let platformRuntime = null;
 let engineVersions = [];
@@ -435,7 +452,8 @@ function renderChatHeader(force = false) {
     ? 'Codex 运行中 · 输入补充指令按 Ctrl+Enter 实时插话纠偏，或勾选「忙时排队」排入下一轮…'
     : '输入指令或消息… 支持 Ctrl+V 粘贴截图、拖拽图片';
 
-  const displaySessionId = agent.session_id || (busy ? liveSessionIds.get(agent.id) : null);
+  const liveSession = liveSessionIds.get(agent.id);
+  const displaySessionId = agent.session_id || (busy ? liveSession?.sessionId : null);
   $('session-id').textContent = displaySessionId || '尚未建立';
   $('session-id').title = displaySessionId || '';
   $('copy-session').disabled = !displaySessionId;
@@ -493,22 +511,29 @@ async function loadHistory() {
   const agentId = activeChatId;
   if (!agentId) return;
   const version = ++historyVersion;
-  const rows = await api('/agents/' + agentId + '/runs');
+  const rows = await api('/agents/' + agentId + '/runs?limit=80');
   if (activeChatId !== agentId || version !== historyVersion) return;
   const snapshot = new Map(rows.map(run => [run.id, run]));
-  for (const [id, run] of runs) if (!snapshot.has(id)) snapshot.set(id, run);
+  for (const [id, run] of runs) if (!snapshot.has(id) && run.status === 'running') snapshot.set(id, run);
   runs = snapshot;
   scheduleHistory();
   const history = await Promise.all(rows.map(run => api('/runs/' + run.id + '/events')));
   if (activeChatId !== agentId || version !== historyVersion) return;
-  liveSessionIds.delete(agentId);
-  for (const event of history.flat()) {
-    remember(event);
-    const run = snapshot.get(event.run_id);
-    if (event.type === 'session' && event.payload?.sessionId && run?.status === 'running' && run.session_mode !== 'ephemeral') {
-      liveSessionIds.set(agentId, event.payload.sessionId);
+  for (const event of history.flat()) remember(event);
+  // Derive live session from merged events (preserves SSE session events that arrived while HTTP was in flight).
+  let derived = null;
+  for (const run of runs.values()) {
+    if (run.status !== 'running' || run.session_mode === 'ephemeral') continue;
+    const runEvents = events.get(run.id);
+    if (!runEvents) continue;
+    for (const evt of runEvents.values()) {
+      if (evt.type === 'session' && evt.payload?.sessionId) {
+        derived = { runId: run.id, sessionId: evt.payload.sessionId };
+      }
     }
   }
+  if (derived) liveSessionIds.set(agentId, derived);
+  else if (!runs.size || ![...runs.values()].some(r => r.status === 'running')) liveSessionIds.delete(agentId);
   renderChatHeader(false);
   scheduleHistory();
 }
@@ -738,11 +763,9 @@ function renderHistory() {
       assistantBlock.append(group);
     }
 
-    if (parts.has('delta') && final?.trim().startsWith(parts.get('delta').trim())) parts.delete('delta');
-    const textParts = [...parts.values()];
-    if (final != null && textParts.at(-1)?.trim() === final.trim()) textParts.pop();
-    const combined = [...textParts, ...(final != null ? [final] : [])].filter(s => s && s.trim());
-    if (combined.length) assistantBlock.append(renderMarkdown(combined.join('\n\n')));
+    const textParts = [...parts.values()].filter(s => s && s.trim());
+    const answerText = final != null && final.trim() ? final : textParts.join('\n\n');
+    if (answerText.trim()) assistantBlock.append(renderMarkdown(answerText));
     for (const steerNode of steerNodes) assistantBlock.append(steerNode);
 
     const runInteractions = interactionItems.filter(item => item.run_id === run.id);
@@ -787,8 +810,9 @@ function renderHistory() {
 
     if (['failed', 'stopped', 'rejected'].includes(status)) {
       const retryRow = el('div', 'turn-retry-row');
-      const retryBtn = el('button', 'act-btn', '↻ 重新运行此轮');
+      const retryBtn = el('button', 'act-btn', retryingRuns.has(run.id) ? '正在重新运行…' : '↻ 重新运行此轮');
       retryBtn.type = 'button';
+      retryBtn.disabled = retryingRuns.has(run.id);
       retryBtn.onclick = () => retryRunAction(run.id, retryBtn);
       retryRow.append(retryBtn);
       assistantBlock.append(retryRow);
@@ -850,7 +874,12 @@ const stream = new EventSource('/api/events');
 stream.onopen = () => {
   $('connection').textContent = '实时已连';
   $('connection').dataset.state = 'running';
-  loadAgents().then(() => { if (activeChatId && $('chat-dialog').open) return loadHistory(); }).catch(report);
+  loadAgents().then(() => {
+    const tasks = [];
+    if (activeChatId && $('chat-dialog').open) tasks.push(loadHistory());
+    if ($('activity-drawer').classList.contains('is-open')) tasks.push(loadActivityPanel());
+    return Promise.all(tasks);
+  }).catch(report);
 };
 stream.onerror = () => {
   $('connection').textContent = '重连中';
@@ -912,13 +941,14 @@ stream.onmessage = ({ data }) => {
       loadHistory().catch(() => {});
     }
   } else if (event.type === 'interaction_resolved') {
-    if (payload.interactionId) clearInteractionDrafts(payload.interactionId);
+    const resolvedId = payload.id ?? payload.interactionId;
+    if (resolvedId) clearInteractionDrafts(resolvedId);
     canvas.setLiveNote(event.agent_id, '继续执行中…');
     loadAgents().catch(err => notifyGlobal(err.message));
     if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
   } else if (event.type === 'session' && payload.sessionId) {
     if (runs.get(event.run_id)?.session_mode !== 'ephemeral') {
-      liveSessionIds.set(event.agent_id, payload.sessionId);
+      liveSessionIds.set(event.agent_id, { runId: event.run_id, sessionId: payload.sessionId });
       if (event.agent_id === activeChatId && $('chat-dialog').open) renderChatHeader(false);
     }
   } else if (event.type === 'steer_ready') {
@@ -946,7 +976,7 @@ stream.onmessage = ({ data }) => {
       }
       canvas.setLiveNote(event.agent_id, payload.status === 'queued' ? '排队中…' : '正在执行任务…');
     } else if (['completed', 'failed', 'stopped', 'rejected'].includes(payload.status)) {
-      liveSessionIds.delete(event.agent_id);
+      if (liveSessionIds.get(event.agent_id)?.runId === event.run_id) liveSessionIds.delete(event.agent_id);
       canvas.setLiveNote(event.agent_id, '');
       if (payload.status === 'completed' || payload.status === 'failed') {
         const agent = allAgents.find(a => a.id === event.agent_id);
@@ -994,8 +1024,9 @@ for (const field of fields) {
 $('copy-session').onclick = async () => {
   try {
     const agent = currentAgent();
-    const sid = agent?.session_id || liveSessionIds.get(agent?.id);
+    const sid = agent?.session_id || liveSessionIds.get(agent?.id)?.sessionId;
     if (!sid) return;
+    if (!navigator.clipboard?.writeText) throw new Error('当前环境不支持自动复制，请手动选中复制');
     await navigator.clipboard.writeText(sid);
     report({ message: '已复制会话 ID' }, 'notice', 'info');
     setTimeout(() => { if ($('notice').textContent === '已复制会话 ID') report(); }, 1500);
@@ -1022,6 +1053,7 @@ $('handoff-session').onclick = async () => {
 function openHandoffDialog() {
   const agent = currentAgent();
   if (!agent) return;
+  handoffAgentId = agent.id;
   const form = $('handoff-form');
   $('handoff-dialog-title').textContent = `工作交接单 · ${agent.name}`;
   const updated = agent.handoff_updated_at ? new Date(agent.handoff_updated_at).toLocaleString() : '尚未生成';
@@ -1035,15 +1067,17 @@ function openHandoffDialog() {
 $('view-handoff').onclick = openHandoffDialog;
 $('close-handoff-x').onclick = () => $('handoff-dialog').close();
 $('cancel-handoff').onclick = () => $('handoff-dialog').close();
+$('handoff-dialog').onclose = () => { handoffAgentId = null; };
 $('handoff-dialog').addEventListener('click', event => {
   if (event.target === $('handoff-dialog')) $('handoff-dialog').close();
 });
 $('handoff-form').onsubmit = async event => {
   event.preventDefault();
-  if (!activeChatId) return;
+  const targetId = handoffAgentId;
+  if (!targetId) return;
   const text = event.currentTarget.elements.handoff_summary.value.trim();
   try {
-    await api('/agents/' + activeChatId, 'PATCH', { handoff_summary: text || null });
+    await api('/agents/' + targetId, 'PATCH', { handoff_summary: text || null });
     await loadAgents();
     $('handoff-dialog').close();
     notifyGlobal('工作交接单已保存', 'success');
@@ -1052,9 +1086,10 @@ $('handoff-form').onsubmit = async event => {
   }
 };
 $('clear-handoff').onclick = async () => {
-  if (!activeChatId || !confirm('确认清空该角色的工作交接单？')) return;
+  const targetId = handoffAgentId;
+  if (!targetId || !confirm('确认清空该角色的工作交接单？')) return;
   try {
-    await api('/agents/' + activeChatId, 'PATCH', { handoff_summary: null });
+    await api('/agents/' + targetId, 'PATCH', { handoff_summary: null });
     await loadAgents();
     $('handoff-dialog').close();
     notifyGlobal('已清空工作交接单', 'info');
@@ -1160,6 +1195,11 @@ composer.ondrop = event => {
   addDraftImages(event.dataTransfer.files);
 };
 
+function currentActiveRunId(agentId) {
+  if (agentId !== activeChatId) return undefined;
+  return [...runs.values()].find(r => r.status === 'running')?.id;
+}
+
 async function submitPrompt(forceSteer = false) {
   const prompt = $('prompt').value;
   const agentId = activeChatId;
@@ -1168,6 +1208,7 @@ async function submitPrompt(forceSteer = false) {
   if (sending || !agentId || !agent || (!prompt.trim() && !images.length)) return;
   const queue = $('queue').checked;
   const doSteer = forceSteer || (Boolean(agent.can_steer) && !queue);
+  const steerRunId = doSteer ? currentActiveRunId(agentId) : undefined;
   if (doSteer && !prompt.trim()) {
     report({ message: '插话纠偏需要输入文字指令' });
     return;
@@ -1180,7 +1221,7 @@ async function submitPrompt(forceSteer = false) {
     if (images.some(draft => !draft.id)) report({ message: '正在上传图片…' }, 'notice', 'info');
     for (const image of images) attachments.push(await uploadDraft(image));
     if (doSteer) {
-      await api('/agents/' + agentId + '/steer', 'POST', { prompt, attachments });
+      await api('/agents/' + agentId + '/steer', 'POST', { prompt, attachments, ...(steerRunId ? { runId: steerRunId } : {}) });
       if (agentId === activeChatId) {
         report({ message: '已发送实时插话纠偏' }, 'notice', 'info');
         setTimeout(() => { if ($('notice').textContent === '已发送实时插话纠偏') report(); }, 1800);
@@ -1193,7 +1234,7 @@ async function submitPrompt(forceSteer = false) {
       return;
     }
     const signature = JSON.stringify([agentId, prompt, attachments]);
-    if (pendingMessage?.signature !== signature) pendingMessage = { signature, key: crypto.randomUUID() };
+    if (pendingMessage?.signature !== signature) pendingMessage = { signature, key: generateId() };
     const run = await api('/agents/' + agentId + '/send', 'POST', {
       prompt, queue, attachments, idempotencyKey: pendingMessage.key,
     });
@@ -1229,7 +1270,8 @@ $('prompt').onkeydown = event => {
   }
 };
 $('stop').onclick = async () => {
-  try { await api('/agents/' + activeChatId + '/stop', 'POST'); } catch (error) { report(error); }
+  const runId = currentActiveRunId(activeChatId);
+  try { await api('/agents/' + activeChatId + '/stop', 'POST', runId ? { runId } : {}); } catch (error) { report(error); }
 };
 
 /* ---------- Agent Create/Edit Modal & Directory Picker ---------- */
@@ -1459,7 +1501,11 @@ $('lightbox-dialog').onclick = event => {
 
 $('agent-form').onsubmit = async event => {
   event.preventDefault();
+  if (savingAgent) return;
   const form = event.currentTarget;
+  const submitBtn = form.querySelector('button[type="submit"]');
+  savingAgent = true;
+  if (submitBtn) submitBtn.disabled = true;
   const values = Object.fromEntries(new FormData(form));
   if (form.elements.role.value === 'gm') values.parent_agent_id = '';
   const nextExtra = { ...dialogExtra };
@@ -1501,6 +1547,10 @@ $('agent-form').onsubmit = async event => {
     if (!editing) canvas.fitView(true);
     else if (activeChatId === agent.id && $('chat-dialog').open) renderChatHeader(true);
   } catch (error) { report(error, 'dialog-notice'); }
+  finally {
+    savingAgent = false;
+    if (submitBtn) submitBtn.disabled = false;
+  }
 };
 
 $('delete-agent').onclick = async () => {
@@ -1541,9 +1591,12 @@ async function decideApproval(runId, action, reason, buttons = []) {
 }
 
 async function retryRunAction(runId, button) {
+  if (retryingRuns.has(runId)) return;
+  const idempotencyKey = 'retry:' + runId + ':' + generateId();
+  retryingRuns.set(runId, idempotencyKey);
   if (button) button.disabled = true;
   try {
-    await api('/runs/' + runId + '/retry', 'POST', { queue: true });
+    await api('/runs/' + runId + '/retry', 'POST', { queue: true, idempotencyKey });
     await Promise.all([
       loadAgents(),
       $('activity-drawer').classList.contains('is-open') ? loadActivityPanel() : Promise.resolve(),
@@ -1553,6 +1606,7 @@ async function retryRunAction(runId, button) {
     notifyGlobal(error.message);
     report(error);
   } finally {
+    retryingRuns.delete(runId);
     if (button) button.disabled = false;
   }
 }
@@ -1775,16 +1829,17 @@ function buildInteractionCard(item, { showAgent = false } = {}) {
         card.append(el('div', 'interaction-desc', rawUrl));
       }
     }
+    const requiredFields = new Set(Array.isArray(params.requestedSchema?.required) ? params.requestedSchema.required : []);
     const formInputs = new Map();
     const props = params.requestedSchema?.properties;
     if (props && typeof props === 'object') {
       for (const [key, def] of Object.entries(props)) {
         const qBox = el('div', 'interaction-question');
-        qBox.append(el('label', 'interaction-q-label', def?.title || def?.description || key));
+        qBox.append(el('label', 'interaction-q-label', (def?.title || def?.description || key) + (requiredFields.has(key) ? ' *' : '')));
         const input = el('input', 'approval-reason-input');
         input.placeholder = def?.description || key;
         bindDraftInput(input, draftInteractionValues, `${item.id}:mcp:${key}`, def?.default !== undefined ? String(def.default) : '');
-        formInputs.set(key, { input, type: def?.type });
+        formInputs.set(key, { input, type: def?.type, required: requiredFields.has(key) });
         qBox.append(input);
         card.append(qBox);
       }
@@ -1797,10 +1852,34 @@ function buildInteractionCard(item, { showAgent = false } = {}) {
       let content = null;
       if (formInputs.size) {
         content = {};
-        for (const [key, { input, type }] of formInputs) {
-          if (type === 'boolean') content[key] = input.value === 'true';
-          else if (type === 'number' || type === 'integer') content[key] = Number(input.value);
-          else content[key] = input.value;
+        for (const [key, { input, type, required }] of formInputs) {
+          const raw = input.value.trim();
+          if (!raw) {
+            if (required) {
+              notifyGlobal(`请填写必填字段：${key}`);
+              input.focus();
+              return;
+            }
+            continue;
+          }
+          if (type === 'boolean') {
+            if (!['true', 'false'].includes(raw.toLowerCase())) {
+              notifyGlobal(`字段 ${key} 需要填写 true 或 false`);
+              input.focus();
+              return;
+            }
+            content[key] = raw.toLowerCase() === 'true';
+          } else if (type === 'number' || type === 'integer') {
+            const parsed = Number(raw);
+            if (!Number.isFinite(parsed) || (type === 'integer' && !Number.isInteger(parsed))) {
+              notifyGlobal(`字段 ${key} 需要填写有效${type === 'integer' ? '整数' : '数字'}`);
+              input.focus();
+              return;
+            }
+            content[key] = parsed;
+          } else {
+            content[key] = input.value;
+          }
         }
       }
       respondInteractionAction(item.id, { action: 'accept', content }, [b1, b2]);
@@ -1917,7 +1996,24 @@ function buildActivityCard(item) {
   }
 
   const bodyText = item.prompt || '';
-  if (bodyText) card.append(el('div', 'act-text', bodyText));
+  if (bodyText) {
+    const isLongApproval = isPending && (bodyText.split('\n').length > 5 || bodyText.length > 220);
+    const expanded = isLongApproval && expandedApprovals.has(item.id);
+    const textEl = el('div', 'act-text' + (expanded ? ' is-expanded' : ''), bodyText);
+    card.append(textEl);
+    if (isLongApproval) {
+      const expandBtn = el('button', 'act-expand-btn', expanded ? '收起全文 ▴' : '展开全文 ▾');
+      expandBtn.type = 'button';
+      expandBtn.onclick = () => {
+        const next = !textEl.classList.contains('is-expanded');
+        textEl.classList.toggle('is-expanded', next);
+        expandBtn.textContent = next ? '收起全文 ▴' : '展开全文 ▾';
+        if (next) expandedApprovals.add(item.id);
+        else expandedApprovals.delete(item.id);
+      };
+      card.append(expandBtn);
+    }
+  }
 
   if (item.error_message) card.append(el('div', 'act-err', '错误：' + item.error_message));
   else if (item.status === 'rejected' && item.approval_reason) card.append(el('div', 'act-err', '驳回：' + item.approval_reason));
@@ -1949,7 +2045,10 @@ function buildActivityCard(item) {
     const locBtn = el('button', 'act-btn', '定位节点');
     locBtn.type = 'button';
     locBtn.onclick = () => canvas.focusAgent(item.agent_id);
-    actions.append(approveBtn, rejectBtn, locBtn);
+    const chatBtn = el('button', 'act-btn', '查看对话');
+    chatBtn.type = 'button';
+    chatBtn.onclick = () => openChatModal(item.agent_id);
+    actions.append(approveBtn, rejectBtn, locBtn, chatBtn);
     card.append(actions);
   } else {
     const actions = el('div', 'act-actions');
@@ -2009,6 +2108,17 @@ function renderQuotaDrawer(list) {
     list.replaceChildren(el('div', 'drawer-empty', '正在查询引擎配额与消耗数据…'));
     return;
   }
+  if (!quotaData && quotaError) {
+    const box = el('div', 'drawer-empty');
+    box.append(el('div', '', '加载额度失败：' + quotaError));
+    const retry = el('button', 'act-btn', '↻ 重新加载');
+    retry.type = 'button';
+    retry.style.marginTop = '10px';
+    retry.onclick = () => loadQuotaData({ refresh: true }).catch(err => notifyGlobal(err.message));
+    box.append(retry);
+    list.replaceChildren(box);
+    return;
+  }
   if (!quotaData) {
     list.replaceChildren(el('div', 'drawer-empty', '暂无额度数据，点击右上角刷新按钮查询'));
     return;
@@ -2053,14 +2163,15 @@ function renderQuotaDrawer(list) {
       card.append(top);
 
       const renderWindow = (win, prefix = '') => {
-        const pct = win.usedPercent ?? 0;
+        const hasPct = win.usedPercent != null;
+        const pct = hasPct ? win.usedPercent : 0;
         const row = el('div', 'quota-win-row');
         const label = prefix ? `${prefix} · ${win.label}` : win.label;
-        row.append(el('span', 'quota-win-label', label), el('strong', 'quota-win-pct', `已用 ${pct}%`));
-        card.append(row, buildQuotaBar(pct));
+        row.append(el('span', 'quota-win-label', label), el('strong', 'quota-win-pct', hasPct ? `已用 ${pct}%` : '未知'));
+        card.append(row, buildQuotaBar(pct, hasPct ? 'quota' : 'share'));
         const sub = el('div', 'quota-win-sub');
         sub.append(
-          el('span', '', `剩余 ${Math.max(0, 100 - pct)}%`),
+          el('span', '', hasPct ? `剩余 ${Math.max(0, 100 - pct)}%` : '未返回用量百分比'),
           el('span', '', win.resetsAt ? '重置：' + formatResetTime(win.resetsAt) : '')
         );
         card.append(sub);
@@ -2097,12 +2208,13 @@ function renderQuotaDrawer(list) {
   // Local usage aggregation section
   const usageHead = el('div', 'quota-section-head');
   usageHead.append(el('span', 'drawer-section-label', '本地消耗统计'));
+  const displayedRange = quotaData.range ?? quotaRange;
   const rangeBar = el('div', 'quota-range-tabs');
   for (const [key, label] of [['today', '今日'], ['week', '近 7 天'], ['all', '累计']]) {
-    const btn = el('button', 'quota-range-btn' + (quotaRange === key ? ' is-active' : ''), label);
+    const btn = el('button', 'quota-range-btn' + (displayedRange === key ? ' is-active' : ''), label);
     btn.type = 'button';
     btn.onclick = () => {
-      if (quotaRange === key) return;
+      if (displayedRange === key && !quotaError) return;
       quotaRange = key;
       loadQuotaData({ refresh: false }).catch(err => notifyGlobal(err.message));
     };
@@ -2189,6 +2301,7 @@ function renderQuotaDrawer(list) {
 async function loadQuotaData({ refresh = false } = {}) {
   const version = ++quotaVersion;
   quotaLoading = true;
+  quotaError = null;
   const btn = $('refresh-activity');
   btn.classList.add('spinning');
   if (activityTab === 'quota' && !quotaData) renderActivityDrawer();
@@ -2196,7 +2309,14 @@ async function loadQuotaData({ refresh = false } = {}) {
     const res = await api('/quota?range=' + encodeURIComponent(quotaRange) + (refresh ? '&refresh=1' : ''));
     if (version !== quotaVersion) return;
     quotaData = res;
+    quotaRange = res.range ?? quotaRange;
+    quotaError = null;
     if (activityTab === 'quota') renderActivityDrawer();
+  } catch (error) {
+    if (version !== quotaVersion) return;
+    quotaError = error.message || '请求失败';
+    if (activityTab === 'quota') renderActivityDrawer();
+    throw error;
   } finally {
     if (version === quotaVersion) {
       quotaLoading = false;
@@ -2311,6 +2431,7 @@ async function loadActivityPanel() {
 function openActivityDrawer(tab = activityTab) {
   activityTab = tab;
   const drawer = $('activity-drawer');
+  drawer.inert = false;
   drawer.classList.add('is-open');
   drawer.setAttribute('aria-hidden', 'false');
   loadActivityPanel().catch(err => notifyGlobal(err.message));
@@ -2318,8 +2439,11 @@ function openActivityDrawer(tab = activityTab) {
 
 function closeActivityDrawer() {
   const drawer = $('activity-drawer');
+  const hadFocus = drawer.contains(document.activeElement);
   drawer.classList.remove('is-open');
   drawer.setAttribute('aria-hidden', 'true');
+  drawer.inert = true;
+  if (hadFocus) $('toggle-activity')?.focus();
 }
 
 $('toggle-activity').onclick = () => {
@@ -2414,7 +2538,11 @@ $('cron-presets').onclick = event => {
 };
 $('schedule-form').onsubmit = async event => {
   event.preventDefault();
+  if (savingSchedule) return;
   const form = event.currentTarget;
+  const submitBtn = form.querySelector('button[type="submit"]');
+  savingSchedule = true;
+  if (submitBtn) submitBtn.disabled = true;
   const body = {
     name: form.elements.name.value.trim(),
     agent_id: form.elements.agent_id.value,
@@ -2430,6 +2558,9 @@ $('schedule-form').onsubmit = async event => {
     await Promise.all([loadAgents(), loadActivityPanel()]);
   } catch (error) {
     report(error, 'schedule-dialog-notice');
+  } finally {
+    savingSchedule = false;
+    if (submitBtn) submitBtn.disabled = false;
   }
 };
 $('delete-schedule').onclick = async () => {
