@@ -913,6 +913,13 @@ dialog::backdrop {
 .select-group { display: inline-flex; align-items: center; gap: 2px; }
 
 /* Chat Feed inside Modal */
+.chat-feed-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 .chat-feed {
   flex: 1;
   min-height: 0;
@@ -920,6 +927,33 @@ dialog::backdrop {
   padding: 22px 24px 14px;
   background: radial-gradient(ellipse 70% 45% at 50% 0%, rgba(99, 102, 241, 0.06), transparent 65%), #0b0e17;
 }
+.scroll-bottom-btn {
+  position: absolute;
+  right: 22px;
+  bottom: 14px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border-radius: 99px;
+  border: 1px solid rgba(129, 140, 248, 0.36);
+  background: rgba(18, 23, 38, 0.9);
+  backdrop-filter: blur(12px);
+  color: #e0e7ff;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  transition: transform var(--transition), background var(--transition), border-color var(--transition);
+}
+.scroll-bottom-btn:hover {
+  background: rgba(99, 102, 241, 0.28);
+  border-color: rgba(129, 140, 248, 0.62);
+  transform: translateY(-1px);
+}
+.scroll-bottom-btn[hidden] { display: none; }
+.scroll-bottom-btn .icon { width: 13px; height: 13px; }
 
 .empty-state {
   max-width: 420px;
@@ -970,6 +1004,32 @@ dialog::backdrop {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.6;
+}
+.prompt-bubble.is-collapsible {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.prompt-bubble.is-collapsed .prompt-content {
+  max-height: 9.6em;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(180deg, #000 68%, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 68%, transparent 100%);
+}
+.prompt-toggle-btn {
+  align-self: flex-end;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid rgba(129, 140, 248, 0.32);
+  background: rgba(99, 102, 241, 0.14);
+  color: #c7d2fe;
+  font-size: 11px;
+  cursor: pointer;
+  transition: background var(--transition), color var(--transition);
+}
+.prompt-toggle-btn:hover {
+  background: rgba(99, 102, 241, 0.28);
+  color: #fff;
 }
 
 .turn-assistant-block { display: flex; flex-direction: column; gap: 8px; }

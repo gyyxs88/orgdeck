@@ -234,7 +234,13 @@
         </div>
       </header>
 
-      <section id="history" class="chat-feed" aria-label="对话历史"></section>
+      <div class="chat-feed-wrap">
+        <section id="history" class="chat-feed" aria-label="对话历史"></section>
+        <button id="scroll-bottom-btn" class="scroll-bottom-btn" type="button" title="直达最底部" hidden>
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12l7 7 7-7"/></svg>
+          <span>直达底部</span>
+        </button>
+      </div>
 
       <div class="composer-shell">
         <p id="notice" class="notice-banner" role="status"></p>

@@ -52,6 +52,7 @@ let historyDeferred = false;
 const draftApprovalReasons = new Map();
 const draftInteractionValues = new Map();
 const liveSessionIds = new Map();
+const expandedPrompts = new Set();
 
 const interactionLabels = {
   command_approval: '命令执行审批',
@@ -561,6 +562,40 @@ function flushDeferredHistory() {
 document.addEventListener('selectionchange', flushDeferredHistory);
 document.addEventListener('mouseup', flushDeferredHistory);
 
+function updateScrollBottomBtn() {
+  const history = $('history');
+  const btn = $('scroll-bottom-btn');
+  if (!history || !btn) return;
+  btn.hidden = history.scrollHeight - history.scrollTop - history.clientHeight < 120;
+}
+
+function buildPromptBubble(run) {
+  const text = run.prompt ?? '';
+  const isLong = text.split('\n').length > 6 || text.length > 260;
+  if (!isLong) return el('div', 'prompt-bubble', text);
+  const expanded = expandedPrompts.has(run.id);
+  const wrap = el('div', 'prompt-bubble is-collapsible' + (expanded ? '' : ' is-collapsed'));
+  const content = el('div', 'prompt-content', text);
+  const toggle = el('button', 'prompt-toggle-btn', expanded ? '收起 ▴' : '展开全部 ▾');
+  toggle.type = 'button';
+  toggle.onclick = () => {
+    const nextExpanded = wrap.classList.contains('is-collapsed');
+    wrap.classList.toggle('is-collapsed', !nextExpanded);
+    toggle.textContent = nextExpanded ? '收起 ▴' : '展开全部 ▾';
+    if (nextExpanded) expandedPrompts.add(run.id);
+    else expandedPrompts.delete(run.id);
+    updateScrollBottomBtn();
+  };
+  wrap.append(content, toggle);
+  return wrap;
+}
+
+$('history').addEventListener('scroll', updateScrollBottomBtn, { passive: true });
+$('scroll-bottom-btn').onclick = () => {
+  const history = $('history');
+  history.scrollTo({ top: history.scrollHeight, behavior: 'smooth' });
+};
+
 function renderHistory() {
   const history = $('history');
   if (hasActiveSelectionIn(history)) {
@@ -669,7 +704,7 @@ function renderHistory() {
     meta.append(el('span', '', new Date(run.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })));
     userBlock.append(meta);
 
-    if (run.prompt) userBlock.append(el('div', 'prompt-bubble', run.prompt));
+    if (run.prompt) userBlock.append(buildPromptBubble(run));
 
     const ids = JSON.parse(run.attachments_json ?? '[]');
     if (ids.length) userBlock.append(buildImageThumbs(ids));
@@ -766,6 +801,7 @@ function renderHistory() {
   history.replaceChildren(...(turns.length ? turns : [renderEmptyState()]));
   history.scrollTop = follow ? history.scrollHeight : scrollPos;
   restoreFocusState(history, focusState);
+  updateScrollBottomBtn();
 }
 
 /* ---------- Optional Browser Desktop Notifications ---------- */
