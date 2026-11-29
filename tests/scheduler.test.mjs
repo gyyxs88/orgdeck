@@ -216,3 +216,50 @@ test('HTTP and filtered SSE cover creation, sending, replay, stop and settings',
   assert.equal((await api(path, 'DELETE'))[0], 204);
   assert.equal((await api('/runs/' + second.id + '/events'))[0], 404);
 });
+
+test('mid-turn usage events update run and agent token totals live without persisting to events table', async t => {
+  let emitLive;
+  let resolveTurn;
+  const liveAdapter = {
+    interactive: true,
+    runTurn(_agent, _prompt, { onEvent }) {
+      emitLive = onEvent;
+      return {
+        done: new Promise(resolve => { resolveTurn = resolve; }),
+        interrupt: () => resolveTurn({ exitCode: 0, interrupted: true }),
+      };
+    },
+    close: async () => {},
+  };
+  const { db, scheduler } = fixture(t, { agy: liveAdapter });
+  const agent = db.listAgents()[0];
+  const published = [];
+  const off = scheduler.subscribe(event => published.push(event));
+  t.after(off);
+
+  const { run } = scheduler.sendTask(agent.id, '长任务');
+  await new Promise(r => setImmediate(r));
+  emitLive({ type: 'session', payload: { sessionId: 'live-sess' } });
+  emitLive({
+    type: 'usage',
+    payload: { usage: { input_tokens: 1200, output_tokens: 300, total_tokens: 1500, context_tokens: 900, context_window: 200000 } },
+  });
+
+  const liveRun = db.getRun(run.id);
+  assert.deepEqual([liveRun.status, liveRun.input_tokens, liveRun.output_tokens, liveRun.total_tokens], ['running', 1200, 300, 1500]);
+  const liveAgent = db.listAgents().find(a => a.id === agent.id);
+  assert.deepEqual([liveAgent.total_tokens, liveAgent.session_input_tokens, liveAgent.session_context_window], [1500, 900, 200000]);
+  const usageEvent = published.find(e => e.type === 'usage');
+  assert.deepEqual(usageEvent.payload, {
+    input_tokens: 1200, output_tokens: 300, total_tokens: 1500,
+    session_input_tokens: 900, session_context_window: 200000,
+    agent_input_tokens: 1200, agent_output_tokens: 300, agent_total_tokens: 1500,
+  });
+  assert.equal(db.listEvents(run.id).some(e => e.type === 'usage'), false);
+
+  const finished = new Promise(resolve => scheduler.onRunFinished(resolve));
+  resolveTurn({ exitCode: 0, final: { text: '完成', usage: { input_tokens: 1800, output_tokens: 500, total_tokens: 2300, context_tokens: 1100, context_window: 200000 } } });
+  await finished;
+  assert.equal(db.getRun(run.id).total_tokens, 2300);
+  assert.equal(db.listAgents().find(a => a.id === agent.id).total_tokens, 2300);
+});

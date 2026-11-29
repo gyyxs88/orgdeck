@@ -512,7 +512,7 @@ export function createHubServer({
       if (args.includeEvents !== undefined && typeof args.includeEvents !== 'boolean') invalid('includeEvents');
       return { run: targetRun, ...(args.includeEvents ? { events: runEvents(targetRun.id) } : {}) };
     }
-    if (!['send_task', 'read_agent', 'stop_agent', 'update_agent', 'delete_agent', 'handoff_agent'].includes(name)) {
+    if (!['send_task', 'read_agent', 'stop_agent', 'steer_agent', 'update_agent', 'delete_agent', 'handoff_agent'].includes(name)) {
       throw new HubError(404, 'NOT_FOUND', '管理工具不存在');
     }
     if (typeof args.agentId !== 'string' || !args.agentId.trim()) invalid('agentId');
@@ -537,6 +537,11 @@ export function createHubServer({
     if (name === 'stop_agent') {
       const stopped = await scheduler.stopAgent(target.id);
       return { runId: stopped.id, status: stopped.status };
+    }
+    if (name === 'steer_agent') {
+      if (typeof args.prompt !== 'string' || !args.prompt.trim()) invalid('prompt');
+      const steered = await scheduler.steerAgent(target.id, args.prompt.trim());
+      return { ...steered, agentId: target.id };
     }
     if (name === 'delete_agent') {
       await deleteAgent(target.id);

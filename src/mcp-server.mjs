@@ -46,6 +46,9 @@ const tools = [
     agentId: string, recentRuns: { type: 'integer', minimum: 0, maximum: 20, default: 5 },
   }, ['agentId']),
   tool('stop_agent', '强停目标角色正在运行的轮次。', { agentId: string }, ['agentId']),
+  tool('steer_agent', '向正在运行的下属中途插话纠偏（无需等当前轮结束）。目前仅下属使用 Codex 引擎时支持；非 Codex 引擎会返回 STEER_UNSUPPORTED，此时请改用 send_task(queue: true) 排队或 stop_agent 强停重派。', {
+    agentId: string, prompt: string,
+  }, ['agentId', 'prompt']),
   tool('update_agent', '修改目标角色配置。auto_report_to 为 null 时关闭自动汇报；总经理也可仅修改自身的 system_prompt。', {
     agentId: string, ...configFields, engine: { enum: engines }, parent_agent_id: nullableString,
     archived: boolean, resetSession: boolean,
@@ -77,7 +80,7 @@ const tools = [
 ];
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const instructions = '总经理负责派发、验收与决定后续安排，项目主管负责所辖项目与下属团队（可按需下设子项目主管或员工）。派发任务给下属后立即结束本轮待命，禁止轮询等待，下属完成后平台会自动回调通知你。' +
-  '派活前可查看下属 session_input_tokens 与 session_turns，切无关新项目用 sessionMode: "fresh"，同项目进入下一阶段或上下文偏满时用 sessionMode: "handoff"，临时独立查询用 "ephemeral"。' +
+  '派活前可查看下属 session_input_tokens 与 session_turns，切无关新项目用 sessionMode: "fresh"，同项目进入下一阶段或上下文偏满时用 sessionMode: "handoff"，临时独立查询用 "ephemeral"；下属为 Codex 且正在运行中需临时补充/纠偏时可用 steer_agent 中途插话。' +
   '收到逐级审批（独立临时会话）时，常规安全操作可直接拍板，需要核对项目前因后果时再按提示里的 runId/agentId 调用 read_run 或 read_agent 按需查阅。' +
   '收到逐级审批任务时，能自行决断的直接调用 decide_approval 放行或驳回；涉及高风险或拿不准的，附清晰建议调用 escalate_approval 升级给上级，处理完立即结束本轮。';
 const respond = (id, payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\n');

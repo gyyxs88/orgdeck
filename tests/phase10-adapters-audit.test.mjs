@@ -363,18 +363,44 @@ test('OpenCode injects its MCP config despite invalid inherited JSON', async t =
   assert.equal(env.OPENCODE_CONFIG_CONTENT, '{invalid');
 });
 
-test('OpenCode adds token counts for all tool steps and emits one final result', () => {
+test('OpenCode adds token counts for all tool steps, emits live usage, and emits one final result', () => {
   const parse = new OpenCodeAdapter().createParser();
   assert.deepEqual(parse({ type: 'step_finish', part: {
     reason: 'tool-calls', tokens: { input: 9, output: 3, total: 20 },
-  } }), []);
+  } }), [{ type: 'usage', payload: { usage: { input: 9, output: 3, total: 20 } } }]);
   assert.deepEqual(parse({ type: 'step_finish', part: {
     reason: 'tool-calls', tokens: { input: 5, output: 3, total: 13 },
-  } }), []);
+  } }), [{ type: 'usage', payload: { usage: { input: 14, output: 6, total: 33 } } }]);
   parse({ type: 'text', part: { text: 'Done', id: 'message' } });
   assert.deepEqual(parse({ type: 'step_finish', part: {
     reason: 'stop', tokens: { input: 2, output: 4, total: 7, reasoning: 1 },
   } }), [{ type: 'final', payload: { text: 'Done', usage: { input: 16, output: 10, total: 40, reasoning: 1 } } }]);
+});
+
+test('Claude emits cumulative mid-turn usage once per assistant message id', () => {
+  const parse = new ClaudeAdapter().createParser();
+  const step1 = parse({
+    type: 'assistant',
+    message: { id: 'm1', content: [{ type: 'text', text: 'step 1' }], usage: { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 20 } },
+  });
+  assert.deepEqual(step1.find(e => e.type === 'usage'), {
+    type: 'usage',
+    payload: { usage: { input_tokens: 150, output_tokens: 20, total_tokens: 170, context_tokens: 150 } },
+  });
+  // Duplicate frame for same message id does not double count.
+  const dup = parse({
+    type: 'assistant',
+    message: { id: 'm1', content: [], usage: { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 20 } },
+  });
+  assert.equal(dup.some(e => e.type === 'usage'), false);
+  const step2 = parse({
+    type: 'assistant',
+    message: { id: 'm2', content: [], usage: { input_tokens: 200, output_tokens: 30 } },
+  });
+  assert.deepEqual(step2.find(e => e.type === 'usage'), {
+    type: 'usage',
+    payload: { usage: { input_tokens: 350, output_tokens: 50, total_tokens: 400, context_tokens: 200 } },
+  });
 });
 
 test('OpenCode SSH launches the default transport with env and preserves quoted arguments', async t => {

@@ -269,6 +269,9 @@ export class AgyAcpAdapter {
         }
         if (update.usage) turn.usage = update.usage;
         else if (update.inputTokens != null || update.input_tokens != null) turn.usage = update;
+        if (turn.usage || turn.contextUsage) {
+          turn.onEvent?.({ type: 'usage', payload: { usage: { ...turn.usage, ...turn.contextUsage } } });
+        }
         break;
     }
   }

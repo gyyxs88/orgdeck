@@ -70,6 +70,9 @@ export class ClaudeAdapter {
   createParser() {
     let sessionId;
     let lastError;
+    const seenUsageIds = new Set();
+    let totalInput = 0;
+    let totalOutput = 0;
     return event => {
       if (!event) return [];
       const output = [];
@@ -81,6 +84,30 @@ export class ClaudeAdapter {
       if (event.type === 'assistant' && (event.is_api_error_message || event.error)) {
         lastError = content.find(block => block.type === 'text')?.text ?? event.error ?? event.api_error;
       } else if ((event.type === 'assistant' || event.type === 'user') && !event.parent_tool_use_id) {
+        const msgUsage = event.type === 'assistant' ? event.message?.usage : null;
+        if (msgUsage && typeof msgUsage === 'object' && (!event.message?.id || !seenUsageIds.has(event.message.id))) {
+          if (event.message?.id) seenUsageIds.add(event.message.id);
+          const inp = Number.isFinite(msgUsage.input_tokens) ? msgUsage.input_tokens : 0;
+          const out = Number.isFinite(msgUsage.output_tokens) ? msgUsage.output_tokens : 0;
+          const cacheRead = Number.isFinite(msgUsage.cache_read_input_tokens) ? msgUsage.cache_read_input_tokens : 0;
+          const cacheCreate = Number.isFinite(msgUsage.cache_creation_input_tokens) ? msgUsage.cache_creation_input_tokens : 0;
+          const stepInput = inp + cacheRead + cacheCreate;
+          if (stepInput > 0 || out > 0) {
+            totalInput += stepInput;
+            totalOutput += out;
+            output.push({
+              type: 'usage',
+              payload: {
+                usage: {
+                  input_tokens: totalInput,
+                  output_tokens: totalOutput,
+                  total_tokens: totalInput + totalOutput,
+                  context_tokens: stepInput,
+                },
+              },
+            });
+          }
+        }
         const textCount = event.type === 'assistant' ? content.filter(block => block.type === 'text').length : 0;
         for (const [index, block] of content.entries()) {
           if (event.type === 'assistant' && block.type === 'text') {

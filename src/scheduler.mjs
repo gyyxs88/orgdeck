@@ -478,6 +478,41 @@ export class AgentScheduler {
     this.#publish(this.db.appendEvent(active.run, ++active.seq, type, payload));
   }
 
+  #recordUsage(agent, active, rawUsage) {
+    if (active.abandoned || !rawUsage) return;
+    const usage = normalizeUsage(rawUsage);
+    const context = extractContextUsage(rawUsage);
+    const runPatch = {};
+    if (usage.input_tokens != null) runPatch.input_tokens = usage.input_tokens;
+    if (usage.output_tokens != null) runPatch.output_tokens = usage.output_tokens;
+    if (usage.total_tokens != null) runPatch.total_tokens = usage.total_tokens;
+    const agentPatch = {};
+    if (active.run.session_mode !== 'ephemeral' && active.run.source !== 'handoff' && active.run.source !== 'approval') {
+      if (context.context_tokens != null) agentPatch.session_input_tokens = context.context_tokens;
+      if (context.context_window != null) agentPatch.session_context_window = context.context_window;
+    }
+    if (!Object.keys(runPatch).length && !Object.keys(agentPatch).length) return;
+    if (Object.keys(runPatch).length) this.db.updateRun(active.run.id, runPatch);
+    if (Object.keys(agentPatch).length) this.db.updateAgent(agent.id, agentPatch);
+    const totals = this.db.getAgentTokenTotals(agent.id);
+    this.#publish({
+      id: 0,
+      run_id: active.run.id,
+      agent_id: agent.id,
+      seq: active.seq,
+      type: 'usage',
+      payload: {
+        ...usage,
+        ...(context.context_tokens != null ? { session_input_tokens: context.context_tokens } : {}),
+        ...(context.context_window != null ? { session_context_window: context.context_window } : {}),
+        agent_input_tokens: totals.input_tokens,
+        agent_output_tokens: totals.output_tokens,
+        agent_total_tokens: totals.total_tokens,
+      },
+      created_at: new Date().toISOString(),
+    });
+  }
+
   #fromAgentId(run) {
     return run.parent_run_id ? this.db.getRun(run.parent_run_id)?.agent_id ?? null : null;
   }
@@ -593,6 +628,10 @@ export class AgentScheduler {
                 type, payload, created_at: new Date().toISOString() });
               return;
             }
+            if (type === 'usage') {
+              this.#recordUsage(agent, active, payload?.usage ?? payload);
+              return;
+            }
             if (type === 'session') sessionId = payload.sessionId;
             if (['text', 'thought', 'tool_call', 'tool_result'].includes(type)) active.hasModelActivity = true;
             this.#record(active, type, payload);
@@ -617,6 +656,10 @@ export class AgentScheduler {
             for await (const { line, value } of readNdjson(child.stdout)) {
               logWrite(line);
               for (const { type, payload } of parse(value)) {
+                if (type === 'usage') {
+                  this.#recordUsage(agent, active, payload?.usage ?? payload);
+                  continue;
+                }
                 if (type === 'session') sessionId = payload.sessionId;
                 if (type === 'error') {
                   lastDiagnostic = payload.message || lastDiagnostic;
@@ -662,7 +705,8 @@ export class AgentScheduler {
     const agentStatus = status === 'failed' ? 'error' : 'idle';
     const errorMessage = status === 'failed' ? failure : null;
     const written = [];
-    const usage = status === 'completed' ? normalizeUsage(final?.usage) : {};
+    const rawUsage = status === 'completed' && final?.usage ? normalizeUsage(final.usage) : {};
+    const usage = Object.fromEntries(Object.entries(rawUsage).filter(([, value]) => value != null));
     const contextUsage = status === 'completed' ? extractContextUsage(final?.usage) : {};
     const saveSession = status === 'completed' || (status === 'stopped' && active.hasModelActivity);
     const finishedAt = new Date().toISOString();

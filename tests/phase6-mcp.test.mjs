@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { createEngineOptions } from '../src/engine-options.mjs';
 import { testHub, until } from './fixtures/hub.mjs';
@@ -372,4 +374,67 @@ test('GM can update only its own system_prompt while other self fields and manag
   await gmMcp.expectError('update_agent', { agentId: gm.id, system_prompt: 'ok', name: '改名' }, 403, 'FORBIDDEN');
   await gmMcp.expectError('update_agent', { agentId: otherGm.id, system_prompt: '越权' }, 403, 'FORBIDDEN');
   await managerMcp.expectError('update_agent', { agentId: manager.id, system_prompt: '主管自改' }, 403, 'FORBIDDEN');
+});
+
+test('MCP steer_agent lets superiors steer running interactive subordinates and enforces permissions', async t => {
+  const steeredCalls = [];
+  const activeHandles = new Map();
+  const interactiveCodex = {
+    interactive: true,
+    runTurn(targetAgent, prompt, { onEvent }) {
+      const done = Promise.withResolvers();
+      onEvent?.({ type: 'session', payload: { sessionId: 'codex-live-' + targetAgent.id } });
+      onEvent?.({ type: 'steer_ready', payload: { turnId: 'turn-1' } });
+      activeHandles.set(targetAgent.id, { done, onEvent });
+      return {
+        done: done.promise,
+        canSteer: () => true,
+        steer: async text => { steeredCalls.push({ agentId: targetAgent.id, text }); },
+        interrupt: () => { done.resolve({ exitCode: 0, interrupted: true }); },
+      };
+    },
+    close: async () => {},
+  };
+  let fallbackAdapter;
+  const hub = await testHub(t, {
+    getAdapter: engine => (engine === 'codex' ? interactiveCodex : fallbackAdapter),
+  });
+  fallbackAdapter = {
+    start(targetAgent, prompt, { hubContext: context, attachments }) {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      hub.turns.set(targetAgent.id, { child, prompt, context, attachments, sessionId: targetAgent.session_id ?? 'session-' + targetAgent.id });
+      return child;
+    },
+    createParser: () => value => value ? [value] : [],
+  };
+  const [gm] = hub.db.listAgents();
+  const manager = agent(hub, { name: '主管', role: 'manager', parent_agent_id: gm.id });
+  const worker = agent(hub, { name: 'Codex员工', role: 'worker', engine: 'codex', parent_agent_id: manager.id });
+  const nonSteerWorker = agent(hub, { name: 'OpenCode员工', role: 'worker', engine: 'opencode', parent_agent_id: manager.id });
+  const outsider = agent(hub, { name: '外部员工', role: 'worker', engine: 'codex', parent_agent_id: gm.id });
+  const gmMcp = await connect(t, hub, gm);
+  const managerMcp = await connect(t, hub, manager);
+
+  await managerMcp.expectError('steer_agent', { agentId: worker.id, prompt: '未运行时插话' }, 409, 'NOT_RUNNING');
+  await managerMcp.expectError('steer_agent', { agentId: outsider.id, prompt: '越权插话' }, 403, 'FORBIDDEN');
+  await managerMcp.expectError('steer_agent', { agentId: gm.id, prompt: '插话上级' }, 403, 'FORBIDDEN');
+  await managerMcp.expectError('steer_agent', { agentId: worker.id, prompt: '   ' }, 400, 'INVALID_INPUT');
+
+  const workerRun = hub.scheduler.sendTask(worker.id, '长任务').run;
+  await until(() => activeHandles.has(worker.id));
+  const ok = await managerMcp.call('steer_agent', { agentId: worker.id, prompt: '先只读核对再写文件' });
+  assert.deepEqual(ok, { ok: true, runId: workerRun.id, agentId: worker.id });
+  assert.deepEqual(steeredCalls, [{ agentId: worker.id, text: '先只读核对再写文件' }]);
+  assert.ok(hub.db.listEvents(workerRun.id).some(e => e.type === 'steer' && JSON.parse(e.payload_json).text === '先只读核对再写文件'));
+
+  const gmOk = await gmMcp.call('steer_agent', { agentId: worker.id, prompt: '总经理补充要求' });
+  assert.deepEqual(gmOk, { ok: true, runId: workerRun.id, agentId: worker.id });
+  activeHandles.get(worker.id).done.resolve({ exitCode: 0, final: { text: '完成' } });
+  await until(() => hub.db.getRun(workerRun.id).status === 'completed');
+
+  await turn(hub, nonSteerWorker);
+  await managerMcp.expectError('steer_agent', { agentId: nonSteerWorker.id, prompt: '不支持插话' }, 400, 'STEER_UNSUPPORTED');
+  hub.finish(nonSteerWorker.id);
 });

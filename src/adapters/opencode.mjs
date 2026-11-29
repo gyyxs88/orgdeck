@@ -67,9 +67,18 @@ export class OpenCodeAdapter {
           const count = part.tokens?.[key];
           if (Number.isFinite(count)) tokenTotals[key] = (tokenTotals[key] ?? 0) + count;
         }
+        const cacheRead = Number.isFinite(part.tokens?.cache?.read) ? part.tokens.cache.read : 0;
+        const cacheWrite = Number.isFinite(part.tokens?.cache?.write) ? part.tokens.cache.write : 0;
+        const hasCache = part.tokens?.cache && (cacheRead > 0 || cacheWrite > 0);
+        const stepContext = hasCache && Number.isFinite(part.tokens?.input)
+          ? part.tokens.input + cacheRead + cacheWrite : null;
+        const usage = part.tokens || Object.keys(tokenTotals).length
+          ? { ...part.tokens, ...tokenTotals, ...(stepContext != null ? { context_tokens: stepContext } : {}) }
+          : undefined;
         if (part.reason !== 'tool-calls') {
-          const usage = part.tokens || Object.keys(tokenTotals).length ? { ...part.tokens, ...tokenTotals } : undefined;
           output.push({ type: 'final', payload: { text: finalText.join('\n'), usage } });
+        } else if (usage) {
+          output.push({ type: 'usage', payload: { usage } });
         }
       }
       return output;

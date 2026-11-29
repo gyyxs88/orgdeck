@@ -378,6 +378,16 @@ export class CodexAppServerAdapter extends CodexAdapter {
     });
   }
 
+  #buildTurnUsage(turn) {
+    const baseUsage = turn.endTotalUsage ? tokenDelta(turn.endTotalUsage, turn.startTotalUsage) : turn.usage;
+    if (!baseUsage && turn.contextTokens == null && turn.contextWindow == null) return undefined;
+    return {
+      ...baseUsage,
+      ...(turn.contextTokens != null ? { context_tokens: turn.contextTokens } : {}),
+      ...(turn.contextWindow != null ? { context_window: turn.contextWindow } : {}),
+    };
+  }
+
   #setTurnId(turn, id) {
     if (!id || turn.id != null) return;
     turn.id = id;
@@ -441,21 +451,15 @@ export class CodexAppServerAdapter extends CodexAdapter {
           }
           turn.usage = counts;
         }
+        const liveUsage = this.#buildTurnUsage(turn);
+        if (liveUsage) emit('usage', { usage: liveUsage });
         break;
       }
       case 'turn/completed': {
         const status = params.turn.status;
         if (status === 'completed') {
           const text = [...turn.textByItem.values()].filter(value => value?.trim()).join('\n\n');
-          const baseUsage = turn.endTotalUsage ? tokenDelta(turn.endTotalUsage, turn.startTotalUsage) : turn.usage;
-          const usage = baseUsage || turn.contextTokens != null || turn.contextWindow != null
-            ? {
-                ...baseUsage,
-                ...(turn.contextTokens != null ? { context_tokens: turn.contextTokens } : {}),
-                ...(turn.contextWindow != null ? { context_window: turn.contextWindow } : {}),
-              }
-            : undefined;
-          this.#finishTurn(turn, { exitCode: 0, final: { text, usage } });
+          this.#finishTurn(turn, { exitCode: 0, final: { text, usage: this.#buildTurnUsage(turn) } });
         } else if (status === 'interrupted') {
           this.#finishTurn(turn, { exitCode: 0, interrupted: true });
         } else {

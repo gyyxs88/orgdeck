@@ -114,6 +114,30 @@ export class FlowCanvas {
     }
   }
 
+  updateTokens(agentId, { total_tokens, input_tokens, output_tokens } = {}) {
+    const agent = this.agents.find(a => a.id === agentId);
+    if (agent) {
+      if (Number.isFinite(total_tokens)) agent.total_tokens = total_tokens;
+      if (Number.isFinite(input_tokens)) agent.input_tokens = input_tokens;
+      if (Number.isFinite(output_tokens)) agent.output_tokens = output_tokens;
+    }
+    const total = Number.isFinite(total_tokens) ? total_tokens : agent?.total_tokens ?? 0;
+    if (total <= 0) return;
+    const card = this.nodeEls.get(agentId);
+    if (!card) return;
+    const subRight = card.querySelector('.node-sub-right');
+    if (!subRight) return;
+    let tok = subRight.querySelector('.node-tokens');
+    if (!tok) {
+      tok = el('span', 'node-tokens', '');
+      subRight.prepend(tok);
+    }
+    tok.textContent = formatTokens(total) + ' tok';
+    const inp = Number.isFinite(input_tokens) ? input_tokens : agent?.input_tokens ?? 0;
+    const out = Number.isFinite(output_tokens) ? output_tokens : agent?.output_tokens ?? 0;
+    tok.title = `累计 Token：${total.toLocaleString()}（输入 ${inp.toLocaleString()} / 输出 ${out.toLocaleString()}）`;
+  }
+
   tickTimers() {
     for (const card of this.nodeEls.values()) {
       const timerEl = card.querySelector('.node-timer[data-started-at]');

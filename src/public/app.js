@@ -993,6 +993,33 @@ stream.onmessage = ({ data }) => {
     const target = allAgents.find(a => a.id === event.agent_id);
     if (target) target.can_steer = true;
     if (event.agent_id === activeChatId && $('chat-dialog').open) renderChatHeader(false);
+    return;
+  } else if (event.type === 'usage') {
+    const target = allAgents.find(a => a.id === event.agent_id);
+    if (target) {
+      if (Number.isFinite(payload.agent_total_tokens)) target.total_tokens = payload.agent_total_tokens;
+      if (Number.isFinite(payload.agent_input_tokens)) target.input_tokens = payload.agent_input_tokens;
+      if (Number.isFinite(payload.agent_output_tokens)) target.output_tokens = payload.agent_output_tokens;
+      if (Number.isFinite(payload.session_input_tokens)) target.session_input_tokens = payload.session_input_tokens;
+      if (Number.isFinite(payload.session_context_window)) target.session_context_window = payload.session_context_window;
+      canvas.updateTokens(event.agent_id, {
+        total_tokens: target.total_tokens,
+        input_tokens: target.input_tokens,
+        output_tokens: target.output_tokens,
+      });
+      renderOverview();
+    }
+    if (event.agent_id === activeChatId && $('chat-dialog').open) {
+      const activeRun = runs.get(event.run_id);
+      if (activeRun) {
+        if (Number.isFinite(payload.input_tokens)) activeRun.input_tokens = payload.input_tokens;
+        if (Number.isFinite(payload.output_tokens)) activeRun.output_tokens = payload.output_tokens;
+        if (Number.isFinite(payload.total_tokens)) activeRun.total_tokens = payload.total_tokens;
+      }
+      renderChatHeader(false);
+      scheduleHistory();
+    }
+    return;
   } else if (event.type === 'steer') {
     canvas.setLiveNote(event.agent_id, '收到插话纠偏，调整执行中…');
   }

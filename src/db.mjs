@@ -214,6 +214,15 @@ export class HubDatabase {
 
   getAgent(id) { return this.sqlite.prepare('SELECT * FROM agents WHERE id = ?').get(id); }
 
+  getAgentTokenTotals(agentId) {
+    return this.sqlite.prepare(`
+      SELECT coalesce(sum(input_tokens), 0) AS input_tokens,
+        coalesce(sum(output_tokens), 0) AS output_tokens,
+        coalesce(sum(total_tokens), 0) AS total_tokens
+      FROM runs WHERE agent_id = ?
+    `).get(agentId);
+  }
+
   listAgents(includeArchived = false) {
     return this.sqlite.prepare(`
       SELECT agents.*,
