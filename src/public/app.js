@@ -1,5 +1,6 @@
 import { FlowCanvas, formatElapsed, formatTokens } from './canvas.js';
 import { renderMarkdown } from './markdown.js';
+import { buildTraceItems, formatToolInput, formatToolOutput, isCommandTool, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
 
 const $ = id => document.getElementById(id);
 const fields = ['model', 'effort', 'service_tier', 'permission_mode'];
@@ -46,6 +47,7 @@ let savingAgent = false;
 let savingSchedule = false;
 const retryingRuns = new Map();
 const expandedApprovals = new Set();
+const liveRunProgress = new Map();
 
 function generateId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
@@ -551,12 +553,6 @@ function openLightbox(url) {
   $('lightbox-dialog').showModal();
 }
 
-function formatTrace(payload) {
-  if (payload.text) return payload.text;
-  if (payload.tokens) return payload.tokens + ' tokens';
-  return JSON.stringify(payload, null, 2);
-}
-
 function renderEmptyState() {
   const wrap = el('div', 'empty-state');
   const iconWrap = el('div', 'empty-icon');
@@ -631,23 +627,25 @@ function renderHistory() {
   const focusState = captureFocusState(history);
   const openKeys = new Set([...history.querySelectorAll('details.trace-item[open]')].map(d => d.dataset.key));
   const prevTraceGroups = new Map(
-    [...history.querySelectorAll('details.trace-group')].map(d => [d.dataset.key, { open: d.open, wasActive: d.dataset.active === '1' }])
+    [...history.querySelectorAll('details.trace-group')].map(d => {
+      const list = d.querySelector(':scope > .trace-list');
+      const scrollTop = list ? list.scrollTop : 0;
+      const atBottom = !list || (list.scrollHeight - list.scrollTop - list.clientHeight < 36);
+      return [d.dataset.key, { open: d.open, wasActive: d.dataset.active === '1', scrollTop, atBottom }];
+    })
   );
   const follow = history.scrollHeight - history.scrollTop - history.clientHeight < 64;
   const scrollPos = history.scrollTop;
   const turns = [];
+  const traceListsToRestore = [];
 
   for (const run of runs.values()) {
     const records = [...(events.get(run.id)?.values() ?? [])].sort((a, b) => a.seq - b.seq);
     const status = records.filter(e => e.type === 'status').at(-1)?.payload.status ?? run.status;
     const final = records.find(e => e.type === 'final')?.payload.text ?? run.final_text;
     const parts = new Map();
-    const traceNodes = [];
-    const thoughtBlocks = new Map();
     const steerNodes = [];
     const failures = new Set();
-    let toolCallCount = 0;
-    let thoughtCount = 0;
 
     for (const event of records) {
       const payload = event.payload;
@@ -666,43 +664,46 @@ function renderHistory() {
           bubble.append(buildImageThumbs(payload.attachments));
         }
         steerNodes.push(bubble);
-      } else if (event.type === 'thought' && payload.itemId && payload.delta) {
-        let block = thoughtBlocks.get(payload.itemId);
-        if (!block) {
-          thoughtCount++;
-          const detail = el('details', 'trace-item');
-          detail.dataset.key = 'thought:' + payload.itemId;
-          detail.dataset.kind = 'thought';
-          detail.open = openKeys.has(detail.dataset.key);
-          const summary = el('summary');
-          summary.append(el('span', 'trace-tag', '思考'), el('span', 'trace-name', '实时推理过程'));
-          const pre = el('pre', '', '');
-          detail.append(summary, pre);
-          block = { detail, pre };
-          thoughtBlocks.set(payload.itemId, block);
-          traceNodes.push(detail);
-        }
-        block.pre.textContent += payload.text ?? '';
-      } else if (event.type === 'thought' || event.type === 'tool_call' || event.type === 'tool_result') {
-        if (event.type === 'tool_call') toolCallCount++;
-        else if (event.type === 'thought') thoughtCount++;
-        const label = event.type === 'thought' ? '思考' : event.type === 'tool_call' ? '工具调用' : '工具结果';
-        const name = payload.tool_name ?? payload.tool_name_or_id ?? payload.command ?? payload.type ?? '';
-        const detail = el('details', 'trace-item');
-        detail.dataset.key = String(event.id);
-        detail.dataset.kind = event.type;
-        detail.open = openKeys.has(detail.dataset.key);
-
-        const summary = el('summary');
-        summary.append(el('span', 'trace-tag', label));
-        if (name) summary.append(el('span', 'trace-name', String(name).slice(0, 90)));
-        else if (payload.tokens) summary.append(el('span', 'trace-name', payload.tokens + ' tokens'));
-        detail.append(summary, el('pre', '', formatTrace(payload)));
-        traceNodes.push(detail);
       } else if (event.type === 'error' && payload.message) {
         failures.add(payload.message);
       }
     }
+
+    const { items: traceItems, toolCallCount, thoughtCount, latestStep } = buildTraceItems(records);
+    const traceNodes = traceItems.map(item => {
+      const detail = el('details', 'trace-item');
+      detail.dataset.key = item.key;
+      detail.dataset.kind = item.kind;
+      detail.open = openKeys.has(item.key);
+      const summary = el('summary');
+      if (item.kind === 'thought') {
+        summary.append(el('span', 'trace-tag', '思考'), el('span', 'trace-name', item.title || '推理思考'));
+        detail.append(summary, el('pre', '', item.text ?? ''));
+      } else {
+        const st = summarizeToolStatus(item.call, item.result);
+        detail.dataset.status = st.status;
+        const kindLabel = isCommandTool(item.call ?? item.result) ? '命令' : '工具';
+        const title = summarizeToolTitle(item.call, item.result, 88);
+        summary.append(
+          el('span', 'trace-tag', kindLabel),
+          el('span', 'trace-name', title),
+          el('span', 'trace-meta', st.label)
+        );
+        const body = el('div', 'trace-body');
+        if (item.call) {
+          body.append(
+            el('div', 'trace-section-label', kindLabel === '命令' ? '执行命令' : '调用参数'),
+            el('pre', '', formatToolInput(item.call, item.result))
+          );
+        }
+        body.append(
+          el('div', 'trace-section-label', '执行结果'),
+          el('pre', '', item.result ? formatToolOutput(item.result) : '等待返回结果…')
+        );
+        detail.append(summary, body);
+      }
+      return detail;
+    });
 
     const article = el('article', 'turn');
     const userBlock = el('div', 'turn-user-block');
@@ -756,11 +757,16 @@ function renderHistory() {
         el('span', 'trace-group-badge', isTraceActive ? '执行中' : '执行过程'),
         el('span', 'trace-group-summary', stats.join(' · '))
       );
-      if (!isTraceActive) summary.append(el('span', 'trace-group-hint', '点击展开'));
+      if (isTraceActive && latestStep) {
+        summary.append(el('span', 'trace-group-latest', '当前：' + latestStep));
+      } else if (!isTraceActive) {
+        summary.append(el('span', 'trace-group-hint', '点击展开'));
+      }
       const traceList = el('div', 'trace-list');
       traceList.append(...traceNodes);
       group.append(summary, traceList);
       assistantBlock.append(group);
+      traceListsToRestore.push({ list: traceList, prevGroup, isTraceActive });
     }
 
     const textParts = [...parts.values()].filter(s => s && s.trim());
@@ -775,9 +781,14 @@ function renderHistory() {
       const typing = el('div', 'typing-indicator');
       const dots = el('span', 'typing-dots');
       dots.append(el('i'), el('i'), el('i'));
-      typing.append(dots, el('span', '', runInteractions.length
+      const statusText = runInteractions.length
         ? '已暂停，等待你的确认或回复…'
-        : (status === 'queued' ? '排队等待执行…' : '正在处理中…')));
+        : (status === 'queued'
+            ? '排队等待执行…'
+            : (latestStep
+                ? (toolCallCount > 0 ? `正在处理中 · 第 ${toolCallCount} 步：${latestStep}` : `正在处理中 · ${latestStep}`)
+                : '正在处理中…'));
+      typing.append(dots, el('span', '', statusText));
       assistantBlock.append(typing);
     }
 
@@ -823,6 +834,10 @@ function renderHistory() {
   }
 
   history.replaceChildren(...(turns.length ? turns : [renderEmptyState()]));
+  for (const { list, prevGroup, isTraceActive } of traceListsToRestore) {
+    if (isTraceActive && (!prevGroup || prevGroup.atBottom)) list.scrollTop = list.scrollHeight;
+    else if (prevGroup) list.scrollTop = prevGroup.scrollTop;
+  }
   history.scrollTop = follow ? history.scrollHeight : scrollPos;
   restoreFocusState(history, focusState);
   updateScrollBottomBtn();
@@ -960,15 +975,37 @@ stream.onmessage = ({ data }) => {
   }
 
   // Update live node activity indicator on the canvas
+  const ensureProgress = () => {
+    let prog = liveRunProgress.get(event.agent_id);
+    if (!prog || (event.run_id && prog.runId !== event.run_id)) {
+      prog = { runId: event.run_id, stepCount: 0, textByItem: new Map() };
+      liveRunProgress.set(event.agent_id, prog);
+    }
+    return prog;
+  };
   if (event.type === 'tool_call') {
-    const tool = payload.tool_name ?? payload.tool_name_or_id ?? payload.type ?? '工具';
-    canvas.setLiveNote(event.agent_id, '调用 ' + tool + '…');
+    const prog = ensureProgress();
+    prog.stepCount++;
+    const prefix = isCommandTool(payload) ? '命令' : '工具';
+    const title = summarizeToolTitle(payload, null, 34);
+    canvas.setLiveNote(event.agent_id, `#${prog.stepCount} ${prefix}: ${title}`);
   } else if (event.type === 'thought') {
-    canvas.setLiveNote(event.agent_id, '深度思考中…');
+    const prog = ensureProgress();
+    canvas.setLiveNote(event.agent_id, prog.stepCount ? `#${prog.stepCount} 深度思考中…` : '深度思考中…');
   } else if (event.type === 'text') {
-    canvas.setLiveNote(event.agent_id, '正在输出回复…');
+    const prog = ensureProgress();
+    const key = payload.itemId ?? 'delta';
+    const prev = prog.textByItem.get(key) ?? '';
+    const full = payload.delta ? prev + (payload.text ?? '') : (payload.text ?? '');
+    prog.textByItem.set(key, full);
+    const lines = full.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const snippet = lines.at(-1) ?? '';
+    canvas.setLiveNote(event.agent_id, snippet
+      ? '💬 ' + (snippet.length > 34 ? snippet.slice(0, 33) + '…' : snippet)
+      : '正在输出回复…');
   } else if (event.type === 'status') {
     if (payload.status === 'running' || payload.status === 'queued') {
+      ensureProgress();
       const target = allAgents.find(a => a.id === event.agent_id);
       const fromId = payload.fromAgentId || (payload.source === 'gm' ? allAgents.find(a => a.role === 'gm')?.id : target?.parent_agent_id);
       if (fromId && fromId !== event.agent_id && ['gm', 'manager', 'callback'].includes(payload.source)) {
@@ -977,6 +1014,7 @@ stream.onmessage = ({ data }) => {
       canvas.setLiveNote(event.agent_id, payload.status === 'queued' ? '排队中…' : '正在执行任务…');
     } else if (['completed', 'failed', 'stopped', 'rejected'].includes(payload.status)) {
       if (liveSessionIds.get(event.agent_id)?.runId === event.run_id) liveSessionIds.delete(event.agent_id);
+      if (liveRunProgress.get(event.agent_id)?.runId === event.run_id) liveRunProgress.delete(event.agent_id);
       canvas.setLiveNote(event.agent_id, '');
       if (payload.status === 'completed' || payload.status === 'failed') {
         const agent = allAgents.find(a => a.id === event.agent_id);

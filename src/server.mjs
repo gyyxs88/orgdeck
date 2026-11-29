@@ -28,6 +28,7 @@ const assets = new Map([
   ['/app.js', ['app.js', 'text/javascript']],
   ['/canvas.js', ['canvas.js', 'text/javascript']],
   ['/markdown.js', ['markdown.js', 'text/javascript']],
+  ['/trace-utils.js', ['trace-utils.js', 'text/javascript']],
 ]);
 const choices = {
   role: ['gm', 'manager', 'worker'],
