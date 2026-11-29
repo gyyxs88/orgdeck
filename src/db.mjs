@@ -28,6 +28,8 @@ const runAgentNames = `
   agent.name AS agent_name, agent.role AS agent_role, agent.engine AS agent_engine,
   parent.agent_id AS from_agent_id, sender.name AS from_agent_name
 `;
+const runOrderAsc = `CASE WHEN status = 'queued' AND started_at IS NULL THEN 1 ELSE 0 END, COALESCE(started_at, created_at), created_at, rowid`;
+const runOrderDesc = `CASE WHEN status = 'queued' AND started_at IS NULL THEN 1 ELSE 0 END DESC, COALESCE(started_at, created_at) DESC, created_at DESC, rowid DESC`;
 
 export class HubDatabase {
   constructor(filename) {
@@ -295,15 +297,15 @@ export class HubDatabase {
 
   listRuns(agentId, limit = null) {
     if (limit == null) {
-      return this.sqlite.prepare('SELECT * FROM runs WHERE agent_id = ? ORDER BY created_at, rowid').all(agentId);
+      return this.sqlite.prepare(`SELECT * FROM runs WHERE agent_id = ? ORDER BY ${runOrderAsc}`).all(agentId);
     }
-    return this.sqlite.prepare('SELECT * FROM runs WHERE agent_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+    return this.sqlite.prepare(`SELECT * FROM runs WHERE agent_id = ? ORDER BY ${runOrderDesc} LIMIT ?`)
       .all(agentId, limit).reverse();
   }
 
   recentRuns(agentId, limit) {
     return this.sqlite.prepare(`
-      SELECT * FROM runs WHERE agent_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+      SELECT * FROM runs WHERE agent_id = ? ORDER BY ${runOrderDesc} LIMIT ?
     `).all(agentId, limit);
   }
 

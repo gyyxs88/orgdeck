@@ -95,3 +95,22 @@ test('old ledgers gain chain and attachment columns while preserving runs and ev
   assert.equal(db.getRun(next.id).parent_run_id, old.id);
   assert.equal(db.getRun(next.id).attachments_json, attachments_json);
 });
+
+test('listRuns and recentRuns sort by execution order so prepended handoff runs stay before the task they serve', t => {
+  const db = database(t)();
+  const agent = db.createAgent({ name: '运维主管', role: 'manager', cwd, engine: 'codex' });
+  const taskRun = db.createRun({ agent_id: agent.id, source: 'gm', session_mode: 'handoff', prompt: '盘点备份', status: 'queued' });
+  const handoffRun = db.createRun({ agent_id: agent.id, source: 'handoff', session_mode: 'continue', prompt: '生成交接单', status: 'running', priority: 15 });
+  db.updateRun(handoffRun.id, { started_at: '2026-11-29T08:17:59.373Z' });
+
+  // While handoff is running and task is still queued, handoff must appear first.
+  assert.deepEqual(db.listRuns(agent.id).map(r => r.id), [handoffRun.id, taskRun.id]);
+  assert.deepEqual(db.listRuns(agent.id, 10).map(r => r.id), [handoffRun.id, taskRun.id]);
+
+  // After handoff completes and task starts later, order remains handoff -> task.
+  db.updateRun(handoffRun.id, { status: 'completed', finished_at: '2026-11-29T08:18:23.215Z' });
+  db.updateRun(taskRun.id, { status: 'completed', started_at: '2026-11-29T08:18:23.217Z', finished_at: '2026-11-29T08:34:20.342Z' });
+  assert.deepEqual(db.listRuns(agent.id).map(r => r.id), [handoffRun.id, taskRun.id]);
+  assert.deepEqual(db.listRuns(agent.id, 10).map(r => r.id), [handoffRun.id, taskRun.id]);
+  assert.deepEqual(db.recentRuns(agent.id, 10).map(r => r.id), [taskRun.id, handoffRun.id]);
+});

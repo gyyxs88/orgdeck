@@ -147,7 +147,8 @@ test('lazy token and turn thresholds are applied when user and callback turns ar
 
   const original = await hub.send(manager, '继续旧任务');
   assert.equal(original.status, 'queued');
-  const tokenHandoff = hub.runs(manager).at(-1);
+  const [tokenHandoff, queuedOriginal] = hub.runs(manager).slice(-2);
+  assert.equal(queuedOriginal.id, original.id);
   assert.deepEqual([tokenHandoff.source, tokenHandoff.priority, tokenHandoff.session_mode], ['handoff', 20, 'continue']);
   assert.equal((await hub.waitFor(tokenHandoff)).agent.session_id, 'fresh-session');
   await hub.finish(tokenHandoff, { text: '由输入水位触发的交接单' });
@@ -159,7 +160,8 @@ test('lazy token and turn thresholds are applied when user and callback turns ar
   await hub.finish(workerRun);
   const callback = hub.db.findRunByKey('callback:' + workerRun.id);
   assert.equal(callback.status, 'queued');
-  const turnHandoff = hub.runs(manager).at(-1);
+  const [turnHandoff, queuedCallback] = hub.runs(manager).slice(-2);
+  assert.equal(queuedCallback.id, callback.id);
   assert.equal(turnHandoff.source, 'handoff');
   assert.equal((await hub.waitFor(turnHandoff)).agent.session_id, 'after-token-handoff');
   await hub.finish(turnHandoff, { text: '由轮数触发的交接单' });
@@ -189,7 +191,8 @@ test('failed, empty and interrupted handoffs preserve the old session and let th
   ];
   for (const [status, result] of outcomes) {
     const original = await hub.send(worker, '等待交接结果');
-    const handoff = hub.runs(worker).at(-1);
+    const [handoff, queuedOriginal] = hub.runs(worker).slice(-2);
+    assert.equal(queuedOriginal.id, original.id);
     assert.equal(handoff.source, 'handoff');
     const before = context(hub.get(worker));
     (await hub.waitFor(handoff)).onEvent({ type: 'text', payload: { text: '交接进行中' } });
@@ -197,7 +200,7 @@ test('failed, empty and interrupted handoffs preserve the old session and let th
     assert.deepEqual(context(hub.get(worker)), before);
     assert.equal(hub.get(worker).handoff_summary, null);
     assert.equal((await hub.waitFor(original)).agent.session_id, 'keep-session');
-    assert.equal(hub.runs(worker).at(-1).id, handoff.id);
+    assert.deepEqual(hub.runs(worker).slice(-2).map(r => r.id), [handoff.id, original.id]);
     assert.equal((await hub.finish(original)).status, 'completed');
   }
   const original = await hub.send(worker, '全局停止时继续排队');
@@ -233,7 +236,8 @@ test('MCP send_task supports all four modes and preserves subordinate configurat
   assert.equal(hub.runs(worker).filter(run => run.source === 'handoff').length, 0);
   const approved = await hub.request('POST', `/runs/${pending.id}/approve`, { reason: '允许派发' });
   assert.deepEqual([approved.status, approved.approval_reason], ['queued', '允许派发']);
-  const handoff = hub.runs(worker).at(-1);
+  const [handoff, queuedPending] = hub.runs(worker).slice(-2);
+  assert.equal(queuedPending.id, pending.id);
   assert.equal(handoff.source, 'handoff');
   assert.equal((await hub.waitFor(handoff)).agent.session_id, 'main-before-modes');
   await hub.finish(handoff, { text: '准备进入下一阶段' });
