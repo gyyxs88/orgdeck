@@ -579,13 +579,15 @@ button, input, select, textarea { font: inherit; color: inherit; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
-.node-tags { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.node-tags { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; overflow: hidden; }
+.node-tags .pill { padding: 1px 6.5px; }
 .node-actions {
   display: flex;
   align-items: center;
   gap: 2px;
+  flex: none;
   opacity: 0.72;
   transition: opacity var(--transition);
 }
@@ -615,6 +617,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   min-width: 0;
 }
 .node-name {
+  flex: 1;
+  min-width: 0;
   font-size: 15px;
   font-weight: 650;
   letter-spacing: -0.01em;
@@ -623,6 +627,26 @@ button, input, select, textarea { font: inherit; color: inherit; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.node-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px solid rgba(251, 113, 133, 0.34);
+  background: var(--rose-soft);
+  color: #fda4af;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex: none;
+  white-space: nowrap;
+  transition: background var(--transition), color var(--transition), border-color var(--transition);
+}
+.node-stop-btn .stop-icon { width: 9px; height: 9px; flex: none; }
+.node-stop-btn:hover:not(:disabled) { background: #e11d48; border-color: #e11d48; color: #fff; }
+.node-stop-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .node-sub {
   display: flex;
@@ -2979,8 +3003,10 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
 :root[data-theme="light"] .node-foot { border-top-color: rgba(15, 23, 42, 0.08); }
 :root[data-theme="light"] .flow-node[data-state="running"] .node-activity { color: #047857; }
 :root[data-theme="light"] .flow-node[data-state="error"] .node-activity { color: #be123c; }
-:root[data-theme="light"] .node-icon-btn.danger-btn { color: #be123c; background: rgba(225, 29, 72, 0.1); }
-:root[data-theme="light"] .node-icon-btn.danger-btn:hover { background: #e11d48; color: #ffffff; }
+:root[data-theme="light"] .node-icon-btn.danger-btn,
+:root[data-theme="light"] .node-stop-btn { color: #be123c; background: rgba(225, 29, 72, 0.1); border-color: rgba(225, 29, 72, 0.28); }
+:root[data-theme="light"] .node-icon-btn.danger-btn:hover,
+:root[data-theme="light"] .node-stop-btn:hover:not(:disabled) { background: #e11d48; border-color: #e11d48; color: #ffffff; }
 :root[data-theme="light"] .node-fold-btn {
   background: rgba(79, 70, 229, 0.1);
   border-color: rgba(79, 70, 229, 0.26);

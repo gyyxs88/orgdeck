@@ -613,14 +613,6 @@ export class FlowCanvas {
     }
 
     const actions = el('div', 'node-actions');
-    if (agent.status === 'running' || agent.status === 'stopping') {
-      const stopBtn = el('button', 'node-icon-btn danger-btn');
-      stopBtn.type = 'button';
-      stopBtn.title = '停止当前运行';
-      stopBtn.innerHTML = '<svg class="icon" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
-      stopBtn.onclick = e => { e.stopPropagation(); this.callbacks.onStopAgent(agent); };
-      actions.append(stopBtn);
-    }
     if (agent.role !== 'worker') {
       const addBtn = el('button', 'node-icon-btn');
       addBtn.type = 'button';
@@ -637,11 +629,21 @@ export class FlowCanvas {
     actions.append(cfgBtn);
     head.append(tags, actions);
 
-    // Body: title + path + model
+    // Body: title + live stop button + path + model
     const titleRow = el('div', 'node-title-row');
     const dot = el('span', 'status-dot');
     dot.dataset.state = agent.status;
     titleRow.append(dot, el('h3', 'node-name', agent.name));
+    if (agent.status === 'running' || agent.status === 'stopping') {
+      const stopBtn = el('button', 'node-stop-btn');
+      stopBtn.type = 'button';
+      stopBtn.disabled = agent.status === 'stopping';
+      stopBtn.title = '停止当前运行';
+      stopBtn.innerHTML = '<svg class="stop-icon" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>';
+      stopBtn.append(document.createTextNode(agent.status === 'stopping' ? '停止中' : '停止'));
+      stopBtn.onclick = e => { e.stopPropagation(); this.callbacks.onStopAgent(agent); };
+      titleRow.append(stopBtn);
+    }
 
     const folder = agent.cwd.split(/[/\\]/).filter(Boolean).at(-1) ?? agent.cwd;
     let dirLabel = folder;
