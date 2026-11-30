@@ -307,7 +307,7 @@ export class CodexAppServerAdapter extends CodexAdapter {
 
   #launch(agent, sessionKey, args, hubContext, signature) {
     const child = spawnPiped(this.command, args, { cwd: agent.cwd, env: hubEnvironment(hubContext, this.env) });
-    const session = { child, signature, threadId: null, pendingRpc: new Map(), activeTurn: null, nextId: 0 };
+    const session = { sessionKey, child, signature, threadId: null, pendingRpc: new Map(), activeTurn: null, nextId: 0 };
     this.sessions.set(sessionKey, session);
     child.on('error', error => { session.spawnError = error; });
     const exited = new Promise(resolve => child.once('close', resolve));
@@ -568,12 +568,34 @@ export class CodexAppServerAdapter extends CodexAdapter {
 
   #shutdown(session, force = false) {
     return session.closing ??= (async () => {
-      clearTimeout(session.idleTimer);
-      for (const id of session.activeTurn?.interactions.keys() ?? []) this.#cancelRequest(session.activeTurn, id);
-      session.child.stdin.end();
-      const needKill = force || !await settlesWithin(session.closed, this.shutdownTimeoutMs);
-      if (needKill && session.child.pid) await killProcessTree(session.child.pid);
-      await session.closed;
+      try {
+        clearTimeout(session.idleTimer);
+        for (const id of session.activeTurn?.interactions.keys() ?? []) this.#cancelRequest(session.activeTurn, id);
+        try { session.child.stdin?.end(); } catch { /* pipe already closed */ }
+        const needKill = force || !await settlesWithin(session.closed, this.shutdownTimeoutMs);
+        if (needKill && session.child.pid) {
+          try { await killProcessTree(session.child.pid); } catch (error) {
+            console.error('[CodexAppServer] killProcessTree failed:', error.message);
+          }
+        }
+        // On Windows, a detached grandchild can keep inherited stdio handles open after the process exits,
+        // preventing child 'close' / EOF from firing. Bound shutdown wait so the agent is never permanently wedged.
+        if (!await settlesWithin(session.closed, Math.max(this.shutdownTimeoutMs * 2, 2000))) {
+          try { session.child.stdout?.destroy(); } catch { /* ignore */ }
+          try { session.child.stderr?.destroy(); } catch { /* ignore */ }
+          try { session.child.stdin?.destroy(); } catch { /* ignore */ }
+          try { session.child.unref?.(); } catch { /* ignore */ }
+          const timeoutErr = new Error('Codex app-server shutdown timed out (orphaned stdio handle)');
+          for (const rpc of session.pendingRpc.values()) rpc.reject(timeoutErr);
+          const turn = session.activeTurn;
+          if (turn) {
+            this.#finishTurn(turn, turn.stopping
+              ? { exitCode: 0, interrupted: true } : { exitCode: 1, failure: timeoutErr.message });
+          }
+        }
+      } finally {
+        if (this.sessions.get(session.sessionKey) === session) this.sessions.delete(session.sessionKey);
+      }
     })();
   }
 

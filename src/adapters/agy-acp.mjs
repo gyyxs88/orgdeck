@@ -178,7 +178,7 @@ export class AgyAcpAdapter {
 
   #launch(agent, sessionKey, args, signature, hasHub) {
     const child = spawnPiped(this.command, args, { cwd: agent.cwd, env: this.env });
-    const session = { child, signature, hasHub, id: null, nextId: 0, pending: new Map() };
+    const session = { sessionKey, child, signature, hasHub, id: null, nextId: 0, pending: new Map() };
     this.sessions.set(sessionKey, session);
     const exited = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
     child.on('error', error => { session.error = error; });
@@ -371,12 +371,27 @@ export class AgyAcpAdapter {
 
   #shutdown(session, force = false) {
     return session.closing ??= (async () => {
-      clearTimeout(session.idleTimer);
-      if (!force) session.child.stdin.end();
-      if ((force || !await settlesWithin(session.closed, this.shutdownTimeoutMs)) && session.child.pid) {
-        await killProcessTree(session.child.pid);
+      try {
+        clearTimeout(session.idleTimer);
+        if (!force) {
+          try { session.child.stdin?.end(); } catch { /* pipe already closed */ }
+        }
+        if ((force || !await settlesWithin(session.closed, this.shutdownTimeoutMs)) && session.child.pid) {
+          try { await killProcessTree(session.child.pid); } catch (error) {
+            console.error('[AgyAcp] killProcessTree failed:', error.message);
+          }
+        }
+        if (!await settlesWithin(session.closed, Math.max(this.shutdownTimeoutMs * 2, 2000))) {
+          try { session.child.stdout?.destroy(); } catch { /* ignore */ }
+          try { session.child.stderr?.destroy(); } catch { /* ignore */ }
+          try { session.child.stdin?.destroy(); } catch { /* ignore */ }
+          try { session.child.unref?.(); } catch { /* ignore */ }
+          const timeoutErr = new Error('Agy ACP shutdown timed out (orphaned stdio handle)');
+          for (const request of session.pending.values()) request.reject(timeoutErr);
+        }
+      } finally {
+        if (this.sessions.get(session.sessionKey) === session) this.sessions.delete(session.sessionKey);
       }
-      await session.closed;
     })();
   }
 

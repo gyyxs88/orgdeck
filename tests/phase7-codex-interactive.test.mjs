@@ -484,3 +484,22 @@ test('Phase 7 isolates CODEX_HOME from desktop AGENTS.md/memories and copies onl
   assert.equal(launch.codexHome, isolatedHome);
   assert.ok(launch.args.includes('mcp_servers.codex-thread-control.enabled=false'));
 });
+
+test('Phase 7 session shutdown bounds orphaned stdio handles and never wedges subsequent turns', async t => {
+  const hub = await fixture(t, { adapterOptions: { shutdownTimeoutMs: 60 } });
+  const agent = await hub.add();
+  const first = await hub.send(agent, 'first');
+  assert.equal((await hub.finished(first)).status, 'completed');
+
+  // Simulate Windows orphaned grandchild keeping stdio handles open so session.closed never resolves.
+  const wedged = hub.adapter.sessions.get(agent.id);
+  assert.ok(wedged);
+  wedged.closed = new Promise(() => {});
+
+  // Resetting session (like handoff completion) forces #shutdown(wedged) on the next turn.
+  hub.db.updateAgent(agent.id, { session_id: null });
+  const second = await hub.send(agent, 'second-after-wedged-shutdown');
+  const done = await hub.finished(second);
+  assert.equal(done.status, 'completed');
+  assert.notEqual(hub.adapter.sessions.get(agent.id), wedged);
+});
