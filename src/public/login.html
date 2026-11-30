@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="OrgDeck">
+  <meta name="theme-color" content="#0b1020">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <link rel="manifest" href="/manifest.json">
+  <title>登录 · OrgDeck</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --card: rgba(19, 27, 46, 0.9);
+      --border: rgba(148, 163, 184, 0.22);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --input-bg: rgba(11, 16, 32, 0.72);
+      --accent: #4f46e5;
+      --accent-hover: #4338ca;
+      --ok: #34d399;
+      --err: #fb7185;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f1f5f9;
+        --card: #ffffff;
+        --border: rgba(15, 23, 42, 0.12);
+        --text: #0f172a;
+        --muted: #64748b;
+        --input-bg: #f8fafc;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100dvh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: radial-gradient(circle at 50% 0%, rgba(79, 70, 229, 0.18), transparent 55%), var(--bg);
+      color: var(--text);
+      display: grid;
+      place-items: center;
+      padding: max(20px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+    }
+    .card {
+      width: min(390px, 100%);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 28px 24px 24px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
+      backdrop-filter: blur(18px);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .brand img {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      box-shadow: 0 6px 18px rgba(79, 70, 229, 0.35);
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+    }
+    .brand p {
+      margin: 3px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      padding: 4px;
+      border-radius: 12px;
+      background: var(--input-bg);
+      border: 1px solid var(--border);
+      margin-bottom: 18px;
+    }
+    .tab {
+      border: 0;
+      border-radius: 9px;
+      height: 36px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab.is-active {
+      background: var(--accent);
+      color: #fff;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-bottom: 14px;
+    }
+    .field label {
+      font-size: 13px;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .code-row {
+      display: flex;
+      gap: 8px;
+    }
+    input {
+      width: 100%;
+      height: 44px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: var(--input-bg);
+      color: var(--text);
+      padding: 0 13px;
+      font-size: 16px;
+      outline: none;
+    }
+    input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.22);
+    }
+    .code-input {
+      letter-spacing: 0.24em;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-weight: 700;
+      text-align: center;
+    }
+    .btn {
+      height: 44px;
+      border: 0;
+      border-radius: 11px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 140ms ease, transform 120ms ease;
+    }
+    .btn:active:not(:disabled) { transform: scale(0.985); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary {
+      width: 100%;
+      background: var(--accent);
+      color: #fff;
+      margin-top: 4px;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-subtle {
+      flex-shrink: 0;
+      padding: 0 14px;
+      font-size: 13px;
+      background: var(--input-bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .status {
+      min-height: 20px;
+      margin: 12px 0 0;
+      font-size: 13px;
+      color: var(--err);
+      line-height: 1.45;
+    }
+    .status.is-ok { color: var(--ok); }
+    .foot {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <img src="/icon-180.png" alt="OrgDeck">
+      <div>
+        <h1>OrgDeck</h1>
+        <p>多智能体指挥中心 · 远程安全验证</p>
+      </div>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button id="tab-feishu" class="tab is-active" type="button" role="tab">飞书验证码</button>
+      <button id="tab-password" class="tab" type="button" role="tab">备用密码</button>
+    </div>
+
+    <form id="feishu-login-form">
+      <div class="field">
+        <label for="otp-input">6 位飞书一次性验证码</label>
+        <div class="code-row">
+          <input id="otp-input" class="code-input" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="000000" autocomplete="one-time-code" required>
+          <button id="send-code-btn" class="btn btn-subtle" type="button">发送到飞书</button>
+        </div>
+      </div>
+      <button id="otp-submit" class="btn btn-primary" type="submit">验证并进入 OrgDeck</button>
+    </form>
+
+    <form id="password-login-form" hidden>
+      <div class="field">
+        <label for="pwd-input">远程访问密码</label>
+        <input id="pwd-input" type="password" placeholder="输入备用访问密码" autocomplete="current-password" required>
+      </div>
+      <button id="pwd-submit" class="btn btn-primary" type="submit">密码登录</button>
+    </form>
+
+    <p id="status" class="status" role="status"></p>
+
+    <div class="foot">
+      登录成功后本设备 30 天内免重复验证。<br>
+      提示：在 iOS Safari 点底部分享 →「添加到主屏幕」，即可全屏像原生 App 一样使用。
+    </div>
+  </main>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    let mode = 'feishu';
+    let cooldown = 0;
+    let timer = null;
+
+    function setStatus(msg, ok = false) {
+      const el = $('status');
+      el.textContent = msg || '';
+      el.classList.toggle('is-ok', ok);
+    }
+
+    function switchMode(next) {
+      mode = next;
+      $('tab-feishu').classList.toggle('is-active', mode === 'feishu');
+      $('tab-password').classList.toggle('is-active', mode === 'password');
+      $('feishu-login-form').hidden = mode !== 'feishu';
+      $('password-login-form').hidden = mode !== 'password';
+      setStatus('');
+      if (mode === 'feishu') $('otp-input').focus();
+      else $('pwd-input').focus();
+    }
+
+    $('tab-feishu').onclick = () => switchMode('feishu');
+    $('tab-password').onclick = () => switchMode('password');
+
+    async function loadAuthStatus() {
+      try {
+        const res = await fetch('/api/auth/status');
+        const data = await res.json();
+        if (data.authenticated) {
+          location.replace('/');
+          return;
+        }
+        if (!data.feishuAvailable && data.hasPassword) switchMode('password');
+        if (!data.feishuAvailable && !data.hasPassword) {
+          setStatus('请先在本机 OrgDeck 绑定飞书机器人或设置备用访问密码。');
+        }
+      } catch { /* ignore */ }
+    }
+
+    $('send-code-btn').onclick = async () => {
+      const btn = $('send-code-btn');
+      btn.disabled = true;
+      setStatus('');
+      try {
+        const res = await fetch('/api/auth/feishu-code', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.message || '发送失败');
+        setStatus('验证码已推送到你的飞书「OrgDeck」机器人，5 分钟内有效。', true);
+        cooldown = 30;
+        btn.textContent = cooldown + 's 后重发';
+        clearInterval(timer);
+        timer = setInterval(() => {
+          cooldown--;
+          if (cooldown <= 0) {
+            clearInterval(timer);
+            btn.disabled = false;
+            btn.textContent = '重新发送';
+          } else {
+            btn.textContent = cooldown + 's 后重发';
+          }
+        }, 1000);
+        $('otp-input').focus();
+      } catch (err) {
+        btn.disabled = false;
+        setStatus(err.message);
+      }
+    };
+
+    async function submitLogin(payload, btn) {
+      btn.disabled = true;
+      setStatus('');
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.message || '登录失败');
+        setStatus('验证成功，正在进入 OrgDeck…', true);
+        location.replace('/');
+      } catch (err) {
+        btn.disabled = false;
+        setStatus(err.message);
+      }
+    }
+
+    $('feishu-login-form').onsubmit = e => {
+      e.preventDefault();
+      submitLogin({ code: $('otp-input').value.trim() }, $('otp-submit'));
+    };
+    $('password-login-form').onsubmit = e => {
+      e.preventDefault();
+      submitLogin({ password: $('pwd-input').value }, $('pwd-submit'));
+    };
+
+    loadAuthStatus();
+  </script>
+</body>
+</html>

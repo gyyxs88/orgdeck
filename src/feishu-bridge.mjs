@@ -268,6 +268,32 @@ export class FeishuBridge {
     return { ok: true };
   }
 
+  canSendLoginCode() {
+    return Boolean(this.#config.enabled && this.#config.allowedOpenId && this.#api);
+  }
+
+  async sendLoginCode(code, { ip = '', device = '' } = {}) {
+    if (!this.canSendLoginCode()) {
+      throw new HubError(400, 'FEISHU_UNAVAILABLE', '飞书机器人未启用或尚未绑定老板账号，请改用备用密码登录');
+    }
+    const details = [
+      `你的 OrgDeck 远程网页登录验证码为：\n\n**\`${code}\`**`,
+      '',
+      '- 有效期：**5 分钟**（单次使用，验证后立即失效）',
+      ...(ip ? [`- 来源 IP：\`${ip}\``] : []),
+      ...(device ? [`- 设备：${device}`] : []),
+      '',
+      '如果这不是你本人操作，请直接忽略此消息。',
+    ].join('\n');
+    await this.#api.sendCard(this.#config.allowedOpenId, buildCard({
+      title: '🔐 OrgDeck 远程登录验证码',
+      template: 'indigo',
+      markdown: details,
+      note: 'OrgDeck 安全门禁',
+    }));
+    return { ok: true };
+  }
+
   #markSeen(id) {
     if (!id) return true;
     if (this.#seenEvents.has(id)) return false;

@@ -2,9 +2,15 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="OrgDeck">
+  <meta name="theme-color" content="#0b1020">
   <title>OrgDeck · 无限画布多智能体指挥中心</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <link rel="manifest" href="/manifest.json">
   <script>try{if(localStorage.getItem('orgdeck_theme')==='light')document.documentElement.dataset.theme='light';}catch{}</script>
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
@@ -74,6 +80,37 @@
 
   <!-- Global Alert Toast (Top-Layer Popover so it stays visible above modals) -->
   <p id="global-notice" class="global-toast" role="status" popover="manual"></p>
+
+  <!-- Mobile Adaptive Team List View (shown on <= 768px when in Team tab) -->
+  <section id="mobile-view" class="mobile-view" aria-label="移动端团队视图">
+    <div class="mobile-search-bar">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <input id="mobile-search" type="search" placeholder="搜索角色名称、模型或状态…" autocomplete="off">
+      <button id="mobile-new-agent" class="btn btn-primary mobile-new-btn" type="button">+ 新建</button>
+    </div>
+    <div id="mobile-team-list" class="mobile-team-list"></div>
+  </section>
+
+  <!-- Mobile Bottom Navigation Bar (shown on <= 768px) -->
+  <nav id="mobile-nav" class="mobile-nav" aria-label="移动端导航">
+    <button id="mnav-team" class="mnav-btn is-active" type="button">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+      <span>团队</span>
+    </button>
+    <button id="mnav-activity" class="mnav-btn" type="button">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      <span>动态与审批</span>
+      <span id="mnav-activity-badge" class="mnav-badge" hidden>0</span>
+    </button>
+    <button id="mnav-canvas" class="mnav-btn" type="button">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4M10 6.5c2 0 2 11 4 11"/></svg>
+      <span>画布</span>
+    </button>
+    <button id="mnav-settings" class="mnav-btn" type="button">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>设置</span>
+    </button>
+  </nav>
 
   <!-- Infinite Canvas Viewport -->
   <main id="canvas-viewport" class="canvas-viewport" aria-label="智能体编排画布">
@@ -193,6 +230,9 @@
                 <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
               </button>
             </div>
+            <button id="toggle-chat-config" class="icon-btn mobile-only-btn" type="button" title="展开/收起模型与会话设置" aria-label="展开模型与会话设置">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+            </button>
             <button id="edit-agent" class="btn btn-ghost" type="button">
               <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
               <span>设置</span>
@@ -614,6 +654,7 @@
           </button>
           <button id="settings-tab-key-proxy" class="drawer-tab" type="button" role="tab" aria-selected="false">密钥代理</button>
           <button id="settings-tab-feishu" class="drawer-tab" type="button" role="tab" aria-selected="false">飞书机器人</button>
+          <button id="settings-tab-remote" class="drawer-tab" type="button" role="tab" aria-selected="false">远程访问</button>
           <button id="settings-tab-general" class="drawer-tab" type="button" role="tab" aria-selected="false">平台基本配置</button>
         </div>
       </div>
@@ -738,6 +779,72 @@
         <div class="modal-footer-right">
           <button id="cancel-feishu" class="btn btn-ghost" type="button">关闭</button>
           <button id="save-feishu" class="btn btn-primary" type="submit">保存飞书配置</button>
+        </div>
+      </div>
+    </form>
+
+    <form id="remote-form" class="modal-form" hidden>
+      <div class="modal-body">
+        <div class="settings-bar">
+          <div id="remote-status" class="kp-status-bar">
+            <span class="field-hint">正在读取远程访问状态…</span>
+          </div>
+          <div class="feishu-bar-actions">
+            <button id="remote-rotate-btn" class="btn btn-subtle" type="button" title="使所有已登录的手机/外网浏览器立即失效">注销全部设备</button>
+            <button id="refresh-remote" class="btn btn-subtle" type="button">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+              <span>刷新状态</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <div class="feishu-toggle-row">
+            <label class="toggle-label">
+              <input id="remote-tunnel-enabled" name="tunnelEnabled" type="checkbox">
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>启用 SSH 反向隧道（自动保活）</span>
+            </label>
+          </div>
+
+          <label class="field">
+            <span>公网访问地址（HTTPS 域名）</span>
+            <input id="remote-public-url" name="publicUrl" class="mono-input" placeholder="https://orgdeck.example.com" autocomplete="off">
+            <small class="field-hint">仅允许本机地址和此配置域名访问，防止非法 Host 绑定；手机 Safari 可通过「添加到主屏幕」以 PWA 方式使用。</small>
+          </label>
+
+          <div class="field-grid two">
+            <label class="field">
+              <span>SSH 入口主机别名（~/.ssh/config）</span>
+              <input id="remote-ssh-host" name="sshHost" class="mono-input" list="remote-ssh-hosts" placeholder="例如：my-vps" autocomplete="off">
+              <datalist id="remote-ssh-hosts"></datalist>
+            </label>
+            <label class="field">
+              <span>远端监听端口（127.0.0.1）</span>
+              <input id="remote-port" name="remotePort" type="number" min="1024" max="65535" value="18800" required>
+            </label>
+          </div>
+
+          <div class="field-grid two">
+            <label class="field">
+              <span>备用访问密码（可选，6 位以上）</span>
+              <input id="remote-password" name="password" type="password" class="mono-input" placeholder="留空则仅用飞书验证码登录" autocomplete="new-password">
+            </label>
+            <label class="field">
+              <span>手机端免重复登录天数（1–90）</span>
+              <input id="remote-session-days" name="sessionDays" type="number" min="1" max="90" value="30" required>
+            </label>
+          </div>
+          <p class="field-hint">安全说明：本机 <code>127.0.0.1</code> 直接访问始终免登录；外网经反代访问时，支持「飞书 6 位一次性验证码」和「备用密码」双重入口，内部 MCP 接口已禁止经代理转发。</p>
+        </div>
+
+        <p id="remote-notice" class="dialog-error" role="status"></p>
+      </div>
+      <div class="modal-footer">
+        <span class="field-hint">无需 VPN，不与 iPhone 梯子冲突</span>
+        <div class="modal-footer-right">
+          <button id="cancel-remote" class="btn btn-ghost" type="button">关闭</button>
+          <button id="save-remote" class="btn btn-primary" type="submit">保存远程配置</button>
         </div>
       </div>
     </form>

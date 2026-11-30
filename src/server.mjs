@@ -18,21 +18,26 @@ import { HubError } from './hub-error.mjs';
 import { LocalKeyProxy } from './key-proxy.mjs';
 import { listDirectories, listSshHosts, pickDirectory } from './local-fs.mjs';
 import { createQuotaService } from './quota.mjs';
+import { hasProxyHeaders, RemoteAccessManager } from './remote-access.mjs';
 import { bootstrapRemoteOpenCode, probeRemoteOpenCode } from './remote-bootstrap.mjs';
 import { AgentScheduler, sessionModes } from './scheduler.mjs';
 import { findUpload, saveUpload, uploadBodyLimit } from './uploads.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const assets = new Map([
-  ['/', ['index.html', 'text/html']],
-  ['/index.html', ['index.html', 'text/html']],
-  ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
-  ['/style.css', ['style.css', 'text/css']],
-  ['/app.js', ['app.js', 'text/javascript']],
-  ['/canvas.js', ['canvas.js', 'text/javascript']],
-  ['/markdown.js', ['markdown.js', 'text/javascript']],
-  ['/trace-utils.js', ['trace-utils.js', 'text/javascript']],
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/index.html', ['index.html', 'text/html; charset=utf-8']],
+  ['/favicon.svg', ['favicon.svg', 'image/svg+xml; charset=utf-8']],
+  ['/manifest.json', ['manifest.json', 'application/manifest+json; charset=utf-8']],
+  ['/icon-180.png', ['icon-180.png', 'image/png']],
+  ['/icon-512.png', ['icon-512.png', 'image/png']],
+  ['/style.css', ['style.css', 'text/css; charset=utf-8']],
+  ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/canvas.js', ['canvas.js', 'text/javascript; charset=utf-8']],
+  ['/markdown.js', ['markdown.js', 'text/javascript; charset=utf-8']],
+  ['/trace-utils.js', ['trace-utils.js', 'text/javascript; charset=utf-8']],
 ]);
+const publicRemoteAssets = new Set(['/favicon.svg', '/manifest.json', '/icon-180.png', '/icon-512.png']);
 const choices = {
   role: ['gm', 'manager', 'worker'],
   engine: engines,
@@ -228,7 +233,7 @@ export function createHubServer({
   cronIntervalMs, enableCron = true, engineOptions = createEngineOptions(), cliManager = createCliManager(),
   quotaService = createQuotaService(), gmSystemPrompt = defaultGmSystemPrompt,
   keyProxy = new LocalKeyProxy({ dataDir }), remoteBootstrap = { probeRemoteOpenCode, bootstrapRemoteOpenCode },
-  feishuBridge, enableFeishu = true,
+  feishuBridge, enableFeishu = true, remoteAccess, enableRemoteTunnel = true,
 } = {}) {
   const internalToken = randomBytes(32).toString('hex');
   const uploadDir = resolve(dataDir, 'uploads');
@@ -258,6 +263,7 @@ export function createHubServer({
     escalationTimeoutMs: settings.approval_escalation_minutes * 60 * 1000,
   });
   const feishu = feishuBridge ?? new FeishuBridge({ dataDir, uploadDir, db, scheduler, coordinator });
+  const remote = remoteAccess ?? new RemoteAccessManager({ dataDir, feishuBridge: feishu });
   if (!getAdapter || savedSettings.idle_session_minutes !== undefined) {
     scheduler.setIdleTimeoutMs(settings.idle_session_minutes * 60 * 1000);
   }
@@ -324,7 +330,7 @@ export function createHubServer({
   function sse(res, agentId) {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
+      Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
     });
     res.write(': connected\n\n');
     const unsubscribe = scheduler.subscribe(event => {
@@ -497,7 +503,7 @@ export function createHubServer({
 
   async function callMcp(req) {
     const [token, callerId, runId] = hubHeaders.map(header => req.headers[header]);
-    if (!isLoopback(req.socket.remoteAddress) || typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token) ||
+    if (!isLoopback(req.socket.remoteAddress) || hasProxyHeaders(req) || typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token) ||
         typeof callerId !== 'string' || typeof runId !== 'string' ||
         !timingSafeEqual(Buffer.from(token, 'hex'), Buffer.from(tokenFor(callerId, runId), 'hex'))) {
       throw new HubError(403, 'FORBIDDEN', '内部管理凭证无效');
@@ -587,10 +593,11 @@ export function createHubServer({
   async function route(req, res) {
     const host = req.headers.host ?? '';
     const bound = server.address()?.address;
-    if (['127.0.0.1', '::1'].includes(bound) && !/^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host)) {
-      throw new HubError(403, 'FORBIDDEN_HOST', '请通过本机地址访问');
+    const isLocalHost = /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(host);
+    if (['127.0.0.1', '::1'].includes(bound) && !isLocalHost && !remote.isAllowedRemoteHost(host)) {
+      throw new HubError(403, 'FORBIDDEN_HOST', '请通过本机地址或已配置的远程域名访问');
     }
-    if (req.headers.origin && req.headers.origin !== 'http://' + host) {
+    if (!remote.isAllowedOrigin(req, host)) {
       throw new HubError(403, 'FORBIDDEN_ORIGIN', '请求来源与控制台地址不一致');
     }
     const url = new URL(req.url, 'http://localhost');
@@ -599,6 +606,56 @@ export function createHubServer({
     if (method === 'POST' && pathname === '/api/internal/mcp') return reply(res, 200, await callMcp(req));
     if (hubHeaders.some(header => req.headers[header] !== undefined)) {
       throw new HubError(403, 'FORBIDDEN', '内部管理凭证只可用于 MCP 调用');
+    }
+
+    // Public authentication endpoints (available to unauthenticated remote visitors)
+    if (method === 'GET' && pathname === '/api/auth/status') {
+      return reply(res, 200, remote.getAuthStatus(req));
+    }
+    if (method === 'POST' && pathname === '/api/auth/feishu-code') {
+      return reply(res, 200, await remote.requestFeishuCode(req));
+    }
+    if (method === 'POST' && pathname === '/api/auth/login') {
+      const result = remote.login(req, await readBody(req));
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Set-Cookie': result.cookie,
+      });
+      return res.end(JSON.stringify({ ok: true, expiresAt: result.expiresAt }));
+    }
+    if (method === 'POST' && pathname === '/api/auth/logout') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Set-Cookie': remote.buildLogoutCookie(req),
+      });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+
+    // Remote access authentication gate (direct 127.0.0.1 loopback requests bypass automatically)
+    if (!remote.isAuthenticated(req)) {
+      if (method === 'GET' && publicRemoteAssets.has(pathname)) {
+        const [file, mime] = assets.get(pathname);
+        res.writeHead(200, { 'Content-Type': mime });
+        return res.end(readFileSync(new URL('public/' + file, import.meta.url)));
+      }
+      if (method === 'GET' && (pathname === '/' || pathname === '/index.html' || pathname === '/login')) {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        return res.end(readFileSync(new URL('public/login.html', import.meta.url)));
+      }
+      throw new HubError(401, 'UNAUTHORIZED', '请先完成远程登录验证');
+    }
+
+    if (method === 'GET' && pathname === '/login') {
+      res.writeHead(302, { Location: '/' });
+      return res.end();
+    }
+
+    if (pathname === '/api/remote-access') {
+      if (method === 'GET') return reply(res, 200, remote.getStatus());
+      if (method === 'PUT') return reply(res, 200, remote.saveConfig(await readBody(req)));
     }
     if (pathname === '/api/key-proxy') {
       if (method === 'GET') return reply(res, 200, keyProxy.getStatus());
@@ -713,7 +770,7 @@ export function createHubServer({
       if (assets.has(pathname)) {
         const [file, mime] = assets.get(pathname);
         const content = readFileSync(new URL('public/' + file, import.meta.url));
-        res.writeHead(200, { 'Content-Type': mime + '; charset=utf-8' });
+        res.writeHead(200, { 'Content-Type': mime });
         return res.end(content);
       }
       const runId = pathname.match(/^\/api\/runs\/([^/]+)\/events$/)?.[1];
@@ -874,11 +931,16 @@ export function createHubServer({
     });
   });
   // Recovery launches real turns, which need the bound port for their MCP context.
-  server.once('listening', () => approvalRouter.recover());
+  server.once('listening', () => {
+    approvalRouter.recover();
+    const port = server.address()?.port;
+    if (enableRemoteTunnel && port) remote.start(port);
+  });
   cron.start();
   if (enableFeishu) feishu.start();
 
   async function close() {
+    remote.close();
     feishu.close();
     cron.stop();
     approvalRouter.close();
@@ -896,7 +958,7 @@ export function createHubServer({
     }
   }
 
-  return { server, scheduler, coordinator, approvalRouter, cron, db, keyProxy, feishuBridge: feishu, close };
+  return { server, scheduler, coordinator, approvalRouter, cron, db, keyProxy, feishuBridge: feishu, remoteAccess: remote, close };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

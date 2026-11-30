@@ -75,6 +75,10 @@ let keyProxyDirty = false;
 let feishuData = null;
 let feishuDirty = false;
 let feishuPollTimer = null;
+let remoteData = null;
+let remoteDirty = false;
+let remotePollTimer = null;
+let mobileMode = 'team'; // 'team' | 'canvas'
 let activeDirInput = null;
 let activityVersion = 0;
 let settingsFormDirty = false;
@@ -107,6 +111,10 @@ async function api(path, method = 'GET', body, signal) {
   });
   if (res.status === 204) return;
   const data = await res.json();
+  if (res.status === 401) {
+    location.replace('/login');
+    throw new Error(data.message || '登录状态已失效，请重新验证');
+  }
   if (!res.ok) throw new Error(data.message);
   return data;
 }
@@ -413,6 +421,11 @@ function renderOverview() {
   const navBadge = $('activity-badge');
   navBadge.hidden = pending === 0;
   navBadge.textContent = String(pending);
+  const mobileBadge = $('mnav-activity-badge');
+  if (mobileBadge) {
+    mobileBadge.hidden = pending === 0;
+    mobileBadge.textContent = String(pending);
+  }
   const tabCount = $('drawer-approval-count');
   tabCount.hidden = pending === 0;
   tabCount.textContent = String(pending);
@@ -437,6 +450,7 @@ async function loadAgents() {
   agents = $('show-archived').checked ? allAgents : allAgents.filter(a => !a.archived);
   renderOverview();
   canvas.setAgents(agents);
+  renderMobileTeamList();
   if (activeChatId && $('chat-dialog').open) {
     if (!currentAgent()) closeChatModal();
     else {
@@ -3202,6 +3216,7 @@ function renderSettingsTabs() {
   const isEngines = settingsTab === 'engines';
   const isKeyProxy = settingsTab === 'key-proxy';
   const isFeishu = settingsTab === 'feishu';
+  const isRemote = settingsTab === 'remote';
   const isGeneral = settingsTab === 'general';
   $('settings-tab-engines').classList.toggle('is-active', isEngines);
   $('settings-tab-engines').setAttribute('aria-selected', String(isEngines));
@@ -3209,11 +3224,14 @@ function renderSettingsTabs() {
   $('settings-tab-key-proxy').setAttribute('aria-selected', String(isKeyProxy));
   $('settings-tab-feishu').classList.toggle('is-active', isFeishu);
   $('settings-tab-feishu').setAttribute('aria-selected', String(isFeishu));
+  $('settings-tab-remote').classList.toggle('is-active', isRemote);
+  $('settings-tab-remote').setAttribute('aria-selected', String(isRemote));
   $('settings-tab-general').classList.toggle('is-active', isGeneral);
   $('settings-tab-general').setAttribute('aria-selected', String(isGeneral));
   $('settings-panel-engines').hidden = !isEngines;
   $('key-proxy-form').hidden = !isKeyProxy;
   $('feishu-form').hidden = !isFeishu;
+  $('remote-form').hidden = !isRemote;
   $('platform-settings-form').hidden = !isGeneral;
 }
 
@@ -3682,16 +3700,19 @@ function openSettingsDialog(tab = 'engines') {
   settingsFormDirty = false;
   keyProxyDirty = false;
   feishuDirty = false;
+  remoteDirty = false;
   renderSettingsTabs();
   report(null, 'settings-notice');
   report(null, 'key-proxy-notice');
   report(null, 'feishu-notice');
+  report(null, 'remote-notice');
   if (!$('settings-dialog').open) $('settings-dialog').showModal();
   if (platformSettings) renderPlatformSettingsForm();
   loadPlatformSettings(false);
   loadEngineVersions(false);
   if (tab === 'key-proxy') loadKeyProxy(true);
   if (tab === 'feishu') loadFeishu(true);
+  if (tab === 'remote') loadRemoteAccess(true);
 }
 
 $('open-settings').onclick = () => openSettingsDialog('engines');
@@ -3699,9 +3720,11 @@ $('close-settings-x').onclick = () => $('settings-dialog').close();
 $('cancel-settings').onclick = () => $('settings-dialog').close();
 $('cancel-key-proxy').onclick = () => $('settings-dialog').close();
 $('cancel-feishu').onclick = () => $('settings-dialog').close();
+$('cancel-remote').onclick = () => $('settings-dialog').close();
 $('settings-dialog').onclose = () => {
   nativeRequest?.abort();
   clearTimeout(feishuPollTimer);
+  clearTimeout(remotePollTimer);
 };
 bindBackdropClose($('settings-dialog'));
 $('settings-tab-engines').onclick = () => { settingsTab = 'engines'; renderSettingsTabs(); };
@@ -3719,11 +3742,284 @@ $('settings-tab-feishu').onclick = () => {
   if (feishuData) renderFeishuPanel(false);
   loadFeishu(!feishuDirty);
 };
+$('settings-tab-remote').onclick = () => {
+  settingsTab = 'remote';
+  renderSettingsTabs();
+  report(null, 'remote-notice');
+  if (remoteData) renderRemotePanel(false);
+  loadRemoteAccess(!remoteDirty);
+};
 $('settings-tab-general').onclick = () => {
   settingsTab = 'general';
   renderSettingsTabs();
   if (!settingsFormDirty) renderPlatformSettingsForm();
 };
+
+/* ---------- Remote Access & SSH Reverse Tunnel Settings ---------- */
+function renderRemotePanel(resetInputs = false) {
+  const statusWrap = $('remote-status');
+  if (!remoteData) {
+    statusWrap.replaceChildren(el('span', 'field-hint', '正在读取远程访问状态…'));
+    return;
+  }
+  const stateMap = {
+    connected: { text: '隧道已连接', cls: 'is-latest' },
+    connecting: { text: '隧道连接中…', cls: 'is-update' },
+    reconnecting: { text: '隧道重连中…', cls: 'is-missing' },
+    disconnected: { text: '隧道未连接', cls: 'is-missing' },
+    disabled: { text: '隧道未启用', cls: 'is-native' },
+  };
+  const info = stateMap[remoteData.tunnelState] ?? { text: remoteData.tunnelState || '未知', cls: 'is-native' };
+  const parts = [el('span', 'ver-badge ' + info.cls, info.text)];
+  parts.push(el('span', 'ver-badge ' + (remoteData.feishuOtpAvailable ? 'is-latest' : 'is-native'),
+    remoteData.feishuOtpAvailable ? '飞书验证码可用' : '飞书验证码未就绪'));
+  if (remoteData.tunnelError) {
+    parts.push(el('span', 'act-err', remoteData.tunnelError));
+  } else if (remoteData.publicUrl) {
+    const link = el('a', 'remote-url-link', remoteData.publicUrl);
+    link.href = remoteData.publicUrl;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    parts.push(link);
+  }
+  statusWrap.replaceChildren(...parts);
+
+  const datalist = $('remote-ssh-hosts');
+  if (datalist && Array.isArray(sshHosts)) {
+    datalist.replaceChildren(...sshHosts.map(h => {
+      const opt = document.createElement('option');
+      opt.value = h.name || h;
+      return opt;
+    }));
+  }
+
+  if (resetInputs || !remoteDirty) {
+    $('remote-tunnel-enabled').checked = Boolean(remoteData.tunnelEnabled);
+    $('remote-public-url').value = remoteData.publicUrl || '';
+    $('remote-ssh-host').value = remoteData.sshHost || '';
+    $('remote-port').value = String(remoteData.remotePort || 18800);
+    $('remote-session-days').value = String(remoteData.sessionDays || 30);
+    $('remote-password').value = '';
+    $('remote-password').placeholder = remoteData.hasPassword
+      ? '已设置备用密码（留空保持不变）'
+      : '设置 6 位以上备用密码（可选）';
+  }
+}
+
+async function loadRemoteAccess(resetInputs = false) {
+  const btn = $('refresh-remote');
+  btn.disabled = true;
+  btn.classList.add('spinning');
+  clearTimeout(remotePollTimer);
+  try {
+    remoteData = await api('/remote-access');
+    if (resetInputs) remoteDirty = false;
+    if ($('settings-dialog').open && settingsTab === 'remote') renderRemotePanel(resetInputs);
+    if ($('settings-dialog').open && settingsTab === 'remote' && remoteData.tunnelEnabled && remoteData.tunnelState === 'connecting') {
+      remotePollTimer = setTimeout(() => loadRemoteAccess(false), 2000);
+    }
+  } catch (error) {
+    report(error, 'remote-notice');
+  } finally {
+    btn.disabled = false;
+    btn.classList.remove('spinning');
+  }
+}
+
+$('refresh-remote').onclick = () => loadRemoteAccess(false);
+$('remote-form').addEventListener('input', () => { remoteDirty = true; });
+$('remote-form').addEventListener('change', () => { remoteDirty = true; });
+$('remote-rotate-btn').onclick = async () => {
+  if (!confirm('确定立即注销所有手机和外网浏览器的已登录会话？注销后需要重新输入验证码或密码登录。')) return;
+  try {
+    remoteData = await api('/remote-access', 'PUT', { rotateSessions: true });
+    renderRemotePanel(false);
+    report({ message: '已注销全部远程设备的登录状态' }, 'remote-notice', 'success');
+    notifyGlobal('已注销全部远程设备', 'success');
+  } catch (error) {
+    report(error, 'remote-notice');
+  }
+};
+$('remote-form').onsubmit = async event => {
+  event.preventDefault();
+  const saveBtn = $('save-remote');
+  saveBtn.disabled = true;
+  report(null, 'remote-notice');
+  const payload = {
+    tunnelEnabled: $('remote-tunnel-enabled').checked,
+    publicUrl: $('remote-public-url').value.trim(),
+    sshHost: $('remote-ssh-host').value.trim(),
+    remotePort: Number($('remote-port').value),
+    sessionDays: Number($('remote-session-days').value),
+  };
+  const pwd = $('remote-password').value;
+  if (pwd) payload.password = pwd;
+  try {
+    remoteData = await api('/remote-access', 'PUT', payload);
+    remoteDirty = false;
+    renderRemotePanel(true);
+    report({ message: remoteData.tunnelEnabled ? '远程配置已保存，正在维护 SSH 反向隧道' : '远程配置已保存' }, 'remote-notice', 'success');
+    notifyGlobal('远程访问配置已保存', 'success');
+    if (remoteData.tunnelEnabled && remoteData.tunnelState === 'connecting') {
+      clearTimeout(remotePollTimer);
+      remotePollTimer = setTimeout(() => loadRemoteAccess(false), 2600);
+    }
+  } catch (error) {
+    report(error, 'remote-notice');
+  } finally {
+    saveBtn.disabled = false;
+  }
+};
+
+/* ---------- Mobile Adaptive Team View & Navigation ---------- */
+function buildHierarchicalAgents(list) {
+  const byId = new Map(list.map(a => [a.id, a]));
+  const children = new Map();
+  const roots = [];
+  for (const agent of list) {
+    const parentId = agent.parent_agent_id && byId.has(agent.parent_agent_id) && agent.parent_agent_id !== agent.id
+      ? agent.parent_agent_id : null;
+    if (parentId) {
+      if (!children.has(parentId)) children.set(parentId, []);
+      children.get(parentId).push(agent);
+    } else {
+      roots.push(agent);
+    }
+  }
+  const roleRank = { gm: 0, manager: 1, worker: 2 };
+  const sortAgents = arr => arr.sort((a, b) => (roleRank[a.role] ?? 9) - (roleRank[b.role] ?? 9) || a.name.localeCompare(b.name, 'zh-CN'));
+  sortAgents(roots);
+  const ordered = [];
+  const visited = new Set();
+  const walk = (agent, depth) => {
+    if (visited.has(agent.id)) return;
+    visited.add(agent.id);
+    ordered.push({ agent, depth });
+    const kids = children.get(agent.id);
+    if (kids) {
+      sortAgents(kids);
+      for (const kid of kids) walk(kid, Math.min(depth + 1, 3));
+    }
+  };
+  for (const r of roots) walk(r, 0);
+  for (const a of list) if (!visited.has(a.id)) walk(a, 0);
+  return ordered;
+}
+
+function renderMobileTeamList() {
+  const container = $('mobile-team-list');
+  if (!container) return;
+  const query = ($('mobile-search')?.value || '').trim().toLowerCase();
+  const ordered = buildHierarchicalAgents(agents).filter(({ agent }) => {
+    if (!query) return true;
+    const hay = [agent.name, agent.engine, agent.model || '', roleNames[agent.role] || '', agentStates[agent.status] || ''].join(' ').toLowerCase();
+    return hay.includes(query);
+  });
+
+  if (!ordered.length) {
+    container.replaceChildren(el('div', 'drawer-empty', query ? '没有匹配的角色' : '暂无在岗角色，点击右上角「+ 新建」创建'));
+    return;
+  }
+
+  const cards = ordered.map(({ agent, depth }) => {
+    const pendingCount = (agent.pending_approvals ?? 0) + (agent.pending_interactions ?? 0);
+    const busy = agent.status === 'running' || agent.status === 'stopping';
+    const card = el('div', 'm-agent-card' + (busy ? ' is-running' : '') + (pendingCount ? ' has-approval' : '') + (agent.status === 'error' ? ' is-error' : ''));
+    card.dataset.depth = String(depth);
+    card.onclick = () => openChatModal(agent.id);
+
+    const avatar = el('div', 'm-agent-avatar', roleShort[agent.role] ?? '角');
+    avatar.dataset.role = agent.role;
+
+    const main = el('div', 'm-agent-main');
+    const titleRow = el('div', 'm-agent-title-row');
+    titleRow.append(el('span', 'm-agent-name', agent.name));
+    if (pendingCount > 0) {
+      titleRow.append(el('span', 'pill pill-approval', `待审 ${pendingCount}`));
+    }
+    const statusText = (busy && agent.active_started_at)
+      ? `${agentStates[agent.status] ?? agent.status} · ${formatElapsed(agent.active_started_at)}`
+      : (agentStates[agent.status] ?? agent.status);
+    const statusPill = el('span', 'pill pill-status', statusText);
+    statusPill.dataset.state = agent.status;
+    titleRow.append(statusPill);
+
+    const metaRow = el('div', 'm-agent-meta');
+    const eng = el('span', 'pill pill-engine', agent.engine);
+    eng.dataset.engine = agent.engine;
+    metaRow.append(eng);
+    if (agent.model) metaRow.append(el('span', 'm-agent-model', agent.model));
+    if (agent.queued_runs > 0) metaRow.append(el('span', 'm-agent-queue', `排队 ${agent.queued_runs}`));
+    if (agent.total_tokens > 0) metaRow.append(el('span', 'm-agent-tok', formatTokens(agent.total_tokens)));
+
+    main.append(titleRow, metaRow);
+
+    const right = el('div', 'm-agent-right');
+    if (busy) {
+      const stopBtn = el('button', 'm-stop-btn', '停止');
+      stopBtn.type = 'button';
+      stopBtn.disabled = agent.status === 'stopping';
+      stopBtn.onclick = async e => {
+        e.stopPropagation();
+        stopBtn.disabled = true;
+        try { await api('/agents/' + agent.id + '/stop', 'POST', {}); }
+        catch (err) { notifyGlobal(err.message); stopBtn.disabled = false; }
+      };
+      right.append(stopBtn);
+    } else {
+      right.append(el('span', 'm-chevron', '›'));
+    }
+
+    card.append(avatar, main, right);
+    return card;
+  });
+
+  container.replaceChildren(...cards);
+}
+
+function setMobileMode(mode) {
+  mobileMode = mode;
+  document.body.classList.toggle('mobile-canvas-mode', mode === 'canvas');
+  $('mnav-team')?.classList.toggle('is-active', mode === 'team' && !$('activity-drawer').classList.contains('is-open'));
+  $('mnav-canvas')?.classList.toggle('is-active', mode === 'canvas' && !$('activity-drawer').classList.contains('is-open'));
+  $('mnav-activity')?.classList.toggle('is-active', $('activity-drawer').classList.contains('is-open'));
+  if (mode === 'canvas') {
+    setTimeout(() => canvas.fitView(), 80);
+  }
+}
+
+$('mobile-search')?.addEventListener('input', renderMobileTeamList);
+$('mobile-new-agent')?.addEventListener('click', () => openAgentDialog());
+$('toggle-chat-config')?.addEventListener('click', () => {
+  $('chat-dialog').classList.toggle('is-mobile-config-open');
+});
+$('mnav-team')?.addEventListener('click', () => {
+  $('activity-drawer').classList.remove('is-open');
+  setMobileMode('team');
+});
+$('mnav-activity')?.addEventListener('click', () => {
+  const drawer = $('activity-drawer');
+  if (drawer.classList.contains('is-open')) {
+    drawer.classList.remove('is-open');
+    setMobileMode(mobileMode);
+  } else {
+    openActivityDrawer(approvalItems.length + interactionItems.length > 0 ? 'approvals' : 'all');
+    $('mnav-team')?.classList.remove('is-active');
+    $('mnav-canvas')?.classList.remove('is-active');
+    $('mnav-activity')?.classList.add('is-active');
+  }
+});
+$('mnav-canvas')?.addEventListener('click', () => {
+  $('activity-drawer').classList.remove('is-open');
+  setMobileMode('canvas');
+});
+$('mnav-settings')?.addEventListener('click', () => {
+  $('activity-drawer').classList.remove('is-open');
+  openSettingsDialog('remote');
+});
+$('close-drawer')?.addEventListener('click', () => {
+  setTimeout(() => setMobileMode(mobileMode), 0);
+});
 $('refresh-feishu').onclick = () => loadFeishu(false);
 $('feishu-form').addEventListener('input', () => { feishuDirty = true; });
 $('feishu-form').addEventListener('change', () => { feishuDirty = true; });
