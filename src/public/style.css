@@ -844,10 +844,11 @@ dialog::backdrop {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
   min-width: 0;
 }
-.agent-identity { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.agent-identity { display: flex; align-items: center; gap: 12px; min-width: 220px; flex: 1 1 220px; }
 .agent-avatar {
   width: 38px;
   height: 38px;
@@ -874,7 +875,7 @@ dialog::backdrop {
 
 .agent-heading-text { min-width: 0; }
 .agent-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.agent-title-row h2 { font-size: 16px; font-weight: 650; }
+.agent-title-row h2 { font-size: 16px; font-weight: 650; white-space: nowrap; }
 .agent-path {
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -884,7 +885,7 @@ dialog::backdrop {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.chat-header-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.chat-header-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex: 0 1 auto; }
 .close-chat-btn { width: 34px; height: 34px; border: 1px solid var(--border-subtle); }
 
 .session-pill {
@@ -903,7 +904,7 @@ dialog::backdrop {
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-secondary);
-  max-width: 110px;
+  max-width: 82px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
