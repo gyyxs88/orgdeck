@@ -13,6 +13,7 @@ import { HubCoordinator } from './coordinator.mjs';
 import { CronService, parseCron } from './cron.mjs';
 import { HubDatabase } from './db.mjs';
 import { createEngineOptions, efforts } from './engine-options.mjs';
+import { FeishuBridge } from './feishu-bridge.mjs';
 import { HubError } from './hub-error.mjs';
 import { LocalKeyProxy } from './key-proxy.mjs';
 import { listDirectories, listSshHosts, pickDirectory } from './local-fs.mjs';
@@ -227,6 +228,7 @@ export function createHubServer({
   cronIntervalMs, enableCron = true, engineOptions = createEngineOptions(), cliManager = createCliManager(),
   quotaService = createQuotaService(), gmSystemPrompt = defaultGmSystemPrompt,
   keyProxy = new LocalKeyProxy({ dataDir }), remoteBootstrap = { probeRemoteOpenCode, bootstrapRemoteOpenCode },
+  feishuBridge, enableFeishu = true,
 } = {}) {
   const internalToken = randomBytes(32).toString('hex');
   const uploadDir = resolve(dataDir, 'uploads');
@@ -255,6 +257,7 @@ export function createHubServer({
   const approvalRouter = new ApprovalRouter(db, scheduler, {
     escalationTimeoutMs: settings.approval_escalation_minutes * 60 * 1000,
   });
+  const feishu = feishuBridge ?? new FeishuBridge({ dataDir, uploadDir, db, scheduler, coordinator });
   if (!getAdapter || savedSettings.idle_session_minutes !== undefined) {
     scheduler.setIdleTimeoutMs(settings.idle_session_minutes * 60 * 1000);
   }
@@ -606,6 +609,13 @@ export function createHubServer({
         return reply(res, 200, keyProxy.getStatus());
       }
     }
+    if (pathname === '/api/feishu') {
+      if (method === 'GET') return reply(res, 200, feishu.getStatus());
+      if (method === 'PUT') return reply(res, 200, feishu.saveConfig(await readBody(req)));
+    }
+    if (method === 'POST' && pathname === '/api/feishu/test') {
+      return reply(res, 200, await feishu.sendTestNotification());
+    }
     if (method === 'POST' && pathname === '/api/ssh/probe') return reply(res, 200, await probeSsh(await readBody(req)));
     if (method === 'POST' && pathname === '/api/ssh/bootstrap') return reply(res, 200, await bootstrapSsh(await readBody(req)));
     if (pathname === '/api/settings') {
@@ -866,8 +876,10 @@ export function createHubServer({
   // Recovery launches real turns, which need the bound port for their MCP context.
   server.once('listening', () => approvalRouter.recover());
   cron.start();
+  if (enableFeishu) feishu.start();
 
   async function close() {
+    feishu.close();
     cron.stop();
     approvalRouter.close();
     coordinator.unsubscribe();
@@ -884,7 +896,7 @@ export function createHubServer({
     }
   }
 
-  return { server, scheduler, coordinator, approvalRouter, cron, db, keyProxy, close };
+  return { server, scheduler, coordinator, approvalRouter, cron, db, keyProxy, feishuBridge: feishu, close };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

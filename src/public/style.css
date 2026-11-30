@@ -3687,3 +3687,52 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
   background: rgba(255, 255, 255, 0.92);
   color: #0f172a;
 }
+
+/* Feishu Bot Settings Panel */
+.feishu-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.feishu-toggle-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 18px;
+  padding: 2px 0 4px;
+}
+.feishu-pairing-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.34);
+  color: #fde68a;
+  font-size: 12.5px;
+}
+.feishu-pairing-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.feishu-pairing-box code {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35);
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: #fff;
+}
+:root[data-theme="light"] .feishu-pairing-box {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.35);
+  color: #92400e;
+}
+:root[data-theme="light"] .feishu-pairing-box code {
+  background: rgba(217, 119, 6, 0.14);
+  color: #78350f;
+}

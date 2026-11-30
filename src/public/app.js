@@ -72,6 +72,9 @@ let keyProxyData = null;
 let keyProxyDraft = null;
 let keyProxyProvider = 'opencode-go';
 let keyProxyDirty = false;
+let feishuData = null;
+let feishuDirty = false;
+let feishuPollTimer = null;
 let activeDirInput = null;
 let activityVersion = 0;
 let settingsFormDirty = false;
@@ -3198,15 +3201,19 @@ document.addEventListener('keydown', event => {
 function renderSettingsTabs() {
   const isEngines = settingsTab === 'engines';
   const isKeyProxy = settingsTab === 'key-proxy';
+  const isFeishu = settingsTab === 'feishu';
   const isGeneral = settingsTab === 'general';
   $('settings-tab-engines').classList.toggle('is-active', isEngines);
   $('settings-tab-engines').setAttribute('aria-selected', String(isEngines));
   $('settings-tab-key-proxy').classList.toggle('is-active', isKeyProxy);
   $('settings-tab-key-proxy').setAttribute('aria-selected', String(isKeyProxy));
+  $('settings-tab-feishu').classList.toggle('is-active', isFeishu);
+  $('settings-tab-feishu').setAttribute('aria-selected', String(isFeishu));
   $('settings-tab-general').classList.toggle('is-active', isGeneral);
   $('settings-tab-general').setAttribute('aria-selected', String(isGeneral));
   $('settings-panel-engines').hidden = !isEngines;
   $('key-proxy-form').hidden = !isKeyProxy;
+  $('feishu-form').hidden = !isFeishu;
   $('platform-settings-form').hidden = !isGeneral;
 }
 
@@ -3383,6 +3390,91 @@ async function loadKeyProxy(forceReset = false) {
     if ($('settings-dialog').open && settingsTab === 'key-proxy') renderKeyProxyPanel();
   } catch (error) {
     report(error, 'key-proxy-notice');
+  } finally {
+    btn.disabled = false;
+    btn.classList.remove('spinning');
+  }
+}
+
+function renderFeishuPanel(resetInputs = false) {
+  const statusWrap = $('feishu-status');
+  const pairingBox = $('feishu-pairing-box');
+  const testBtn = $('feishu-test-btn');
+  if (!feishuData) {
+    statusWrap.replaceChildren(el('span', 'field-hint', '正在读取飞书长连接状态…'));
+    pairingBox.hidden = true;
+    testBtn.disabled = true;
+    return;
+  }
+
+  const stateMap = {
+    connected: { text: '已连接', cls: 'is-latest' },
+    connecting: { text: '连接中…', cls: 'is-update' },
+    reconnecting: { text: '重连中…', cls: 'is-missing' },
+    disconnected: { text: '未连接', cls: 'is-missing' },
+    disabled: { text: '未启用', cls: 'is-native' },
+  };
+  const info = stateMap[feishuData.state] ?? { text: feishuData.state || '未知', cls: 'is-native' };
+  const parts = [el('span', 'ver-badge ' + info.cls, info.text)];
+  if (feishuData.lastError) {
+    parts.push(el('span', 'act-err', feishuData.lastError));
+  } else if (feishuData.state === 'connected') {
+    const targetText = feishuData.targetAgentName ? `默认发给「${feishuData.targetAgentName}」` : '长连接正常';
+    parts.push(el('span', 'field-hint', feishuData.allowedOpenId ? `已绑定白名单 · ${targetText}` : `等待绑定老板账号 · ${targetText}`));
+  }
+  statusWrap.replaceChildren(...parts);
+  testBtn.disabled = !(feishuData.enabled && feishuData.allowedOpenId);
+
+  if (feishuData.enabled && !feishuData.allowedOpenId && feishuData.pairingCode) {
+    pairingBox.hidden = false;
+    const cmd = `/bind ${feishuData.pairingCode}`;
+    const codeEl = el('code', '', cmd);
+    const copyBtn = el('button', 'btn btn-subtle', '复制配对指令');
+    copyBtn.type = 'button';
+    copyBtn.style.height = '26px';
+    copyBtn.style.fontSize = '12px';
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(cmd);
+        notifyGlobal('已复制配对指令：' + cmd, 'success');
+      } catch {
+        notifyGlobal('请手动复制：' + cmd, 'info');
+      }
+    };
+    const left = el('div', 'feishu-pairing-text');
+    left.append(el('span', '', '尚未绑定老板账号，请在手机飞书私聊「OrgDeck」发送：'), codeEl);
+    pairingBox.replaceChildren(left, copyBtn);
+  } else {
+    pairingBox.hidden = true;
+    pairingBox.replaceChildren();
+  }
+
+  if (resetInputs || !feishuDirty) {
+    $('feishu-enabled').checked = Boolean(feishuData.enabled);
+    $('feishu-notify-all').checked = Boolean(feishuData.notifyAllAgents);
+    $('feishu-app-id').value = feishuData.appId || '';
+    $('feishu-app-secret').value = '';
+    $('feishu-app-secret').placeholder = feishuData.hasSecret
+      ? `已保存 ${feishuData.maskedSecret || '****'}（留空保持不变）`
+      : '粘贴应用 App Secret';
+    $('feishu-open-id').value = feishuData.allowedOpenId || '';
+  }
+}
+
+async function loadFeishu(resetInputs = false) {
+  const btn = $('refresh-feishu');
+  btn.disabled = true;
+  btn.classList.add('spinning');
+  clearTimeout(feishuPollTimer);
+  try {
+    feishuData = await api('/feishu');
+    if (resetInputs) feishuDirty = false;
+    if ($('settings-dialog').open && settingsTab === 'feishu') renderFeishuPanel(resetInputs);
+    if ($('settings-dialog').open && settingsTab === 'feishu' && feishuData.enabled && feishuData.state === 'connecting') {
+      feishuPollTimer = setTimeout(() => loadFeishu(false), 1500);
+    }
+  } catch (error) {
+    report(error, 'feishu-notice');
   } finally {
     btn.disabled = false;
     btn.classList.remove('spinning');
@@ -3589,21 +3681,28 @@ function openSettingsDialog(tab = 'engines') {
   settingsTab = tab;
   settingsFormDirty = false;
   keyProxyDirty = false;
+  feishuDirty = false;
   renderSettingsTabs();
   report(null, 'settings-notice');
   report(null, 'key-proxy-notice');
+  report(null, 'feishu-notice');
   if (!$('settings-dialog').open) $('settings-dialog').showModal();
   if (platformSettings) renderPlatformSettingsForm();
   loadPlatformSettings(false);
   loadEngineVersions(false);
   if (tab === 'key-proxy') loadKeyProxy(true);
+  if (tab === 'feishu') loadFeishu(true);
 }
 
 $('open-settings').onclick = () => openSettingsDialog('engines');
 $('close-settings-x').onclick = () => $('settings-dialog').close();
 $('cancel-settings').onclick = () => $('settings-dialog').close();
 $('cancel-key-proxy').onclick = () => $('settings-dialog').close();
-$('settings-dialog').onclose = () => nativeRequest?.abort();
+$('cancel-feishu').onclick = () => $('settings-dialog').close();
+$('settings-dialog').onclose = () => {
+  nativeRequest?.abort();
+  clearTimeout(feishuPollTimer);
+};
 bindBackdropClose($('settings-dialog'));
 $('settings-tab-engines').onclick = () => { settingsTab = 'engines'; renderSettingsTabs(); };
 $('settings-tab-key-proxy').onclick = () => {
@@ -3613,10 +3712,63 @@ $('settings-tab-key-proxy').onclick = () => {
   if (keyProxyData && keyProxyDraft) renderKeyProxyPanel();
   loadKeyProxy(false);
 };
+$('settings-tab-feishu').onclick = () => {
+  settingsTab = 'feishu';
+  renderSettingsTabs();
+  report(null, 'feishu-notice');
+  if (feishuData) renderFeishuPanel(false);
+  loadFeishu(!feishuDirty);
+};
 $('settings-tab-general').onclick = () => {
   settingsTab = 'general';
   renderSettingsTabs();
   if (!settingsFormDirty) renderPlatformSettingsForm();
+};
+$('refresh-feishu').onclick = () => loadFeishu(false);
+$('feishu-form').addEventListener('input', () => { feishuDirty = true; });
+$('feishu-form').addEventListener('change', () => { feishuDirty = true; });
+$('feishu-test-btn').onclick = async () => {
+  const btn = $('feishu-test-btn');
+  btn.disabled = true;
+  report(null, 'feishu-notice');
+  try {
+    await api('/feishu/test', 'POST');
+    report({ message: '测试卡片已发送到你的飞书，请查收！' }, 'feishu-notice', 'success');
+    notifyGlobal('测试消息已发送到飞书', 'success');
+  } catch (error) {
+    report(error, 'feishu-notice');
+  } finally {
+    btn.disabled = !(feishuData?.enabled && feishuData?.allowedOpenId);
+  }
+};
+$('feishu-form').onsubmit = async event => {
+  event.preventDefault();
+  const saveBtn = $('save-feishu');
+  saveBtn.disabled = true;
+  report(null, 'feishu-notice');
+  const payload = {
+    enabled: $('feishu-enabled').checked,
+    notifyAllAgents: $('feishu-notify-all').checked,
+    appId: $('feishu-app-id').value.trim(),
+    allowedOpenId: $('feishu-open-id').value.trim(),
+  };
+  const typedSecret = $('feishu-app-secret').value.trim();
+  if (typedSecret) payload.appSecret = typedSecret;
+  try {
+    feishuData = await api('/feishu', 'PUT', payload);
+    feishuDirty = false;
+    renderFeishuPanel(true);
+    report({ message: feishuData.enabled ? '飞书配置已保存，正在维护长连接' : '飞书机器人已停用并保存' }, 'feishu-notice', 'success');
+    notifyGlobal('飞书机器人配置已保存', 'success');
+    if (feishuData.enabled && feishuData.state === 'connecting') {
+      clearTimeout(feishuPollTimer);
+      feishuPollTimer = setTimeout(() => loadFeishu(false), 1500);
+    }
+  } catch (error) {
+    report(error, 'feishu-notice');
+  } finally {
+    saveBtn.disabled = false;
+  }
 };
 $('refresh-key-proxy').onclick = () => loadKeyProxy(false);
 $('kp-provider-select').onchange = event => {

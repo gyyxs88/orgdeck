@@ -613,6 +613,7 @@
             <span id="settings-updates-count" class="tab-count is-cron" hidden>0</span>
           </button>
           <button id="settings-tab-key-proxy" class="drawer-tab" type="button" role="tab" aria-selected="false">密钥代理</button>
+          <button id="settings-tab-feishu" class="drawer-tab" type="button" role="tab" aria-selected="false">飞书机器人</button>
           <button id="settings-tab-general" class="drawer-tab" type="button" role="tab" aria-selected="false">平台基本配置</button>
         </div>
       </div>
@@ -677,6 +678,66 @@
         <div class="modal-footer-right">
           <button id="cancel-key-proxy" class="btn btn-ghost" type="button">关闭</button>
           <button id="save-key-proxy" class="btn btn-primary" type="submit">保存代理配置</button>
+        </div>
+      </div>
+    </form>
+
+    <form id="feishu-form" class="modal-form" hidden>
+      <div class="modal-body">
+        <div class="settings-bar">
+          <div id="feishu-status" class="kp-status-bar">
+            <span class="field-hint">正在读取飞书长连接状态…</span>
+          </div>
+          <div class="feishu-bar-actions">
+            <button id="feishu-test-btn" class="btn btn-subtle" type="button">发送测试消息</button>
+            <button id="refresh-feishu" class="btn btn-subtle" type="button">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+              <span>刷新状态</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="feishu-pairing-box" class="feishu-pairing-box" hidden></div>
+
+        <div class="form-section">
+          <div class="feishu-toggle-row">
+            <label class="toggle-label">
+              <input id="feishu-enabled" name="enabled" type="checkbox">
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>启用飞书长连接机器人</span>
+            </label>
+            <label class="toggle-label" title="关闭时仅推送：总经理回复、飞书派发的任务结果、人工审批卡片及异常告警">
+              <input id="feishu-notify-all" name="notifyAllAgents" type="checkbox">
+              <span class="toggle-track" aria-hidden="true"></span>
+              <span>全员完工均推送</span>
+            </label>
+          </div>
+
+          <div class="field-grid two">
+            <label class="field">
+              <span>App ID</span>
+              <input id="feishu-app-id" name="appId" class="mono-input" placeholder="cli_xxxxxxxxxxxxxxxx" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>App Secret</span>
+              <input id="feishu-app-secret" name="appSecret" type="password" class="mono-input" placeholder="粘贴应用 App Secret" autocomplete="off">
+            </label>
+          </div>
+
+          <label class="field">
+            <span>老板 OpenID 白名单（单人专属锁）</span>
+            <input id="feishu-open-id" name="allowedOpenId" class="mono-input" placeholder="留空后在飞书私聊发送配对指令自动绑定，或手动填写 ou_..." autocomplete="off">
+            <small class="field-hint">仅允许此 OpenID 向机器人发指令和点击审批卡片；其他人发消息会被直接忽略。默认仅推送总经理回复、飞书发起的任务结果、待你审批的卡片和报错告警。</small>
+          </label>
+        </div>
+
+        <p id="feishu-notice" class="dialog-error" role="status"></p>
+      </div>
+      <div class="modal-footer">
+        <span class="field-hint">基于飞书官方 WebSocket 长连接，无需公网 IP 或 VPN</span>
+        <div class="modal-footer-right">
+          <button id="cancel-feishu" class="btn btn-ghost" type="button">关闭</button>
+          <button id="save-feishu" class="btn btn-primary" type="submit">保存飞书配置</button>
         </div>
       </div>
     </form>
