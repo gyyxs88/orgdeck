@@ -171,7 +171,11 @@ export function buildInteractionResponse(method, params, response) {
     case 'mcp_elicitation': {
       const action = cancelled ? 'cancel' : response.action;
       if (!['accept', 'decline', 'cancel'].includes(action)) throw new TypeError('action');
-      return { action, content: action === 'accept' ? response.content ?? null : null, _meta: null };
+      const requestedPersist = response._meta?.persist ?? response.persist;
+      const allowedPersist = Array.isArray(params?._meta?.persist) ? params._meta.persist : [];
+      const persist = action === 'accept' && typeof requestedPersist === 'string' && allowedPersist.includes(requestedPersist)
+        ? requestedPersist : null;
+      return { action, content: action === 'accept' ? response.content ?? null : null, _meta: persist ? { persist } : null };
     }
     case 'user_input': {
       const answers = cancelled ? {} : response.answers;

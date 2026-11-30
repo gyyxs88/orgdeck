@@ -1009,6 +1009,64 @@ dialog::backdrop {
 .turn-user-block { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
 .turn-meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-muted); }
 
+.turn-ephemeral-fold {
+  border-radius: 10px;
+  border: 1px dashed var(--border-subtle);
+  background: rgba(255, 255, 255, 0.018);
+  padding: 0;
+}
+.turn-ephemeral-fold[open] {
+  border-style: solid;
+  background: rgba(255, 255, 255, 0.024);
+}
+.ephemeral-fold-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-muted);
+  user-select: none;
+}
+.ephemeral-fold-summary::-webkit-details-marker { display: none; }
+.ephemeral-fold-summary::before {
+  content: '▸';
+  font-size: 10px;
+  color: var(--text-muted);
+  transition: transform 0.14s ease;
+  flex: none;
+}
+.turn-ephemeral-fold[open] > .ephemeral-fold-summary::before { transform: rotate(90deg); }
+.ephemeral-fold-summary:hover { color: var(--text-secondary); }
+.ephemeral-fold-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+  flex: none;
+}
+.ephemeral-fold-desc {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ephemeral-fold-meta {
+  flex: none;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+.ephemeral-fold-body {
+  padding: 8px 12px 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.ephemeral-fold-body > .turn { margin: 0; }
+
 .source-badge {
   padding: 1px 7px;
   border-radius: 99px;
@@ -3343,6 +3401,17 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
   color: #047857;
   background: rgba(5, 150, 105, 0.1);
   border-color: rgba(5, 150, 105, 0.25);
+}
+:root[data-theme="light"] .turn-ephemeral-fold {
+  background: rgba(15, 23, 42, 0.02);
+  border-color: rgba(15, 23, 42, 0.12);
+}
+:root[data-theme="light"] .turn-ephemeral-fold[open] {
+  background: rgba(15, 23, 42, 0.025);
+}
+:root[data-theme="light"] .ephemeral-fold-tag {
+  background: rgba(15, 23, 42, 0.06);
+  color: #475569;
 }
 :root[data-theme="light"] .code-block { background: #f8fafc; border-color: rgba(15, 23, 42, 0.12); }
 :root[data-theme="light"] .code-head { background: #eef2f7; color: #475569; }

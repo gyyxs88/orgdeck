@@ -92,9 +92,9 @@ const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'
 const instructions = '总经理负责派发、验收与决定后续安排，项目主管负责所辖项目与下属团队（可按需下设子项目主管或员工）。派发任务给下属后立即结束本轮待命，禁止轮询等待，下属完成后平台会自动回调通知你。' +
   '派活前可查看下属 session_input_tokens 与 session_turns，切无关新项目用 sessionMode: "fresh"，同项目进入下一阶段或上下文偏满时用 sessionMode: "handoff"，临时独立查询用 "ephemeral"。' +
   '对运行中的下属做补充或纠偏按三级处理：①轻度补充且下属为 Codex 时，用 steer_agent 无损插话；②非 Codex 引擎且无需打断当前步骤时，用 send_task(queue: true) 排队接续；③若下属方向严重偏离必须立刻止损，先显式调用 stop_agent 强停，再用 send_task 发送以「【纠偏】」开头的指令（同一会话会自动承接上下文）。' +
+  '创建 opencode-ssh 远端员工前，先调用 probe_remote_opencode 检查远端是否已安装 OpenCode 及可执行路径；未安装可调用 bootstrap_remote_opencode 一键安装；创建或更新时在 extra_config_json 中一并配置 sshHost、remoteBin、useKeyProxy: true 和 standaloneCli: true（沿用既有 opencode-orgdeck 包装脚本的旧任务除外）。' +
   '收到逐级审批（独立临时会话）时，常规安全操作可直接拍板，需要核对项目前因后果时再按提示里的 runId/agentId 调用 read_run 或 read_agent 按需查阅。' +
-  '收到逐级审批任务时，能自行决断的直接调用 decide_approval 放行或驳回；涉及高风险或拿不准的，附清晰建议调用 escalate_approval 升级给上级，处理完立即结束本轮。' +
-  '创建 opencode-ssh 远端员工前，先调用 probe_remote_opencode 检查远端是否已安装 OpenCode 及可执行路径；未安装可调用 bootstrap_remote_opencode 一键安装；创建或更新时在 extra_config_json 中一并配置 sshHost、remoteBin、useKeyProxy: true 和 standaloneCli: true（沿用既有 opencode-orgdeck 包装脚本的旧任务除外）。';
+  '收到逐级审批任务时，能自行决断的直接调用 decide_approval 放行或驳回；涉及高风险或拿不准的，附清晰建议调用 escalate_approval 升级给上级，处理完立即结束本轮。';
 const respond = (id, payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\n');
 const error = (id, code, message) => respond(id, { error: { code, message } });
 const remoteToolTimeouts = { probe_remote_opencode: 20000, bootstrap_remote_opencode: 125000 };

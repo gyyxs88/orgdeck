@@ -11,6 +11,8 @@ function forbidden() {
 }
 
 export class HubCoordinator {
+  #mergedCallbacks = new Set();
+
   constructor(db, scheduler, {
     maxChainDepth = Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 12), onChainDepthExceeded,
   } = {}) {
@@ -195,8 +197,12 @@ export class HubCoordinator {
     const target = this.db.getAgent(agent.auto_report_to);
     if (!target || target.archived) return;
 
+    // A superior that just completed a turn while its reporting subordinates still have
+    // active/queued/pending work will wake again when they finish; avoid bubbling intermediate noise.
+    if (run.status === 'completed' && this.db.hasActiveReportingSubordinates(agent.id)) return;
+
     const idempotencyKey = 'callback:' + run.id;
-    if (this.db.findRunByKey(idempotencyKey)) return;
+    if (this.#mergedCallbacks.has(idempotencyKey) || this.db.findRunByKey(idempotencyKey)) return;
     const chainDepth = run.chain_depth + 1;
     if (chainDepth > this.maxChainDepth) {
       const message = this.depthMessage(chainDepth);
@@ -209,6 +215,17 @@ export class HubCoordinator {
       run_id: run.id, status: run.status, final_text: summarize(run.final_text, 3000),
       error_message: summarize(run.error_message), log_path: run.log_path,
     }, null, 2);
+
+    const coalesced = this.db.mergeQueuedCallback(target.id, { report, runId: run.id, chainDepth });
+    if (coalesced) {
+      this.#mergedCallbacks.add(idempotencyKey);
+      if (this.#mergedCallbacks.size > 500) {
+        const oldest = this.#mergedCallbacks.values().next().value;
+        this.#mergedCallbacks.delete(oldest);
+      }
+      return;
+    }
+
     this.scheduler.sendTask(target.id, '收到下属轮次的自动汇报，请验收或决定后续安排。\n' + report, {
       source: 'callback', queue: true, idempotencyKey, parentRunId: run.id, chainDepth,
     });

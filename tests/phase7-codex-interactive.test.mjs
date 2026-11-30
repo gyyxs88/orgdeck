@@ -253,6 +253,34 @@ test('Phase 7 approvals and questions stay running until REST responses reach Co
   assert.equal(persisted.filter(entry => entry.type === 'interaction_resolved').length, choices.length);
 });
 
+test('mcp_elicitation response forwards allowed session persist metadata only when permitted by request', async () => {
+  const { buildInteractionResponse } = await import('../src/adapters/codex-app-server.mjs');
+  assert.deepEqual(
+    buildInteractionResponse(
+      'mcpServer/elicitation/request',
+      { _meta: { persist: ['session', 'always'] } },
+      { action: 'accept', content: { ok: true }, _meta: { persist: 'session' } }
+    ),
+    { action: 'accept', content: { ok: true }, _meta: { persist: 'session' } }
+  );
+  assert.deepEqual(
+    buildInteractionResponse(
+      'mcpServer/elicitation/request',
+      { _meta: { persist: ['session'] } },
+      { action: 'accept', persist: 'always' }
+    ),
+    { action: 'accept', content: null, _meta: null }
+  );
+  assert.deepEqual(
+    buildInteractionResponse(
+      'mcpServer/elicitation/request',
+      { _meta: { persist: ['session'] } },
+      { action: 'decline', _meta: { persist: 'session' } }
+    ),
+    { action: 'decline', content: null, _meta: null }
+  );
+});
+
 test('Phase 7 interrupt and stop-all dismiss pending requests and keep healthy Codex connections', async t => {
   const hub = await fixture(t);
   const agent = await hub.add();

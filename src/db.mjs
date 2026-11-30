@@ -419,6 +419,41 @@ export class HubDatabase {
     `).get(agentId);
   }
 
+  hasActiveReportingSubordinates(agentId) {
+    return Boolean(this.sqlite.prepare(`
+      SELECT 1 FROM runs AS run
+      JOIN agents AS child ON child.id = run.agent_id
+      WHERE child.archived = 0
+        AND child.id != ?
+        AND child.auto_report_to = ?
+        AND run.status IN ('running', 'queued', 'pending_approval')
+        AND run.source NOT IN ('approval', 'handoff')
+      LIMIT 1
+    `).get(agentId, agentId));
+  }
+
+  mergeQueuedCallback(agentId, { report, runId, chainDepth, maxBatch = 6 }) {
+    return this.transaction(() => {
+      const existing = this.sqlite.prepare(`
+        SELECT * FROM runs
+        WHERE agent_id = ? AND status = 'queued' AND source = 'callback' AND idempotency_key LIKE 'callback:%'
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+      `).get(agentId);
+      if (!existing) return null;
+      if (existing.prompt.includes(`"run_id": "${runId}"`)) return { merged: existing, duplicate: true };
+      const count = (existing.prompt.match(/"run_id": "/g) ?? []).length;
+      if (count >= maxBatch) return null;
+      const splitAt = existing.prompt.indexOf('\n');
+      const body = splitAt >= 0 ? existing.prompt.slice(splitAt + 1) : existing.prompt;
+      const mergedPrompt = `收到 ${count + 1} 条下属轮次的自动汇报（已自动合并），请统一验收或决定后续安排。\n${body}\n\n---\n${report}`;
+      const merged = this.sqlite.prepare(`
+        UPDATE runs SET prompt = ?, chain_depth = max(chain_depth, ?)
+        WHERE id = ? AND status = 'queued' RETURNING *
+      `).get(mergedPrompt, chainDepth, existing.id);
+      return merged ? { merged, duplicate: false } : null;
+    });
+  }
+
   cancelQueuedRun(id, reason = 'resolved') {
     return this.transaction(() => {
       const run = this.sqlite.prepare(`

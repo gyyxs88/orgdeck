@@ -111,3 +111,87 @@ test('callbacks skip null, missing, archived and self targets', async t => {
   }
   assert.deepEqual(db.listRuns(manager.id).map(run => run.source), Array(4).fill('user'));
 });
+
+test('suppresses intermediate manager callback while reporting subordinates are still active, then reports once settled', async t => {
+  const hub = await testHub(t);
+  const { db, scheduler, turns, finish } = hub;
+  const [gm] = db.listAgents();
+  const manager = addManager(hub, gm);
+  const worker = db.createAgent({
+    name: '执行员', role: 'worker', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: manager.id, auto_report_to: manager.id,
+  });
+
+  // Manager runs and dispatches a task to its worker before ending its own turn.
+  const managerTurn1 = scheduler.sendTask(manager.id, '派活给执行员').run;
+  await until(() => turns.get(manager.id));
+  const workerTurn = scheduler.sendTask(worker.id, '干活', { source: 'manager', parentRunId: managerTurn1.id, chainDepth: 1 }).run;
+  await until(() => turns.get(worker.id));
+
+  // Manager finishes while worker is still running -> should NOT bubble to GM.
+  finish(manager.id, { text: '已派活，等待执行员' });
+  await until(() => db.getRun(managerTurn1.id).status === 'completed');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(db.listRuns(gm.id).length, 0);
+
+  // Worker finishes -> wakes manager via callback; manager finishes with no active subordinates -> reports to GM once.
+  finish(worker.id, { text: '执行完毕' });
+  await until(() => turns.get(manager.id));
+  finish(manager.id, { text: '全部验收完成' });
+  const gmTurn = await until(() => turns.get(gm.id));
+  assert.equal(db.listRuns(gm.id).length, 1);
+  assert.match(gmTurn.prompt, /全部验收完成/);
+  finish(gm.id);
+  await until(() => db.listRuns(gm.id)[0].status === 'completed');
+
+  // If manager FAILS while a subordinate is still running, failure must still report immediately.
+  const workerTurn2 = scheduler.sendTask(worker.id, '第二轮干活').run;
+  await until(() => turns.get(worker.id));
+  const managerFail = scheduler.sendTask(manager.id, '会失败的轮次').run;
+  await until(() => turns.get(manager.id));
+  finish(manager.id, { error: '模型报错' });
+  await until(() => turns.get(gm.id));
+  assert.equal(db.listRuns(gm.id).length, 2);
+  finish(gm.id);
+  finish(worker.id);
+  await until(() => db.getRun(workerTurn2.id).status === 'completed');
+});
+
+test('coalesces multiple queued callbacks for a busy GM into one combined turn', async t => {
+  const hub = await testHub(t);
+  const { db, scheduler, turns, finish } = hub;
+  const [gm] = db.listAgents();
+  const m1 = addManager(hub, gm, { name: '主管甲' });
+  const m2 = addManager(hub, gm, { name: '主管乙' });
+
+  // GM is busy on its own turn.
+  const gmBusy = scheduler.sendTask(gm.id, '老板正在和总经理沟通').run;
+  await until(() => turns.get(gm.id));
+
+  // Both managers finish while GM is busy.
+  const r1 = scheduler.sendTask(m1.id, '任务甲').run;
+  const r2 = scheduler.sendTask(m2.id, '任务乙').run;
+  await until(() => turns.get(m1.id) && turns.get(m2.id));
+  finish(m1.id, { text: '甲已完成' });
+  await until(() => db.findRunByKey('callback:' + r1.id));
+  finish(m2.id, { text: '乙已完成' });
+  await until(() => db.getRun(r2.id).status === 'completed');
+  await new Promise(resolve => setTimeout(resolve, 40));
+
+  // Only ONE queued callback run exists for GM, containing both reports.
+  const gmRuns = db.listRuns(gm.id);
+  assert.equal(gmRuns.length, 2);
+  assert.equal(gmRuns[1].status, 'queued');
+  assert.match(gmRuns[1].prompt, /收到 2 条下属轮次的自动汇报/);
+  assert.match(gmRuns[1].prompt, /主管甲/);
+  assert.match(gmRuns[1].prompt, /主管乙/);
+  assert.match(gmRuns[1].prompt, /甲已完成/);
+  assert.match(gmRuns[1].prompt, /乙已完成/);
+
+  // Finishing GM wakes it once with the combined report.
+  finish(gm.id);
+  const combinedTurn = await until(() => turns.get(gm.id));
+  assert.equal(combinedTurn.prompt, gmRuns[1].prompt);
+  finish(gm.id);
+  await until(() => db.getRun(gmRuns[1].id).status === 'completed');
+});

@@ -704,6 +704,17 @@ function buildAnswerFooter(finishedAt, status, copyText) {
   return foot;
 }
 
+function summarizeEphemeralTurn(run, replyText) {
+  if (run.source === 'approval' && run.prompt) {
+    const initiator = run.prompt.match(/发起方：([^\n·]+)/)?.[1]?.trim();
+    const kind = run.prompt.match(/请求类型：([^\n]+)/)?.[1]?.trim();
+    const parts = [initiator, kind].filter(Boolean);
+    if (parts.length) return parts.join(' · ');
+  }
+  const raw = (replyText || run.prompt || '').replace(/\s+/g, ' ').trim();
+  return raw.length > 56 ? raw.slice(0, 56) + '…' : raw;
+}
+
 function renderHistory() {
   const history = $('history');
   if (hasActiveSelectionIn(history)) {
@@ -713,6 +724,7 @@ function renderHistory() {
   historyDeferred = false;
   const focusState = captureFocusState(history);
   const openKeys = new Set([...history.querySelectorAll('details.trace-item[open]')].map(d => d.dataset.key));
+  const openEphemeralKeys = new Set([...history.querySelectorAll('details.turn-ephemeral-fold[open]')].map(d => d.dataset.key));
   const prevTraceGroups = new Map(
     [...history.querySelectorAll('details.trace-group')].map(d => {
       const list = d.querySelector(':scope > .trace-list');
@@ -921,7 +933,33 @@ function renderHistory() {
     }
 
     if (assistantBlock.childNodes.length) article.append(assistantBlock);
-    turns.push(article);
+
+    const isEphemeralFoldable = (run.session_mode === 'ephemeral' || run.source === 'approval') &&
+      !['running', 'queued', 'pending_approval', 'failed'].includes(status);
+    if (isEphemeralFoldable) {
+      const fold = el('details', 'turn turn-ephemeral-fold');
+      const foldKey = 'ephemeral:' + run.id;
+      fold.dataset.key = foldKey;
+      fold.open = openEphemeralKeys.has(foldKey);
+      const summary = el('summary', 'ephemeral-fold-summary');
+      const tag = el('span', 'ephemeral-fold-tag', runSources[run.source] ?? run.source);
+      tag.dataset.source = run.source;
+      const desc = summarizeEphemeralTurn(run, replyText);
+      const dur = run.started_at && finishedAt ? formatDuration(Math.max(0, Date.parse(finishedAt) - Date.parse(run.started_at))) : '';
+      const metaText = [
+        runStates[status] ?? status,
+        dur,
+        run.total_tokens > 0 ? formatTokens(run.total_tokens) + ' tok' : '',
+        formatChatTimestamp(finishedAt || run.created_at),
+      ].filter(Boolean).join(' · ');
+      summary.append(tag, el('span', 'ephemeral-fold-desc', desc || '临时会话轮次'), el('span', 'ephemeral-fold-meta', metaText));
+      const body = el('div', 'ephemeral-fold-body');
+      body.append(article);
+      fold.append(summary, body);
+      turns.push(fold);
+    } else {
+      turns.push(article);
+    }
   }
 
   history.replaceChildren(...(turns.length ? turns : [renderEmptyState()]));
@@ -2122,47 +2160,60 @@ function buildInteractionCard(item, { showAgent = false } = {}) {
       }
     }
     const actions = el('div', 'act-actions');
+    const canPersistSession = Array.isArray(params._meta?.persist) && params._meta.persist.includes('session');
     const b1 = el('button', 'act-btn approve', '✓ 确认继续');
+    const bSession = canPersistSession ? el('button', 'act-btn approve', '✓ 本会话放行') : null;
     const b2 = el('button', 'act-btn reject', '✕ 拒绝');
-    for (const b of [b1, b2]) b.type = 'button';
-    b1.onclick = () => {
-      let content = null;
-      if (formInputs.size) {
-        content = {};
-        for (const [key, { input, type, required }] of formInputs) {
-          const raw = input.value.trim();
-          if (!raw) {
-            if (required) {
-              notifyGlobal(`请填写必填字段：${key}`);
-              input.focus();
-              return;
-            }
-            continue;
+    const allBtns = [b1, ...(bSession ? [bSession] : []), b2];
+    for (const b of allBtns) b.type = 'button';
+    const collectContent = () => {
+      if (!formInputs.size) return { ok: true, content: null };
+      const content = {};
+      for (const [key, { input, type, required }] of formInputs) {
+        const raw = input.value.trim();
+        if (!raw) {
+          if (required) {
+            notifyGlobal(`请填写必填字段：${key}`);
+            input.focus();
+            return { ok: false };
           }
-          if (type === 'boolean') {
-            if (!['true', 'false'].includes(raw.toLowerCase())) {
-              notifyGlobal(`字段 ${key} 需要填写 true 或 false`);
-              input.focus();
-              return;
-            }
-            content[key] = raw.toLowerCase() === 'true';
-          } else if (type === 'number' || type === 'integer') {
-            const parsed = Number(raw);
-            if (!Number.isFinite(parsed) || (type === 'integer' && !Number.isInteger(parsed))) {
-              notifyGlobal(`字段 ${key} 需要填写有效${type === 'integer' ? '整数' : '数字'}`);
-              input.focus();
-              return;
-            }
-            content[key] = parsed;
-          } else {
-            content[key] = input.value;
+          continue;
+        }
+        if (type === 'boolean') {
+          if (!['true', 'false'].includes(raw.toLowerCase())) {
+            notifyGlobal(`字段 ${key} 需要填写 true 或 false`);
+            input.focus();
+            return { ok: false };
           }
+          content[key] = raw.toLowerCase() === 'true';
+        } else if (type === 'number' || type === 'integer') {
+          const parsed = Number(raw);
+          if (!Number.isFinite(parsed) || (type === 'integer' && !Number.isInteger(parsed))) {
+            notifyGlobal(`字段 ${key} 需要填写有效${type === 'integer' ? '整数' : '数字'}`);
+            input.focus();
+            return { ok: false };
+          }
+          content[key] = parsed;
+        } else {
+          content[key] = input.value;
         }
       }
-      respondInteractionAction(item.id, { action: 'accept', content }, [b1, b2]);
+      return { ok: true, content };
     };
-    b2.onclick = () => respondInteractionAction(item.id, { action: 'decline' }, [b1, b2]);
-    actions.append(b1, b2);
+    b1.onclick = () => {
+      const res = collectContent();
+      if (!res.ok) return;
+      respondInteractionAction(item.id, { action: 'accept', content: res.content }, allBtns);
+    };
+    if (bSession) {
+      bSession.onclick = () => {
+        const res = collectContent();
+        if (!res.ok) return;
+        respondInteractionAction(item.id, { action: 'accept', content: res.content, _meta: { persist: 'session' } }, allBtns);
+      };
+    }
+    b2.onclick = () => respondInteractionAction(item.id, { action: 'decline' }, allBtns);
+    actions.append(...allBtns);
     card.append(actions);
   } else if (item.kind === 'user_input') {
     const questions = Array.isArray(params.questions) ? params.questions : [];
