@@ -438,3 +438,83 @@ test('MCP steer_agent lets superiors steer running interactive subordinates and 
   await managerMcp.expectError('steer_agent', { agentId: nonSteerWorker.id, prompt: '不支持插话' }, 400, 'STEER_UNSUPPORTED');
   hub.finish(nonSteerWorker.id);
 });
+
+test('MCP report_to_superior sends urgent or stage reports even while other subordinates run, avoids duplicate callbacks, and preserves later work reports', async t => {
+  const hub = await testHub(t);
+  const [gm] = hub.db.listAgents();
+  const manager = hub.db.createAgent({
+    name: 'A经理', role: 'manager', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: gm.id, auto_report_to: gm.id,
+  });
+  const worker2 = hub.db.createAgent({
+    name: '执行员2', role: 'worker', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: manager.id, auto_report_to: manager.id,
+  });
+  const gmMcp = await connect(t, hub, gm);
+  await gmMcp.expectError('report_to_superior', { summary: '总经理没有上级' }, 400, 'NO_SUPERIOR');
+
+  // Manager is running while worker2 is still busy; another ordinary callback is already queued for GM.
+  const managerMcp1 = await connect(t, hub, manager);
+  const managerTurn1 = hub.turns.get(manager.id);
+  const w2Run = hub.scheduler.sendTask(worker2.id, '任务2进行中', { source: 'manager', parentRunId: managerTurn1.context.runId, chainDepth: 1 }).run;
+  await until(() => hub.turns.get(worker2.id));
+  hub.scheduler.sendTask(gm.id, '普通排队汇报', { source: 'callback', queue: true, priority: 0, idempotencyKey: 'callback:other' });
+
+  // Urgent proactive report reaches GM immediately with priority 3 and does NOT get merged into ordinary callback.
+  const urgentRes = await managerMcp1.call('report_to_superior', { summary: '第1项紧急工作已完成，请验收', urgent: true });
+  assert.equal(urgentRes.ok, true);
+  assert.equal(urgentRes.targetAgentId, gm.id);
+  assert.equal(urgentRes.urgent, true);
+  assert.equal(urgentRes.merged, false);
+  assert.equal(hub.db.getRun(urgentRes.runId).priority, 3);
+
+  // Finishing GM wakes urgent report BEFORE ordinary queued callback.
+  hub.finish(gm.id);
+  const nextGmTurn = await until(() => hub.turns.get(gm.id));
+  assert.match(nextGmTurn.prompt, /主动紧急汇报/);
+  assert.match(nextGmTurn.prompt, /第1项紧急工作已完成/);
+  hub.finish(gm.id);
+  await until(() => hub.turns.get(gm.id)?.prompt === '普通排队汇报');
+  hub.finish(gm.id);
+  await until(() => hub.db.getAgent(gm.id).status === 'idle');
+
+  // Finish managerTurn1 while worker2 still runs, then finish worker2 and settle.
+  hub.finish(manager.id, { text: '已上报紧急任务，继续等任务2' });
+  await until(() => hub.db.getAgent(manager.id).status === 'idle');
+  hub.finish(worker2.id, { text: '任务2完成' });
+  await until(() => hub.turns.get(manager.id));
+  hub.finish(manager.id, { text: '任务2也已完成' });
+  await until(() => hub.turns.get(gm.id));
+  hub.finish(gm.id);
+  await until(() => hub.db.getAgent(gm.id).status === 'idle');
+
+  // Case A: manager proactively reports and ends turn with NO further tool_call -> NO duplicate end-of-turn callback.
+  const runsBeforeA = hub.db.listRuns(gm.id).length;
+  const managerMcpA = await connect(t, hub, manager);
+  const stageA = await managerMcpA.call('report_to_superior', { summary: '阶段汇报A' });
+  assert.equal(stageA.ok, true);
+  await until(() => hub.turns.get(gm.id));
+  hub.finish(gm.id);
+  await until(() => hub.db.getAgent(gm.id).status === 'idle');
+  hub.finish(manager.id, { text: '已汇报' });
+  await until(() => hub.db.getAgent(manager.id).status === 'idle');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(hub.db.listRuns(gm.id).length, runsBeforeA + 1);
+
+  // Case B: manager proactively reports mid-turn, then does MORE tool work before ending -> end-of-turn callback STILL fires!
+  const runsBeforeB = hub.db.listRuns(gm.id).length;
+  const managerMcpB = await connect(t, hub, manager);
+  const managerTurnB = hub.turns.get(manager.id);
+  await managerMcpB.call('report_to_superior', { summary: '串行任务1完成', urgent: true });
+  await until(() => hub.turns.get(gm.id));
+  hub.finish(gm.id);
+  await until(() => hub.db.getAgent(gm.id).status === 'idle');
+  const runB = hub.db.getRun(managerTurnB.context.runId);
+  hub.scheduler.recordRunEvent(runB, 'tool_call', { name: 'exec_command', input: { cmd: 'work-task-2' } });
+  hub.finish(manager.id, { text: '串行任务2和3全部完成' });
+  const finalGmTurn = await until(() => hub.turns.get(gm.id));
+  assert.match(finalGmTurn.prompt, /串行任务2和3全部完成/);
+  assert.equal(hub.db.listRuns(gm.id).length, runsBeforeB + 2);
+  hub.finish(gm.id);
+  await until(() => hub.db.getAgent(gm.id).status === 'idle');
+});

@@ -12,6 +12,8 @@ function forbidden() {
 
 export class HubCoordinator {
   #mergedCallbacks = new Set();
+  #proactiveReportedSeq = new Map();
+  #proactiveSeq = 0;
 
   constructor(db, scheduler, {
     maxChainDepth = Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 12), onChainDepthExceeded,
@@ -191,6 +193,62 @@ export class HubCoordinator {
     });
   }
 
+  reportToSuperior(caller, parentRun, { summary, urgent = false }) {
+    if (typeof summary !== 'string' || !summary.trim()) {
+      throw new HubError(400, 'INVALID_INPUT', '请填写汇报内容 summary');
+    }
+    const targetId = caller.auto_report_to || caller.parent_agent_id;
+    if (!targetId || targetId === caller.id) {
+      throw new HubError(400, 'NO_SUPERIOR', '当前角色没有配置上级汇报对象');
+    }
+    const target = this.db.getAgent(targetId);
+    if (!target || target.archived) {
+      throw new HubError(409, 'SUPERIOR_UNAVAILABLE', '上级汇报对象不存在或已归档');
+    }
+    const chainDepth = parentRun.chain_depth + 1;
+    if (chainDepth > this.maxChainDepth) {
+      const message = this.depthMessage(chainDepth);
+      this.onChainDepthExceeded?.(parentRun, message);
+      throw new HubError(409, 'CHAIN_DEPTH_EXCEEDED', message);
+    }
+
+    const reportId = `${parentRun.id}:proactive:${++this.#proactiveSeq}`;
+    const report = JSON.stringify({
+      agent_name: caller.name, agent_id: caller.id, cwd: caller.cwd, engine: caller.engine,
+      run_id: parentRun.id, report_id: reportId, status: 'in_progress', proactive: true, urgent: Boolean(urgent),
+      summary: summarize(summary.trim(), 3000),
+    }, null, 2);
+
+    this.#proactiveReportedSeq.set(parentRun.id, this.db.nextEventSeq(parentRun.id) - 1);
+    if (this.#proactiveReportedSeq.size > 500) {
+      const oldest = this.#proactiveReportedSeq.keys().next().value;
+      this.#proactiveReportedSeq.delete(oldest);
+    }
+
+    if (!urgent) {
+      const coalesced = this.db.mergeQueuedCallback(target.id, { report, runId: reportId, chainDepth });
+      if (coalesced) {
+        return {
+          ok: true, targetAgentId: target.id, targetAgentName: target.name,
+          runId: coalesced.merged.id, status: coalesced.merged.status, merged: true, urgent: false,
+        };
+      }
+    }
+
+    const header = urgent
+      ? '收到下属的主动紧急汇报，请优先查阅或拍板。'
+      : '收到下属的主动阶段汇报，请查阅或决定后续安排。';
+    const { run } = this.scheduler.sendTask(target.id, header + '\n' + report, {
+      source: 'callback', queue: true, priority: urgent ? 3 : 0,
+      idempotencyKey: (urgent ? 'urgent:' : 'callback:') + reportId,
+      parentRunId: parentRun.id, chainDepth,
+    });
+    return {
+      ok: true, targetAgentId: target.id, targetAgentName: target.name,
+      runId: run.id, status: run.status, merged: false, urgent: Boolean(urgent),
+    };
+  }
+
   report(run) {
     if (run.source === 'approval' || run.source === 'handoff') return;
     const agent = this.db.getAgent(run.agent_id);
@@ -198,9 +256,19 @@ export class HubCoordinator {
     const target = this.db.getAgent(agent.auto_report_to);
     if (!target || target.archived) return;
 
+    const reportedAtSeq = this.#proactiveReportedSeq.get(run.id);
+    this.#proactiveReportedSeq.delete(run.id);
+
     // A superior that just completed a turn while its reporting subordinates still have
     // active/queued/pending work will wake again when they finish; avoid bubbling intermediate noise.
     if (run.status === 'completed' && this.db.hasActiveReportingSubordinates(agent.id)) return;
+
+    // If this turn already sent a proactive report and did no further tool work before ending,
+    // skip the redundant end-of-turn automatic callback.
+    if (run.status === 'completed' && reportedAtSeq !== undefined) {
+      const laterEvents = this.db.listEvents(run.id).filter(event => event.seq > reportedAtSeq);
+      if (!laterEvents.some(event => event.type === 'tool_call')) return;
+    }
 
     const idempotencyKey = 'callback:' + run.id;
     if (this.#mergedCallbacks.has(idempotencyKey) || this.db.findRunByKey(idempotencyKey)) return;

@@ -520,6 +520,11 @@ export function createHubServer({
     if (name === 'list_ssh_hosts') return { hosts: await listSshHosts(sshHome) };
     if (name === 'probe_remote_opencode') return probeSsh(args);
     if (name === 'bootstrap_remote_opencode') return bootstrapSsh(args, { mcp: true });
+    if (name === 'report_to_superior') {
+      if (typeof args.summary !== 'string' || !args.summary.trim() || args.summary.length > 12000) invalid('summary');
+      if (args.urgent !== undefined && typeof args.urgent !== 'boolean') invalid('urgent');
+      return coordinator.reportToSuperior(caller, run, { summary: args.summary, urgent: args.urgent === true });
+    }
     if (['list_schedules', 'create_schedule', 'update_schedule', 'delete_schedule', 'run_schedule'].includes(name)) {
       return callScheduleMcp(caller, name, args);
     }
