@@ -14,7 +14,8 @@ const runStates = {
   queued: '排队中', running: '运行中', completed: '已完成', failed: '失败', stopped: '已停止',
   pending_approval: '待审批', rejected: '已驳回',
 };
-const runSources = { user: '人工', gm: '总经理派发', manager: '主管派发', callback: '自动汇报', cron: '定时任务', approval: '逐级审批', handoff: '压缩换班', system: '系统' };
+const runSources = { user: '人工', gm: '总经理派发', manager: '主管派发', callback: '自动汇报', cron: '定时任务', approval: '逐级审批', handoff: '压缩换班', compact: '原生压缩', system: '系统' };
+const nativeCompactEngines = new Set(['agy', 'codex', 'claude']);
 const sessionModeLabels = { ephemeral: '独立临时', fresh: '全新会话', handoff: '换班交接', continue: '沿用会话' };
 
 let allAgents = [];
@@ -541,6 +542,14 @@ function renderChatHeader(force = false) {
   $('session-id').textContent = displaySessionId || '尚未建立';
   $('session-id').title = displaySessionId || '';
   $('copy-session').disabled = !displaySessionId;
+  const compactSupported = nativeCompactEngines.has(agent.engine);
+  const compactBtn = $('compact-session');
+  if (compactBtn) {
+    compactBtn.disabled = !compactSupported || !agent.session_id || busy || Boolean(agent.archived);
+    compactBtn.title = compactSupported
+      ? `调用 ${agent.engine} 原生上下文压缩（原地折叠历史，保留当前会话）`
+      : `当前引擎（${agent.engine}）暂不支持 CLI 原生压缩，请使用「换班」`;
+  }
   $('handoff-session').disabled = !agent.session_id || busy || Boolean(agent.archived);
   $('reset-session').disabled = !agent.session_id || busy;
 
@@ -1313,6 +1322,23 @@ $('copy-session').onclick = async () => {
     setTimeout(() => { if ($('notice').textContent === '已复制会话 ID') report(); }, 1500);
   } catch (error) { report(error); }
 };
+
+$('compact-session')?.addEventListener('click', async () => {
+  const agent = currentAgent();
+  if (!agent?.session_id) return;
+  const btn = $('compact-session');
+  btn.disabled = true;
+  try {
+    await api('/agents/' + activeChatId + '/compact', 'POST', {});
+    notifyGlobal(`已为「${agent.name}」启动原生上下文压缩`, 'info');
+    await Promise.all([loadAgents(), loadHistory()]);
+    report();
+  } catch (error) {
+    report(error);
+  } finally {
+    renderChatHeader(false);
+  }
+});
 
 $('handoff-session').onclick = async () => {
   const agent = currentAgent();

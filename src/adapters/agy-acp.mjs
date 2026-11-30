@@ -73,12 +73,12 @@ export class AgyAcpAdapter {
     }
   }
 
-  runTurn(agent, prompt, { attachments = [], hubContext, onEvent, onInteraction, logWrite, sessionKey } = {}) {
+  runTurn(agent, prompt, { attachments = [], hubContext, onEvent, onInteraction, logWrite, sessionKey, compact = false } = {}) {
     if (this.#closing) throw new Error('Agy ACP adapter is closing');
     const key = sessionKey ?? agent.id;
     if (this.#turns.has(key)) throw new Error('Agy agent already has an active turn');
     const turn = {
-      key, ephemeral: Boolean(sessionKey),
+      key, ephemeral: Boolean(sessionKey), compact: Boolean(compact),
       seq: ++this.#turnSeq, onEvent, onInteraction, logWrite, text: '',
       permissions: new Set(), permissionController: new AbortController(),
     };
@@ -144,7 +144,8 @@ export class AgyAcpAdapter {
       if (turn.stopping || result.stopReason === 'cancelled') return this.#interrupted(turn);
       const baseUsage = result.usage ?? turn.usage;
       const usage = baseUsage || turn.contextUsage ? { ...baseUsage, ...turn.contextUsage } : undefined;
-      return { exitCode: 0, final: { text: turn.text, usage }, sessionId: session.id };
+      const finalText = turn.text.trim() ? turn.text : (turn.compact ? '✅ Agy 原生上下文压缩已完成（保留当前会话）。' : turn.text);
+      return { exitCode: 0, final: { text: finalText, usage }, sessionId: session.id };
     } catch (error) {
       const session = turn.session;
       if (session && (!session.id || error.code === 'AGY_ACP_TIMEOUT')) {

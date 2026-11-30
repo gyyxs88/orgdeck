@@ -9,6 +9,7 @@ import { HubError } from './hub-error.mjs';
 import { findUpload } from './uploads.mjs';
 
 export const sessionModes = ['continue', 'fresh', 'handoff', 'ephemeral'];
+export const nativeCompactEngines = new Set(['agy', 'codex', 'claude']);
 const handoffPrompt = '请用 800 字以内输出结构化《工作交接单》，包括：①当前目标与最新状态；' +
   '②已修改的关键文件与结论；③踩过的坑与硬性约束；④明确未完成的下一步。不要贴大段历史日志。';
 const noActiveSession = '当前角色尚未建立会话，无需换班';
@@ -285,6 +286,22 @@ export class AgentScheduler {
     this.#requireEngineAvailable(agent.engine);
     if (!agent.session_id) throw new HubError(409, 'NO_ACTIVE_SESSION', noActiveSession);
     const { run } = this.sendTask(agentId, handoffPrompt, { source, priority, sessionMode: 'continue', queue: true });
+    return { run };
+  }
+
+  compactAgent(agentId, { instructions = '', priority = 15 } = {}) {
+    this.#requireOpen();
+    const agent = this.db.getAgent(agentId);
+    if (!agent) throw new HubError(404, 'NOT_FOUND', '角色不存在');
+    if (agent.archived) throw new HubError(409, 'ARCHIVED', '请先取消归档');
+    this.#requireEngineAvailable(agent.engine);
+    if (!nativeCompactEngines.has(agent.engine)) {
+      throw new HubError(400, 'COMPACT_UNSUPPORTED', `当前引擎（${agent.engine}）暂不支持原生上下文压缩，请使用「换班」`);
+    }
+    if (!agent.session_id) throw new HubError(409, 'NO_ACTIVE_SESSION', noActiveSession);
+    const note = typeof instructions === 'string' ? instructions.trim() : '';
+    const prompt = note ? `/compact ${note}` : '/compact';
+    const { run } = this.sendTask(agentId, prompt, { source: 'compact', priority, sessionMode: 'continue', queue: true });
     return { run };
   }
 
@@ -740,14 +757,15 @@ export class AgentScheduler {
     try {
       fd = openSync(logPath, 'w');
       if (!active.stopping) {
-        if (active.run.source === 'handoff' && !agent.session_id) throw new Error(noActiveSession);
+        const isCompact = active.run.source === 'compact';
+        if ((active.run.source === 'handoff' || isCompact) && !agent.session_id) throw new Error(noActiveSession);
         const adapter = this.getAdapter(agent.engine);
         const interactive = adapter.interactive === true && typeof adapter.runTurn === 'function';
         const hubContext = agent.role === 'gm' || agent.role === 'manager'
           ? this.getHubContext?.(agent, active.run, { persistent: interactive && !active.parallel }) : undefined;
         const { imagePaths: attachments, fileAttachments } = this.#resolveAttachments(JSON.parse(active.run.attachments_json ?? '[]'));
         const promptSections = [];
-        if (!agent.session_id) {
+        if (!isCompact && !agent.session_id) {
           const systemPrompt = agent.system_prompt?.trim();
           if (systemPrompt) promptSections.push('【角色岗位说明书（请严格遵守）】\n' + systemPrompt);
           if (active.run.session_mode !== 'ephemeral' && active.run.session_mode !== 'fresh' && agent.handoff_pending === 1) {
@@ -756,8 +774,9 @@ export class AgentScheduler {
           }
         }
         const taskPrompt = this.#appendFileAttachments(active.run.prompt, fileAttachments);
-        const effectivePrompt = promptSections.length
-          ? [...promptSections, '【本轮任务】\n' + taskPrompt].join('\n\n') : taskPrompt;
+        const effectivePrompt = isCompact
+          ? active.run.prompt
+          : (promptSections.length ? [...promptSections, '【本轮任务】\n' + taskPrompt].join('\n\n') : taskPrompt);
         if (interactive) {
           const onEvent = ({ type, payload }) => {
             if (active.abandoned) return;
@@ -778,6 +797,7 @@ export class AgentScheduler {
             hubContext, attachments, onEvent,
             onInteraction: (info, options) => this.#registerInteraction(agent, active, info, options),
             logWrite,
+            compact: isCompact,
             ...(active.sessionKey && { sessionKey: active.sessionKey }),
           });
           active.steer = control.steer;
@@ -905,6 +925,14 @@ export class AgentScheduler {
           handoff_summary: summary, handoff_updated_at: finishedAt, handoff_pending: 1,
           session_id: null, session_turns: 0, session_input_tokens: 0, session_context_window: 0,
         });
+      } else if (updated.source === 'compact') {
+        if (status === 'completed') {
+          Object.assign(agentPatch, {
+            ...(sessionId ? { session_id: sessionId } : {}),
+            ...(contextUsage.context_tokens != null ? { session_input_tokens: contextUsage.context_tokens } : {}),
+            ...(contextUsage.context_window != null ? { session_context_window: contextUsage.context_window } : {}),
+          });
+        }
       } else if (updated.session_mode !== 'ephemeral' && saveSession) {
         const latestAgent = this.db.getAgent(agentId);
         Object.assign(agentPatch, {

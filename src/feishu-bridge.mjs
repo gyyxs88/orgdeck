@@ -463,6 +463,7 @@ export class FeishuBridge {
           '- `/agents` 或 `角色`：列出全部在岗角色',
           '- `/to 角色名` 或 `/to 角色名 消息`：切换默认对象或单次指定派活',
           '- `/gm`：切回默认与总经理对话',
+          '- `/compact [角色名]`：原地触发 CLI 原生上下文压缩（Agy/Codex/Claude）',
           '- `/steer 补充指令`：向运行中的 Codex 角色实时插话纠偏',
           '- `/stop [角色名]`：停止指定或当前角色',
           '- `/stopall`：全局急停所有运行中与排队任务',
@@ -525,6 +526,23 @@ export class FeishuBridge {
       }
       this.#targetAgentId = gm.id;
       await this.#api?.replyText(messageId, `已切回默认与「${gm.name}」对话。`);
+      return true;
+    }
+
+    const compactMatch = text.match(/^\/compact(?:\s+(.+))?$/i);
+    if (compactMatch) {
+      const target = compactMatch[1] ? this.#findAgentByName(compactMatch[1]) : this.#defaultTargetAgent();
+      if (!target) {
+        await this.#api?.replyText(messageId, `未找到要压缩的角色：${compactMatch[1] ?? ''}`);
+        return true;
+      }
+      try {
+        const { run } = this.#scheduler.compactAgent(target.id);
+        this.#feishuInitiatedRuns.add(run.id);
+        await this.#api?.replyText(messageId, `🗜️ 已为「${target.name}」启动原生上下文压缩（保留当前会话），完成后自动通知。`);
+      } catch (error) {
+        await this.#api?.replyText(messageId, `压缩「${target.name}」失败：${error.message}`);
+      }
       return true;
     }
 
@@ -739,6 +757,7 @@ export class FeishuBridge {
     }
 
     if (run.status !== 'completed') return;
+    if (run.source === 'compact' && !wasFeishu) return;
     const shouldNotify = agent.role === 'gm' || wasFeishu || this.#config.notifyAllAgents;
     if (!shouldNotify) return;
 

@@ -227,12 +227,12 @@ export class CodexAppServerAdapter extends CodexAdapter {
     }
   }
 
-  runTurn(agent, prompt, { attachments = [], hubContext, onEvent, onInteraction, logWrite, sessionKey } = {}) {
+  runTurn(agent, prompt, { attachments = [], hubContext, onEvent, onInteraction, logWrite, sessionKey, compact = false } = {}) {
     if (this.#closing) throw new Error('Codex adapter is closing');
     const key = sessionKey ?? agent.id;
     if (this.#turns.has(key)) throw new Error('Codex agent already has an active turn');
     const turn = {
-      agentId: key, ephemeral: Boolean(sessionKey),
+      agentId: key, ephemeral: Boolean(sessionKey), compact: Boolean(compact),
       onEvent, onInteraction, logWrite, ready: Promise.withResolvers(), completion: Promise.withResolvers(),
       interactions: new Map(), textByItem: new Map(),
     };
@@ -296,6 +296,10 @@ export class CodexAppServerAdapter extends CodexAdapter {
     turn.threadId = session.threadId;
     turn.startTotalUsage = session.lastTotalUsage;
     turn.startSent = true;
+    if (turn.compact) {
+      await this.#rpc(session, 'thread/compact/start', { threadId: turn.threadId });
+      return;
+    }
     const result = await this.#rpc(session, 'turn/start', {
       threadId: turn.threadId, input: turnInput(prompt, attachments), cwd, model, effort, serviceTier, approvalPolicy,
       ...(extraConfig(agent).keepDesktopPlugins !== true && { disabledPluginIds: desktopPlugins }),
@@ -464,7 +468,8 @@ export class CodexAppServerAdapter extends CodexAdapter {
       case 'turn/completed': {
         const status = params.turn.status;
         if (status === 'completed') {
-          const text = [...turn.textByItem.values()].filter(value => value?.trim()).join('\n\n');
+          let text = [...turn.textByItem.values()].filter(value => value?.trim()).join('\n\n');
+          if (!text && turn.compact) text = '✅ Codex 原生上下文压缩已完成（保留当前会话）。';
           this.#finishTurn(turn, { exitCode: 0, final: { text, usage: this.#buildTurnUsage(turn) } });
         } else if (status === 'interrupted') {
           this.#finishTurn(turn, { exitCode: 0, interrupted: true });

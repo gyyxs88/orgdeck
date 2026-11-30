@@ -250,7 +250,7 @@ export class HubCoordinator {
   }
 
   report(run) {
-    if (run.source === 'approval' || run.source === 'handoff') return;
+    if (run.source === 'approval' || run.source === 'handoff' || run.source === 'compact') return;
     const agent = this.db.getAgent(run.agent_id);
     if (!agent?.auto_report_to || agent.auto_report_to === agent.id) return;
     const target = this.db.getAgent(agent.auto_report_to);

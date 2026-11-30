@@ -852,7 +852,7 @@ export function createHubServer({
       return reply(res, 200, scheduler.respondInteraction(respondId, await readBody(req)));
     }
 
-    const match = pathname.match(/^\/api\/agents\/([^/]+)(?:\/(runs|send|stop|steer|handoff))?$/);
+    const match = pathname.match(/^\/api\/agents\/([^/]+)(?:\/(runs|send|stop|steer|handoff|compact))?$/);
     if (match) {
       const [, id, action] = match;
       if (method === 'GET' && action === 'runs') {
@@ -880,10 +880,20 @@ export function createHubServer({
           body.prompt = uploadedItems.every(item => item.kind === 'image') ? '请描述附图。' : '请查看并处理附带的文件。';
         }
         const { prompt, ...options } = taskFields(body);
+        const compactMatch = !attachmentIds.length ? prompt.trim().match(/^\/compact(?:\s+([\s\S]+))?$/i) : null;
+        if (compactMatch) {
+          const { run } = scheduler.compactAgent(id, { instructions: compactMatch[1] ?? '' });
+          return reply(res, 202, run);
+        }
         const result = scheduler.sendTask(id, prompt, { ...options, priority: 5, attachmentIds });
         return reply(res, result.duplicate ? 200 : 202, result.run);
       }
       if (method === 'POST' && action === 'handoff') return reply(res, 202, scheduler.handoffAgent(id).run);
+      if (method === 'POST' && action === 'compact') {
+        const body = await readBody(req, { allowEmpty: true });
+        if (body.instructions !== undefined && typeof body.instructions !== 'string') invalid('instructions');
+        return reply(res, 202, scheduler.compactAgent(id, { instructions: body.instructions ?? '' }).run);
+      }
       if (method === 'POST' && action === 'stop') {
         const body = await readBody(req, { allowEmpty: true });
         if (body.runId !== undefined && (typeof body.runId !== 'string' || !body.runId.trim())) invalid('runId');
