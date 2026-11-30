@@ -418,14 +418,24 @@ function openChatModal(agentId) {
   loadHistory().catch(report);
 }
 
+function bindBackdropClose(dialog, onClose = () => dialog.close()) {
+  let pressedOnBackdrop = false;
+  dialog.addEventListener('pointerdown', event => {
+    pressedOnBackdrop = event.target === dialog;
+  });
+  dialog.addEventListener('click', event => {
+    const shouldClose = pressedOnBackdrop && event.target === dialog;
+    pressedOnBackdrop = false;
+    if (shouldClose) onClose();
+  });
+}
+
 function closeChatModal() {
   if ($('chat-dialog').open) $('chat-dialog').close();
 }
 
 $('close-chat').onclick = closeChatModal;
-$('chat-dialog').addEventListener('click', event => {
-  if (event.target === $('chat-dialog')) closeChatModal();
-});
+bindBackdropClose($('chat-dialog'), closeChatModal);
 
 function renderChatHeader(force = false) {
   const agent = currentAgent();
@@ -1237,9 +1247,7 @@ $('view-handoff').onclick = openHandoffDialog;
 $('close-handoff-x').onclick = () => $('handoff-dialog').close();
 $('cancel-handoff').onclick = () => $('handoff-dialog').close();
 $('handoff-dialog').onclose = () => { handoffAgentId = null; };
-$('handoff-dialog').addEventListener('click', event => {
-  if (event.target === $('handoff-dialog')) $('handoff-dialog').close();
-});
+bindBackdropClose($('handoff-dialog'));
 $('handoff-form').onsubmit = async event => {
   event.preventDefault();
   const targetId = handoffAgentId;
@@ -1754,9 +1762,7 @@ $('directory-choose').onclick = () => {
 };
 
 $('lightbox-close').onclick = () => $('lightbox-dialog').close();
-$('lightbox-dialog').onclick = event => {
-  if (event.target === $('lightbox-dialog')) $('lightbox-dialog').close();
-};
+bindBackdropClose($('lightbox-dialog'));
 
 $('agent-form').onsubmit = async event => {
   event.preventDefault();
@@ -3039,9 +3045,7 @@ function openSearchDialog() {
 }
 
 $('open-search').onclick = openSearchDialog;
-$('search-dialog').addEventListener('click', event => {
-  if (event.target === $('search-dialog')) $('search-dialog').close();
-});
+bindBackdropClose($('search-dialog'));
 $('search-input').oninput = () => {
   searchIndex = 0;
   renderSearchResults();
@@ -3483,9 +3487,7 @@ $('close-settings-x').onclick = () => $('settings-dialog').close();
 $('cancel-settings').onclick = () => $('settings-dialog').close();
 $('cancel-key-proxy').onclick = () => $('settings-dialog').close();
 $('settings-dialog').onclose = () => nativeRequest?.abort();
-$('settings-dialog').addEventListener('click', event => {
-  if (event.target === $('settings-dialog')) $('settings-dialog').close();
-});
+bindBackdropClose($('settings-dialog'));
 $('settings-tab-engines').onclick = () => { settingsTab = 'engines'; renderSettingsTabs(); };
 $('settings-tab-key-proxy').onclick = () => {
   settingsTab = 'key-proxy';
