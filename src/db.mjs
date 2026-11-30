@@ -415,7 +415,17 @@ export class HubDatabase {
 
   nextQueued(agentId) {
     return this.sqlite.prepare(`
-      SELECT * FROM runs WHERE agent_id = ? AND status = 'queued' ORDER BY priority DESC, created_at, rowid LIMIT 1
+      SELECT * FROM runs
+      WHERE agent_id = ? AND status = 'queued' AND NOT (source = 'approval' AND session_mode = 'ephemeral')
+      ORDER BY priority DESC, created_at, rowid LIMIT 1
+    `).get(agentId);
+  }
+
+  nextQueuedApproval(agentId) {
+    return this.sqlite.prepare(`
+      SELECT * FROM runs
+      WHERE agent_id = ? AND status = 'queued' AND source = 'approval' AND session_mode = 'ephemeral'
+      ORDER BY priority DESC, created_at, rowid LIMIT 1
     `).get(agentId);
   }
 

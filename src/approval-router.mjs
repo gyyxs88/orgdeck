@@ -23,6 +23,7 @@ export function approvalRouting(reviewer, escalation_trail = []) {
 
 export class ApprovalRouter {
   #reviews = new Map();
+  #handledByRun = new Map();
   #attempt = randomUUID();
   #timeoutMs = 0;
   #unsubscribe;
@@ -80,12 +81,13 @@ export class ApprovalRouter {
     };
   }
 
-  checkDecision(caller, targetType, id) {
+  checkDecision(caller, targetType, id, callerRunId = null) {
     const target = this.#requirePending(targetType, id);
     if (!this.#mayDecide(caller, target.assigneeId, target.initiatorId, true)) this.#forbidden();
+    if (callerRunId) this.#handledByRun.set(id, callerRunId);
   }
 
-  escalate(targetType, id, { fromAgent, note, auto = false }) {
+  escalate(targetType, id, { fromAgent, note, auto = false, callerRunId = null }) {
     const target = this.#requirePending(targetType, id);
     if (!fromAgent?.id || fromAgent.id !== target.assigneeId || (!auto && fromAgent.id === target.initiatorId)) {
       this.#forbidden();
@@ -100,7 +102,8 @@ export class ApprovalRouter {
     const routing = approvalRouting(reviewer, trail);
     if (targetType === 'interaction') this.scheduler.updateInteractionRouting(id, routing);
     else this.db.updateRun(id, { approval_assignee_id: routing.assignee_agent_id, escalation_trail_json: JSON.stringify(trail) });
-    this.#clearReview(id, 'escalated');
+    if (callerRunId && !auto) this.#handledByRun.set(id, callerRunId);
+    this.#clearReview(id, 'escalated', { interruptRunning: auto });
 
     const payload = {
       targetType, id, runId: target.run.id, agentId: target.agentId, agentName: target.agentName, kind: target.kind,
@@ -265,12 +268,19 @@ export class ApprovalRouter {
     this.#autoEscalate(review, note);
   }
 
-  #clearReview(id, reason) {
+  #clearReview(id, reason, { interruptRunning } = {}) {
+    const handledBy = this.#handledByRun.get(id);
+    this.#handledByRun.delete(id);
     const review = this.#reviews.get(id);
     if (!review) return;
     clearTimeout(review.timer);
     this.#reviews.delete(id);
-    const cancelled = this.db.cancelQueuedRun(review.reviewRunId, reason);
-    if (cancelled) this.scheduler.publishEvent(cancelled.event);
+    const shouldInterrupt = interruptRunning ?? (handledBy !== review.reviewRunId);
+    if (shouldInterrupt) {
+      void this.scheduler.cancelApprovalRun(review.reviewRunId, reason).catch(console.error);
+    } else {
+      const cancelled = this.db.cancelQueuedRun(review.reviewRunId, reason);
+      if (cancelled) this.scheduler.publishEvent(cancelled.event);
+    }
   }
 }

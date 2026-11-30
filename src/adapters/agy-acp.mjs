@@ -73,16 +73,18 @@ export class AgyAcpAdapter {
     }
   }
 
-  runTurn(agent, prompt, { attachments = [], hubContext, onEvent, onInteraction, logWrite } = {}) {
+  runTurn(agent, prompt, { attachments = [], hubContext, onEvent, onInteraction, logWrite, sessionKey } = {}) {
     if (this.#closing) throw new Error('Agy ACP adapter is closing');
-    if (this.#turns.has(agent.id)) throw new Error('Agy agent already has an active turn');
+    const key = sessionKey ?? agent.id;
+    if (this.#turns.has(key)) throw new Error('Agy agent already has an active turn');
     const turn = {
+      key, ephemeral: Boolean(sessionKey),
       seq: ++this.#turnSeq, onEvent, onInteraction, logWrite, text: '',
       permissions: new Set(), permissionController: new AbortController(),
     };
-    this.#turns.set(agent.id, turn);
+    this.#turns.set(key, turn);
     turn.done = this.#run(agent, prompt, attachments, hubContext, turn)
-      .finally(() => this.#finish(agent.id, turn));
+      .finally(() => this.#finish(key, turn));
     return {
       done: turn.done,
       get child() { return turn.session?.child; },
@@ -98,7 +100,7 @@ export class AgyAcpAdapter {
       const { cwd } = agent;
       const hubEnv = hubEnvironment(context, {});
       const signature = JSON.stringify([args, agent.role, cwd, hubEnv]);
-      let session = this.sessions.get(agent.id);
+      let session = this.sessions.get(turn.key);
       if (session && (session.closing || session.signature !== signature || session.id !== (agent.session_id ?? null) ||
           (session.model != null && agent.model === null) || (session.effort != null && agent.effort === null))) {
         await this.#shutdown(session);
@@ -106,7 +108,7 @@ export class AgyAcpAdapter {
       }
       if (turn.stopping) return this.#interrupted(turn);
 
-      session ??= this.#launch(agent, args, signature, Boolean(context));
+      session ??= this.#launch(agent, turn.key, args, signature, Boolean(context));
       clearTimeout(session.idleTimer);
       session.idleTimer = undefined;
       turn.session = session;
@@ -174,10 +176,10 @@ export class AgyAcpAdapter {
     }
   }
 
-  #launch(agent, args, signature, hasHub) {
+  #launch(agent, sessionKey, args, signature, hasHub) {
     const child = spawnPiped(this.command, args, { cwd: agent.cwd, env: this.env });
     const session = { child, signature, hasHub, id: null, nextId: 0, pending: new Map() };
-    this.sessions.set(agent.id, session);
+    this.sessions.set(sessionKey, session);
     const exited = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
     child.on('error', error => { session.error = error; });
     const read = promise => promise.catch(error => {
@@ -186,7 +188,7 @@ export class AgyAcpAdapter {
     });
     session.closed = Promise.all([exited, read(this.#readStdout(session)), read(this.#readStderr(session))]).then(([{ code, signal }]) => {
       clearTimeout(session.idleTimer);
-      if (this.sessions.get(agent.id) === session) this.sessions.delete(agent.id);
+      if (this.sessions.get(sessionKey) === session) this.sessions.delete(sessionKey);
       const error = session.error ?? new Error('Agy ACP exited (' + (signal ?? code) + ')' +
         (session.lastStderr ? ': ' + session.lastStderr : ''));
       for (const request of session.pending.values()) request.reject(error);
@@ -344,15 +346,18 @@ export class AgyAcpAdapter {
     await turn.done;
   }
 
-  #finish(agentId, turn) {
+  #finish(sessionKey, turn) {
     try {
       this.#cancelPermissions(turn);
     } finally {
-      this.#turns.delete(agentId);
+      this.#turns.delete(sessionKey);
       const session = turn.session;
       if (session) {
         session.turn = undefined;
-        if (!session.closing && this.sessions.get(agentId) === session) this.#scheduleIdleShutdown(session);
+        if (!session.closing && this.sessions.get(sessionKey) === session) {
+          if (turn.ephemeral) void this.#shutdown(session).catch(console.error);
+          else this.#scheduleIdleShutdown(session);
+        }
       }
     }
   }

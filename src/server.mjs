@@ -394,7 +394,7 @@ export function createHubServer({
     if (agent.role === 'gm' && !db.listAgents(Boolean(agent.archived)).some(other => other.id !== id && other.role === 'gm')) {
       throw new HubError(409, 'LAST_GM', '不能删除唯一的总经理角色');
     }
-    if (scheduler.activeRuns.has(id)) throw new HubError(409, 'BUSY', '运行中的角色无法删除');
+    if (scheduler.hasActiveWork(id)) throw new HubError(409, 'BUSY', '运行中的角色无法删除');
     db.deleteAgent(id);
     await scheduler.evictSession?.(id);
   }
@@ -453,7 +453,7 @@ export function createHubServer({
     return schedule ? db.updateSchedule(schedule.id, fields) : db.createSchedule(fields);
   }
 
-  function callApprovalMcp(caller, name, args) {
+  function callApprovalMcp(caller, name, args, callerRun) {
     if (name === 'list_pending_approvals') {
       if (args.includeSubordinateReviews !== undefined && typeof args.includeSubordinateReviews !== 'boolean') {
         invalid('includeSubordinateReviews');
@@ -465,9 +465,9 @@ export function createHubServer({
     if (typeof id !== 'string' || !id.trim()) invalid('id');
     if (name === 'escalate_approval') {
       if (typeof args.note !== 'string' || !args.note.trim()) invalid('note');
-      return approvalRouter.escalate(targetType, id, { fromAgent: caller, note: args.note.trim() });
+      return approvalRouter.escalate(targetType, id, { fromAgent: caller, note: args.note.trim(), callerRunId: callerRun?.id ?? null });
     }
-    approvalRouter.checkDecision(caller, targetType, id);
+    approvalRouter.checkDecision(caller, targetType, id, callerRun?.id ?? null);
     if (targetType === 'interaction') return scheduler.respondInteraction(id, args.response);
     if (!['approve', 'reject'].includes(args.decision)) invalid('decision');
     if (args.reason !== undefined && typeof args.reason !== 'string') invalid('reason');
@@ -503,7 +503,7 @@ export function createHubServer({
     const { agent: caller, run } = coordinator.caller(callerId, runId);
     if (!args || typeof args !== 'object' || Array.isArray(args)) invalid('arguments');
     if (['list_pending_approvals', 'decide_approval', 'escalate_approval'].includes(name)) {
-      return callApprovalMcp(caller, name, args);
+      return callApprovalMcp(caller, name, args, run);
     }
     if (name === 'list_agents') {
       if (args.includeArchived !== undefined && typeof args.includeArchived !== 'boolean') invalid('includeArchived');

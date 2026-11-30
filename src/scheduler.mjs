@@ -44,6 +44,8 @@ export function extractContextUsage(usage) {
 
 export class AgentScheduler {
   activeRuns = new Map();
+  activeApprovals = new Map();
+  maxConcurrentApprovalsPerAgent = 1;
   pendingInteractions = new Map();
   #interactiveAdapters = new Set();
   #pausedEngines = new Set();
@@ -91,11 +93,28 @@ export class AgentScheduler {
     };
   }
 
+  #isParallelApproval(run) {
+    return run?.source === 'approval' && run?.session_mode === 'ephemeral';
+  }
+
+  #activeApprovalsFor(agentId) {
+    return [...this.activeApprovals.values()].filter(active => active.run.agent_id === agentId);
+  }
+
+  hasActiveWork(agentId) {
+    return this.activeRuns.has(agentId) || this.#activeApprovalsFor(agentId).length > 0;
+  }
+
   getActiveState() {
-    return [...this.activeRuns].map(([agentId, active]) => ({
+    const main = [...this.activeRuns].map(([agentId, active]) => ({
       agentId, runId: active.run.id, status: active.stopping ? 'stopping' : 'running',
       pid: (active.control?.child ?? active.child)?.pid ?? null,
     }));
+    const approvals = [...this.activeApprovals.values()].map(active => ({
+      agentId: active.run.agent_id, runId: active.run.id, status: active.stopping ? 'stopping' : 'running',
+      pid: (active.control?.child ?? active.child)?.pid ?? null, parallel: true,
+    }));
+    return [...main, ...approvals];
   }
 
   canSteer(agentId) {
@@ -108,7 +127,7 @@ export class AgentScheduler {
   }
 
   hasActiveEngine(engine) {
-    return [...this.activeRuns.values()].some(active => active.engine === engine);
+    return [...this.activeRuns.values(), ...this.activeApprovals.values()].some(active => active.engine === engine);
   }
 
   async evictEngineSessions(engine) {
@@ -150,7 +169,10 @@ export class AgentScheduler {
   resumeEngine(engine) {
     if (!this.#pausedEngines.delete(engine) || this.#closing) return;
     for (const agent of this.db.listAgents()) {
-      if (agent.engine === engine && agent.queued_runs) this.#startNext(agent.id);
+      if (agent.engine === engine && agent.queued_runs) {
+        this.#startNext(agent.id);
+        this.#startNextApprovals(agent.id);
+      }
     }
   }
 
@@ -179,7 +201,7 @@ export class AgentScheduler {
   }
 
   recordRunEvent(run, type, payload) {
-    const active = this.activeRuns.get(run.agent_id);
+    const active = this.activeApprovals.get(run.id) ?? this.activeRuns.get(run.agent_id);
     if (active?.run.id === run.id) this.#record(active, type, payload);
     else this.publishEvent(this.db.appendEvent(run, this.db.nextEventSeq(run.id), type, payload));
   }
@@ -298,7 +320,10 @@ export class AgentScheduler {
     const paused = this.isEnginePaused(agent.engine);
     if (!queue) this.#requireEngineAvailable(agent.engine);
     const needsApproval = agent.require_approval === 1 && (source === 'gm' || source === 'manager');
-    const busy = this.activeRuns.has(agentId);
+    const parallelApproval = source === 'approval' && sessionMode === 'ephemeral';
+    const busy = parallelApproval
+      ? this.#activeApprovalsFor(agentId).length >= this.maxConcurrentApprovalsPerAgent
+      : this.activeRuns.has(agentId);
     if (busy && !queue && !needsApproval) throw new HubError(409, 'BUSY', '角色正在运行');
     const routing = needsApproval
       ? approvalRouting(this.#approvalHooks.resolveApprovalAssignee?.(agentId, parentRunId)) : null;
@@ -323,7 +348,10 @@ export class AgentScheduler {
   #launchAccepted({ run, duplicate, events }) {
     if (duplicate) return { run, duplicate };
     for (const event of events) this.#publish(event);
-    if (run.status === 'queued') this.#startNext(run.agent_id);
+    if (run.status === 'queued') {
+      if (this.#isParallelApproval(run)) this.#startNextApprovals(run.agent_id);
+      else this.#startNext(run.agent_id);
+    }
     if (run.status === 'pending_approval') this.#approvalHooks.onDispatchRegistered?.(run);
     return { run: this.db.getRun(run.id), duplicate: false };
   }
@@ -421,6 +449,42 @@ export class AgentScheduler {
     return active.abandoned ? active.run : this.db.getRun(active.run.id);
   }
 
+  cancelApprovalRun(runId, reason = 'resolved') {
+    const cancelled = this.db.cancelQueuedRun(runId, reason);
+    if (cancelled) {
+      this.#publish(cancelled.event);
+      return Promise.resolve(cancelled.run);
+    }
+    const active = this.activeApprovals.get(runId);
+    if (!active) return Promise.resolve(null);
+    return this.#stopParallelActive(active);
+  }
+
+  async #stopParallelActive(active) {
+    if (active.stopRequest) return active.stopRequest;
+    if (active.stopping) return active.run;
+    active.stopping = true;
+    active.stopRequest = (async () => {
+      try {
+        if (active.interrupt) {
+          const interrupted = active.interrupt();
+          this.#cancelInteractions(active);
+          await interrupted;
+        } else if (active.child?.pid) await killProcessTree(active.child.pid);
+      } catch (error) {
+        if (active.abandoned || this.activeApprovals.get(active.run.id) !== active) return this.db.getRun(active.run.id);
+        active.stopping = false;
+        throw error;
+      }
+      return active.abandoned ? active.run : this.db.getRun(active.run.id);
+    })();
+    try {
+      return await active.stopRequest;
+    } finally {
+      active.stopRequest = undefined;
+    }
+  }
+
   async stopAll({ includeQueued = true } = {}) {
     let cancelledQueued = 0;
     if (includeQueued) {
@@ -431,22 +495,36 @@ export class AgentScheduler {
     }
 
     const activeRuns = [...this.activeRuns];
-    const results = await Promise.allSettled(activeRuns.map(async ([agentId, active]) => {
-      active.stopAll = true;
-      try {
-        await this.stopAgent(agentId);
-        await active.done;
-      } catch (error) {
-        active.stopAll = false;
-        throw error;
-      }
-    }));
+    const activeApprovals = [...this.activeApprovals.values()];
+    const results = await Promise.allSettled([
+      ...activeRuns.map(async ([agentId, active]) => {
+        active.stopAll = true;
+        try {
+          await this.stopAgent(agentId);
+          await active.done;
+        } catch (error) {
+          active.stopAll = false;
+          throw error;
+        }
+      }),
+      ...activeApprovals.map(async active => {
+        active.stopAll = true;
+        try {
+          await this.#stopParallelActive(active);
+          await active.done;
+        } catch (error) {
+          active.stopAll = false;
+          throw error;
+        }
+      }),
+    ]);
     let stoppedRunning = 0;
     const errors = [];
     for (const [index, result] of results.entries()) {
       if (result.status === 'fulfilled') stoppedRunning++;
       else if (result.reason.code !== 'NOT_RUNNING') {
-        errors.push({ agentId: activeRuns[index][0], message: result.reason.message });
+        const agentId = index < activeRuns.length ? activeRuns[index][0] : activeApprovals[index - activeRuns.length].run.agent_id;
+        errors.push({ agentId, message: result.reason.message });
       }
     }
     return { stoppedRunning, cancelledQueued, total: stoppedRunning + cancelledQueued, errors };
@@ -455,12 +533,21 @@ export class AgentScheduler {
   async close() {
     this.#closing = true;
     const active = [...this.activeRuns];
-    await Promise.all(active.map(async ([agentId, turn]) => {
-      const stopping = this.stopAgent(agentId).catch(console.error);
-      if (!await settlesWithin(Promise.all([stopping, turn.done]), 5000)) {
-        turn.abandon();
-      }
-    }));
+    const approvals = [...this.activeApprovals.values()];
+    await Promise.all([
+      ...active.map(async ([agentId, turn]) => {
+        const stopping = this.stopAgent(agentId).catch(console.error);
+        if (!await settlesWithin(Promise.all([stopping, turn.done]), 5000)) {
+          turn.abandon();
+        }
+      }),
+      ...approvals.map(async turn => {
+        const stopping = this.#stopParallelActive(turn).catch(console.error);
+        if (!await settlesWithin(Promise.all([stopping, turn.done]), 5000)) {
+          turn.abandon();
+        }
+      }),
+    ]);
     await Promise.all([...this.#interactiveAdapters].map(adapter => adapter.close?.()));
   }
 
@@ -531,6 +618,38 @@ export class AgentScheduler {
     const deferred = deferredRunId && this.db.getRun(deferredRunId);
     const next = deferred?.status === 'queued' ? deferred : this.db.nextQueued(agentId);
     if (next) this.#start(agent, next);
+  }
+
+  #startNextApprovals(agentId) {
+    if (this.#closing) return;
+    const agent = this.db.getAgent(agentId);
+    if (!agent || agent.archived || this.isEnginePaused(agent.engine)) return;
+    while (this.#activeApprovalsFor(agentId).length < this.maxConcurrentApprovalsPerAgent) {
+      const next = this.db.nextQueuedApproval(agentId);
+      if (!next) break;
+      this.#startApproval(agent, next);
+    }
+  }
+
+  #startApproval(agent, run) {
+    const mainBusy = this.activeRuns.has(agent.id);
+    const { started, runningAgent, event } = this.db.transaction(() => {
+      const started = this.db.updateRun(run.id, {
+        status: 'running', engine_used: agent.engine, model_used: agent.model, effort_used: agent.effort, permission_used: agent.permission_mode,
+        started_at: new Date().toISOString(), log_path: join(this.logDir, run.id + '.jsonl'),
+      });
+      const runningAgent = mainBusy ? this.db.getAgent(agent.id) : this.db.updateAgent(agent.id, { status: 'running' });
+      return { started, runningAgent, event: this.#appendStatus(started, runningAgent.status) };
+    });
+    const effectiveAgent = { ...runningAgent, session_id: null };
+    const active = {
+      engine: agent.engine, run: started, seq: event.seq, stopping: false,
+      parallel: true, sessionKey: agent.id + ':approval:' + started.id,
+    };
+    this.activeApprovals.set(started.id, active);
+    active.done = this.#execute(effectiveAgent, active, started.log_path);
+    this.#publish(event);
+    return started;
   }
 
   #start(agent, run, fields) {
@@ -607,7 +726,7 @@ export class AgentScheduler {
         const adapter = this.getAdapter(agent.engine);
         const interactive = adapter.interactive === true && typeof adapter.runTurn === 'function';
         const hubContext = agent.role === 'gm' || agent.role === 'manager'
-          ? this.getHubContext?.(agent, active.run, { persistent: interactive }) : undefined;
+          ? this.getHubContext?.(agent, active.run, { persistent: interactive && !active.parallel }) : undefined;
         const attachments = this.#attachmentPaths(JSON.parse(active.run.attachments_json ?? '[]'));
         const promptSections = [];
         if (!agent.session_id) {
@@ -640,6 +759,7 @@ export class AgentScheduler {
             hubContext, attachments, onEvent,
             onInteraction: (info, options) => this.#registerInteraction(agent, active, info, options),
             logWrite,
+            ...(active.sessionKey && { sessionKey: active.sessionKey }),
           });
           active.steer = control.steer;
           active.interrupt = control.interrupt;
@@ -701,10 +821,51 @@ export class AgentScheduler {
   }
 
   #finish(agentId, active, { exitCode = null, failure, sessionId, final, interrupted }) {
+    if (active.parallel) {
+      if (this.activeApprovals.get(active.run.id) !== active) return;
+      this.#cancelInteractions(active);
+      const status = active.stopping || interrupted ? 'stopped' : failure ? 'failed' : 'completed';
+      const errorMessage = status === 'failed' ? failure : null;
+      const written = [];
+      const rawUsage = status === 'completed' && final?.usage ? normalizeUsage(final.usage) : {};
+      const usage = Object.fromEntries(Object.entries(rawUsage).filter(([, value]) => value != null));
+      const finishedAt = new Date().toISOString();
+      const otherActive = this.activeRuns.has(agentId) ||
+        this.#activeApprovalsFor(agentId).some(other => other !== active);
+      const run = this.db.transaction(() => {
+        const updated = this.db.updateRun(active.run.id, {
+          status, exit_code: exitCode, final_text: status === 'completed' ? final?.text ?? null : null,
+          error_message: errorMessage, finished_at: finishedAt,
+          ...usage,
+        });
+        const currentAgent = this.db.getAgent(agentId);
+        let agentStatus = currentAgent?.status ?? 'idle';
+        if (!otherActive && currentAgent && currentAgent.status === 'running') {
+          agentStatus = 'idle';
+          this.db.updateAgent(agentId, { status: 'idle' });
+        }
+        if (status === 'completed' && final) {
+          written.push(this.db.appendEvent(updated, ++active.seq, 'final', final));
+        } else if (errorMessage) {
+          written.push(this.db.appendEvent(updated, ++active.seq, 'error', { message: errorMessage, fatal: true }));
+        }
+        written.push(this.db.appendEvent(updated, ++active.seq, 'status', { status, agentStatus }));
+        return updated;
+      });
+      active.run = run;
+      for (const event of written) this.#publish(event);
+      this.activeApprovals.delete(active.run.id);
+      if (active.sessionKey) void this.evictSession(active.sessionKey).catch(console.error);
+      if (!active.stopAll) this.#startNextApprovals(agentId);
+      this.#stream.emit('finished', run, status === 'stopped' && active.stopAll);
+      return;
+    }
+
     if (this.activeRuns.get(agentId) !== active) return;
     this.#cancelInteractions(active);
     const status = active.stopping || interrupted ? 'stopped' : failure ? 'failed' : 'completed';
-    const agentStatus = status === 'failed' ? 'error' : 'idle';
+    const hasParallel = this.#activeApprovalsFor(agentId).length > 0;
+    const agentStatus = status === 'failed' ? 'error' : (hasParallel ? 'running' : 'idle');
     const errorMessage = status === 'failed' ? failure : null;
     const written = [];
     const rawUsage = status === 'completed' && final?.usage ? normalizeUsage(final.usage) : {};

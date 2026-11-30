@@ -227,14 +227,16 @@ export class CodexAppServerAdapter extends CodexAdapter {
     }
   }
 
-  runTurn(agent, prompt, { attachments = [], hubContext, onEvent, onInteraction, logWrite } = {}) {
+  runTurn(agent, prompt, { attachments = [], hubContext, onEvent, onInteraction, logWrite, sessionKey } = {}) {
     if (this.#closing) throw new Error('Codex adapter is closing');
-    if (this.#turns.has(agent.id)) throw new Error('Codex agent already has an active turn');
+    const key = sessionKey ?? agent.id;
+    if (this.#turns.has(key)) throw new Error('Codex agent already has an active turn');
     const turn = {
-      agentId: agent.id, onEvent, onInteraction, logWrite, ready: Promise.withResolvers(), completion: Promise.withResolvers(),
+      agentId: key, ephemeral: Boolean(sessionKey),
+      onEvent, onInteraction, logWrite, ready: Promise.withResolvers(), completion: Promise.withResolvers(),
       interactions: new Map(), textByItem: new Map(),
     };
-    this.#turns.set(agent.id, turn);
+    this.#turns.set(key, turn);
     void this.#prepareTurn(agent, prompt, attachments, hubContext, turn).catch(error => {
       if (turn.finished) return;
       const result = { exitCode: 1, failure: error.message, sessionId: turn.threadId };
@@ -263,14 +265,14 @@ export class CodexAppServerAdapter extends CodexAdapter {
     const approvalPolicy = agent.permission_mode === 'full' ? 'never' : 'on-request';
     const sandbox = sandboxes[agent.permission_mode ?? 'workspace'];
     const signature = JSON.stringify([args, agent.role, context, cwd, sandbox, approvalPolicy, model, effort, serviceTier]);
-    let session = this.sessions.get(agent.id);
+    let session = this.sessions.get(turn.agentId);
     if (session && (session.signature !== signature || session.threadId !== agent.session_id || session.closing)) {
       await this.#shutdown(session);
       session = undefined;
     }
     if (turn.finished) return;
     if (this.isolatedCodexHome) prepareIsolatedCodexHome(this.codexHome, this.isolatedCodexHome, agent.session_id);
-    session ??= this.#launch(agent, args, context, signature);
+    session ??= this.#launch(agent, turn.agentId, args, context, signature);
     clearTimeout(session.idleTimer);
     session.idleTimer = undefined;
     turn.session = session;
@@ -303,17 +305,17 @@ export class CodexAppServerAdapter extends CodexAdapter {
     this.#setTurnId(turn, result.turn.id);
   }
 
-  #launch(agent, args, hubContext, signature) {
+  #launch(agent, sessionKey, args, hubContext, signature) {
     const child = spawnPiped(this.command, args, { cwd: agent.cwd, env: hubEnvironment(hubContext, this.env) });
     const session = { child, signature, threadId: null, pendingRpc: new Map(), activeTurn: null, nextId: 0 };
-    this.sessions.set(agent.id, session);
+    this.sessions.set(sessionKey, session);
     child.on('error', error => { session.spawnError = error; });
     const exited = new Promise(resolve => child.once('close', resolve));
     session.closed = Promise.all([exited, this.#readStdout(session), this.#readStderr(session)]).then(([code]) => {
       clearTimeout(session.idleTimer);
       const error = session.spawnError ?? session.readError ??
         new Error('Codex app-server exited (' + code + ')' + (session.lastStderr ? ': ' + session.lastStderr : ''));
-      if (this.sessions.get(agent.id) === session) this.sessions.delete(agent.id);
+      if (this.sessions.get(sessionKey) === session) this.sessions.delete(sessionKey);
       for (const rpc of session.pendingRpc.values()) rpc.reject(error);
       const turn = session.activeTurn;
       if (turn) this.#finishTurn(turn, turn.stopping
@@ -532,7 +534,8 @@ export class CodexAppServerAdapter extends CodexAdapter {
       if (turn.endTotalUsage) session.lastTotalUsage = turn.endTotalUsage;
       session.activeTurn = null;
       if (!session.closing && this.sessions.get(turn.agentId) === session) {
-        this.#scheduleIdleShutdown(session);
+        if (turn.ephemeral) void this.#shutdown(session).catch(console.error);
+        else this.#scheduleIdleShutdown(session);
       }
     }
     turn.ready.resolve();

@@ -20,17 +20,23 @@ const acceptForSession = { decision: 'acceptForSession' };
 
 async function fixture(t, options) {
   const turns = new Map();
+  const parallelTurns = new Map();
   const notifications = [];
   const adapter = {
     interactive: true,
-    runTurn(agent, prompt, { hubContext, onInteraction }) {
+    runTurn(agent, prompt, { hubContext, onInteraction, sessionKey }) {
       const { promise, resolve } = Promise.withResolvers();
-      const finish = result => {
-        turns.delete(agent.id);
+      const map = sessionKey ? parallelTurns : turns;
+      const key = sessionKey ?? agent.id;
+      const entry = { prompt, hubContext, onInteraction, sessionKey, finish: null };
+      entry.finish = result => {
+        if (map.get(key) === entry) map.delete(key);
+        if (!sessionKey && turns.get(agent.id) === entry) turns.delete(agent.id);
         resolve({ exitCode: 0, final: { text: '完成' }, ...result });
       };
-      turns.set(agent.id, { prompt, hubContext, onInteraction, finish });
-      return { done: promise, interrupt: () => finish({ interrupted: true }) };
+      map.set(key, entry);
+      if (sessionKey && !turns.has(agent.id)) turns.set(agent.id, entry);
+      return { done: promise, interrupt: () => entry.finish({ interrupted: true }) };
     },
   };
   const hub = await testHub(t, { getAdapter: () => adapter, enableCron: false, ...options });
@@ -50,8 +56,16 @@ async function fixture(t, options) {
     return data;
   }
 
+  const activeTurn = agent => {
+    for (const entry of parallelTurns.values()) {
+      if (entry.hubContext?.callerId === agent.id) return entry;
+    }
+    return turns.get(agent.id);
+  };
+
   async function mcp(agent, name, args, status) {
-    const { token, callerId, runId } = turns.get(agent.id).hubContext;
+    const turn = activeTurn(agent);
+    const { token, callerId, runId } = turn.hubContext;
     return request('/internal/mcp', {
       method: 'POST', body: { name, arguments: args }, status,
       headers: { 'x-hub-token': token, 'x-hub-caller-id': callerId, 'x-hub-caller-run-id': runId },
@@ -78,7 +92,7 @@ async function fixture(t, options) {
 
   const reviewFor = agent => hub.db.listRuns(agent.id).filter(run => run.source === 'approval').at(-1);
   const current = id => hub.scheduler.getPendingInteraction(id)?.info;
-  return { ...hub, gm, manager, worker, addAgent, turns, events, notifications, request, mcp, start, interact, reviewFor, current };
+  return { ...hub, gm, manager, worker, addAgent, turns, parallelTurns, activeTurn, events, notifications, request, mcp, start, interact, reviewFor, current };
 }
 
 async function eventStream(t, hub, agent) {
@@ -277,36 +291,47 @@ test('archived bosses are skipped while routing, or escalated if archived during
   assert.equal(hub.db.getRun(queued.id).status, 'stopped');
 });
 
-test('review jumps the normal queue and its completion creates no automatic report', async t => {
+test('review runs in parallel without waiting for busy main turn and creates no automatic report', async t => {
   const hub = await fixture(t);
   const { gm, manager, worker } = hub;
-  await hub.start(manager, '主管当前工作');
+  const mainRun = await hub.start(manager, '主管当前工作');
   const normal = hub.scheduler.sendTask(manager.id, '普通排队工作', { queue: true }).run;
   const { args, response } = await hub.interact(worker);
   const review = hub.reviewFor(manager);
-  assert.deepEqual([normal.priority, review.priority, review.status, hub.db.nextQueued(manager.id).id], [0, 10, 'queued', review.id]);
-  hub.turns.get(manager.id).finish();
-  await until(() => hub.turns.get(manager.id)?.prompt === review.prompt);
+  assert.deepEqual([normal.priority, review.priority, review.status, hub.db.nextQueued(manager.id).id], [0, 10, 'running', normal.id]);
+  const reviewTurn = await until(() => hub.parallelTurns.get(`${manager.id}:approval:${review.id}`));
+  assert.equal(hub.turns.get(manager.id).prompt, '主管当前工作');
+  assert.equal(hub.db.getRun(mainRun.id).status, 'running');
   assert.equal(hub.db.getRun(normal.id).status, 'queued');
+
+  // Manager approves in parallel while its main turn is still running!
   await hub.mcp(manager, 'decide_approval', { ...args, response: acceptForSession });
   assert.deepEqual(await response, acceptForSession);
+  reviewTurn.finish();
+  await until(() => hub.db.getRun(review.id).status === 'completed');
+  // Main turn is still running undisturbed and normal queued task waits for main turn.
+  assert.equal(hub.db.getRun(mainRun.id).status, 'running');
+  assert.equal(hub.db.getRun(normal.id).status, 'queued');
+  assert.equal(hub.db.findRunByKey('callback:' + review.id), undefined);
+
+  // Finish main turn -> queued normal work runs next.
   hub.turns.get(manager.id).finish();
   await until(() => hub.turns.get(manager.id)?.prompt === normal.prompt);
-  assert.equal(hub.db.findRunByKey('callback:' + review.id), undefined);
   assert.equal(hub.db.listRuns(gm.id).filter(run => run.source === 'callback').length, 1);
 });
 
-test('REST human decisions cancel queued interaction and dispatch reviews, and OAuth starts with a human', async t => {
+test('REST human decisions cancel running parallel interaction and dispatch reviews, and OAuth starts with a human', async t => {
   const hub = await fixture(t);
   const { gm, manager, worker } = hub;
   await hub.start(manager);
   await hub.start(gm);
   const { info, response, run } = await hub.interact(worker);
   const review = hub.reviewFor(manager);
-  assert.equal(review.status, 'queued');
+  assert.equal(review.status, 'running');
+  await until(() => hub.parallelTurns.get(`${manager.id}:approval:${review.id}`));
   await hub.request('/interactions/' + info.id + '/respond', { method: 'POST', body: acceptForSession });
   assert.deepEqual(await response, acceptForSession);
-  assert.equal(hub.db.getRun(review.id).status, 'stopped');
+  await until(() => hub.db.getRun(review.id).status === 'stopped');
   await until(() => hub.db.getRun(run.id).status === 'completed');
 
   const oauth = await hub.interact(worker, {
@@ -321,11 +346,12 @@ test('REST human decisions cancel queued interaction and dispatch reviews, and O
   hub.db.updateAgent(worker.id, { require_approval: 1 });
   for (const [action, status] of [['approve', 'running'], ['reject', 'rejected']]) {
     const sent = await hub.mcp(manager, 'send_task', { agentId: worker.id, prompt: action });
-    const queued = hub.reviewFor(gm);
-    assert.equal(queued.status, 'queued');
+    const parallelReview = hub.reviewFor(gm);
+    assert.equal(parallelReview.status, 'running');
+    await until(() => hub.parallelTurns.get(`${gm.id}:approval:${parallelReview.id}`));
     assert.equal((await hub.request('/runs/' + sent.runId + '/' + action, { method: 'POST' })).status, status);
-    assert.equal(hub.db.getRun(queued.id).status, 'stopped');
-    assert.ok(hub.events.some(event => event.run_id === queued.id && event.type === 'status' && event.payload.status === 'stopped'));
+    await until(() => hub.db.getRun(parallelReview.id).status === 'stopped');
+    assert.ok(hub.events.some(event => event.run_id === parallelReview.id && event.type === 'status' && event.payload.status === 'stopped'));
   }
   assert.ok(hub.events.some(event => event.run_id === review.id && event.type === 'status' && event.payload.status === 'stopped'));
 });

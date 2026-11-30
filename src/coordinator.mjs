@@ -49,7 +49,8 @@ export class HubCoordinator {
 
   caller(callerId, runId) {
     const agent = this.db.getAgent(callerId);
-    const active = this.scheduler.activeRuns.get(callerId);
+    const parallel = runId !== 'active' ? this.scheduler.activeApprovals?.get(runId) : undefined;
+    const active = parallel && parallel.run.agent_id === callerId ? parallel : this.scheduler.activeRuns.get(callerId);
     if (!agent || agent.archived || (agent.role !== 'gm' && agent.role !== 'manager') ||
         !active || active.stopping || (runId !== 'active' && active.run.id !== runId)) forbidden();
     return { agent, run: active.run };
