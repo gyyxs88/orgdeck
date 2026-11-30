@@ -195,19 +195,61 @@ function buildEscalationTrail(trail) {
   return box;
 }
 
+const uploadMetaCache = new Map();
+const imageIdPattern = /\.(png|jpg|webp|gif)$/i;
+
+function formatFileSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MB';
+  if (bytes >= 1024) return Math.max(1, Math.round(bytes / 1024)) + ' KB';
+  return bytes + ' B';
+}
+
+function fileExtBadge(nameOrId) {
+  const m = String(nameOrId || '').match(/\.([a-z0-9]{1,8})$/i);
+  return (m ? m[1] : 'FILE').toUpperCase();
+}
+
 function buildImageThumbs(ids) {
   const imgRow = el('div', 'images sent-images');
   ids.forEach((id, index) => {
     const url = '/api/uploads/' + encodeURIComponent(id);
-    const btn = el('button', 'thumb-btn');
-    btn.type = 'button';
-    btn.title = '点击查看大图';
-    btn.onclick = () => openLightbox(url);
-    const img = el('img');
-    img.src = url;
-    img.alt = '附图 ' + (index + 1);
-    btn.append(img);
-    imgRow.append(btn);
+    if (imageIdPattern.test(id)) {
+      const btn = el('button', 'thumb-btn');
+      btn.type = 'button';
+      btn.title = '点击查看大图';
+      btn.onclick = () => openLightbox(url);
+      const img = el('img');
+      img.src = url;
+      img.alt = '附图 ' + (index + 1);
+      btn.append(img);
+      imgRow.append(btn);
+      return;
+    }
+
+    const link = el('a', 'file-chip');
+    link.href = url;
+    link.download = '';
+    const extEl = el('span', 'file-chip-ext', fileExtBadge(id));
+    const info = el('span', 'file-chip-info');
+    const cached = uploadMetaCache.get(id);
+    const nameEl = el('span', 'file-chip-name', cached?.name || id);
+    const sizeEl = el('span', 'file-chip-size', cached ? formatFileSize(cached.size) : '点击下载');
+    link.title = (cached?.name || id) + '（点击下载）';
+    info.append(nameEl, sizeEl);
+    link.append(extEl, info);
+    imgRow.append(link);
+
+    if (!cached) {
+      api('/uploads/' + encodeURIComponent(id) + '?meta=1').then(meta => {
+        if (!meta?.name) return;
+        uploadMetaCache.set(id, meta);
+        extEl.textContent = fileExtBadge(meta.name);
+        nameEl.textContent = meta.name;
+        sizeEl.textContent = formatFileSize(meta.size);
+        link.title = `${meta.name} (${formatFileSize(meta.size)}) · 点击下载`;
+      }).catch(() => {});
+    }
   });
   return imgRow;
 }
@@ -475,7 +517,7 @@ function renderChatHeader(force = false) {
     ? 'Codex 运行中 · 输入补充指令按 Ctrl+Enter 实时插话纠偏，或勾选「忙时排队」排入下一轮…'
     : (busy
         ? '角色运行中 · 输入消息按 Ctrl+Enter 将自动加入队列（优先于下属自动汇报）…'
-        : '输入指令或消息… 支持 Ctrl+V 粘贴截图、拖拽图片');
+        : '输入指令或消息… 支持 Ctrl+V 粘贴截图、拖拽文件或图片');
 
   const liveSession = liveSessionIds.get(agent.id);
   const displaySessionId = agent.session_id || (busy ? liveSession?.sessionId : null);
@@ -1339,25 +1381,33 @@ function renderDraftImages() {
   const list = $('draft-images');
   list.hidden = !draftImages.length;
   list.replaceChildren(...draftImages.map(draft => {
-    const item = el('div', 'draft-image');
-    const img = el('img');
-    img.src = draft.url;
-    img.alt = draft.file.name;
-    img.title = draft.file.name;
-    img.onclick = () => openLightbox(draft.url);
-
     const remove = el('button', 'draft-remove', '×');
     remove.type = 'button';
     remove.setAttribute('aria-label', '移除 ' + draft.file.name);
     remove.onclick = () => removeDraftImages([draft]);
 
-    item.append(img, remove);
-    return item;
+    if (draft.isImage) {
+      const item = el('div', 'draft-image');
+      const img = el('img');
+      img.src = draft.url;
+      img.alt = draft.file.name;
+      img.title = draft.file.name;
+      img.onclick = () => openLightbox(draft.url);
+      item.append(img, remove);
+      return item;
+    }
+
+    const chip = el('div', 'draft-file-chip');
+    chip.title = `${draft.file.name} (${formatFileSize(draft.file.size)})`;
+    const info = el('span', 'file-chip-info');
+    info.append(el('span', 'file-chip-name', draft.file.name), el('span', 'file-chip-size', formatFileSize(draft.file.size)));
+    chip.append(el('span', 'file-chip-ext', fileExtBadge(draft.file.name)), info, remove);
+    return chip;
   }));
 }
 
 function removeDraftImages(removed) {
-  for (const draft of removed) URL.revokeObjectURL(draft.url);
+  for (const draft of removed) if (draft.url) URL.revokeObjectURL(draft.url);
   draftImages = draftImages.filter(draft => !removed.includes(draft));
   renderDraftImages();
 }
@@ -1365,9 +1415,12 @@ function removeDraftImages(removed) {
 function addDraftImages(files) {
   report();
   for (const file of files) {
-    if (!imageTypes.has(file.type)) report({ message: '仅支持 PNG、JPEG、WebP 和 GIF 图片' });
-    else if (!file.size || file.size > maxImageSize) report({ message: '请选择不超过 15 MiB 的非空图片' });
-    else draftImages.push({ file, url: URL.createObjectURL(file) });
+    if (!file.size || file.size > maxImageSize) {
+      report({ message: `「${file.name}」为空或超过 15 MiB 上限` });
+      continue;
+    }
+    const isImage = imageTypes.has(file.type) || (!file.type && imageIdPattern.test(file.name));
+    draftImages.push({ file, isImage, url: isImage ? URL.createObjectURL(file) : null });
   }
   renderDraftImages();
 }
@@ -1381,8 +1434,9 @@ async function uploadDraft(draft) {
     reader.onerror = () => reject(reader.error);
     reader.readAsDataURL(file);
   });
-  const uploaded = await api('/uploads', 'POST', { name: file.name, mime: file.type, dataBase64 });
+  const uploaded = await api('/uploads', 'POST', { name: file.name, mime: file.type || '', dataBase64 });
   draft.id = uploaded.id;
+  uploadMetaCache.set(uploaded.id, uploaded);
   return { id: draft.id };
 }
 
@@ -1392,10 +1446,10 @@ $('image-input').onchange = event => {
   event.currentTarget.value = '';
 };
 $('prompt').onpaste = event => {
-  const images = [...event.clipboardData.files].filter(file => file.type.startsWith('image/'));
-  if (!images.length) return;
+  const files = [...event.clipboardData.files];
+  if (!files.length) return;
   event.preventDefault();
-  addDraftImages(images);
+  addDraftImages(files);
 };
 
 const composer = $('composer');
@@ -1440,7 +1494,7 @@ async function submitPrompt(forceSteer = false) {
   report();
   try {
     const attachments = [];
-    if (images.some(draft => !draft.id)) report({ message: '正在上传图片…' }, 'notice', 'info');
+    if (images.some(draft => !draft.id)) report({ message: '正在上传附件…' }, 'notice', 'info');
     for (const image of images) attachments.push(await uploadDraft(image));
     if (doSteer) {
       await api('/agents/' + agentId + '/steer', 'POST', { prompt, attachments, ...(steerRunId ? { runId: steerRunId } : {}) });

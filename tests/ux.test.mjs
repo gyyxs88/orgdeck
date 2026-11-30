@@ -196,3 +196,47 @@ test('directory API lists roots and direct readable subdirectories with parent n
   assert.equal((await list('relative')).status, 400);
   assert.equal((await list(directory + '\0')).status, 400);
 });
+
+test('general file uploads save metadata, serve safely as downloads, and inject paths into agent prompts alongside images', async t => {
+  const hub = await testHub(t);
+  const agent = hub.db.listAgents()[0];
+  const csvBytes = Buffer.from('name,amount\nalpha,100\n', 'utf8');
+  const uploadedCsv = await (await post(hub, '/uploads', {
+    name: '..\\月度报表.csv', mime: 'text/csv', dataBase64: csvBytes.toString('base64'),
+  })).json();
+  assert.equal(uploadedCsv.kind, 'file');
+  assert.equal(uploadedCsv.name, '月度报表.csv');
+  assert.match(uploadedCsv.id, /\.csv$/);
+
+  // Meta query returns original filename and size
+  const meta = await (await fetch(hub.url + uploadedCsv.url + '?meta=1')).json();
+  assert.deepEqual([meta.name, meta.size, meta.kind], ['月度报表.csv', csvBytes.length, 'file']);
+
+  // Download forces attachment disposition and nosniff
+  const dl = await fetch(hub.url + uploadedCsv.url);
+  assert.equal(dl.status, 200);
+  assert.equal(dl.headers.get('content-type'), 'application/octet-stream');
+  assert.match(dl.headers.get('content-disposition'), /^attachment; filename\*=UTF-8''/);
+  assert.equal(dl.headers.get('x-content-type-options'), 'nosniff');
+  assert.deepEqual(Buffer.from(await dl.arrayBuffer()), csvBytes);
+
+  // Disallowed file types like .exe or .html are rejected
+  assert.equal((await post(hub, '/uploads', {
+    name: 'bad.html', mime: 'text/html', dataBase64: Buffer.from('<script>alert(1)</script>').toString('base64'),
+  })).status, 415);
+
+  // Sending file + image separates image path into native attachments and injects file path into prompt
+  const uploadedImg = await (await post(hub, '/uploads', image)).json();
+  const res = await post(hub, `/agents/${agent.id}/send`, {
+    attachments: [{ id: uploadedCsv.id }, { id: uploadedImg.id }],
+  });
+  assert.equal(res.status, 202);
+  const started = await res.json();
+  assert.equal(started.prompt, '请查看并处理附带的文件。');
+  const turn = await until(() => hub.turns.get(agent.id));
+  assert.deepEqual(turn.attachments, [uploadedImg.path]);
+  assert.match(turn.prompt, /随本条消息附带的本机文件/);
+  assert.ok(turn.prompt.includes('月度报表.csv'));
+  assert.ok(turn.prompt.includes(uploadedCsv.path));
+  hub.finish(agent.id);
+});

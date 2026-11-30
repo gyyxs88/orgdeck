@@ -260,9 +260,10 @@ export class AgentScheduler {
       throw new HubError(409, 'TURN_CHANGED', '目标轮次已切换，未发送插话');
     }
     if (!active.steer) throw new HubError(400, 'STEER_UNSUPPORTED', '当前引擎不支持中途插话');
-    const paths = this.#attachmentPaths(attachmentIds);
+    const { imagePaths, fileAttachments } = this.#resolveAttachments(attachmentIds);
+    const effectiveSteer = this.#appendFileAttachments(prompt, fileAttachments);
     try {
-      await active.steer(prompt, paths);
+      await active.steer(effectiveSteer, imagePaths);
     } catch (error) {
       if (active.stopping || this.activeRuns.get(agentId) !== active) throw notRunning();
       throw new HubError(502, 'STEER_FAILED', error.message);
@@ -303,7 +304,7 @@ export class AgentScheduler {
     if (!agent) throw new HubError(404, 'NOT_FOUND', '角色不存在');
     if (!sessionModes.includes(sessionMode)) throw new HubError(400, 'INVALID_INPUT', '无效字段：sessionMode');
     if (agent.engine === 'opencode-ssh' && attachmentIds.length) {
-      throw new HubError(400, 'REMOTE_ATTACHMENTS_UNSUPPORTED', 'opencode-ssh 无法接收本机图片附件');
+      throw new HubError(400, 'REMOTE_ATTACHMENTS_UNSUPPORTED', 'opencode-ssh 暂不支持接收本机文件或图片附件');
     }
     const attachments_json = attachmentIds.length ? JSON.stringify(attachmentIds) : null;
     if (idempotencyKey) {
@@ -687,12 +688,29 @@ export class AgentScheduler {
     return queued ?? started;
   }
 
+  #resolveAttachments(ids) {
+    const imagePaths = [];
+    const fileAttachments = [];
+    for (const id of ids) {
+      const upload = findUpload(this.uploadDir, id);
+      if (!upload) throw new HubError(400, 'MISSING_ATTACHMENT', '附件不存在：' + id);
+      if (upload.kind === 'image') imagePaths.push(upload.path);
+      else fileAttachments.push(upload);
+    }
+    return { imagePaths, fileAttachments };
+  }
+
   #attachmentPaths(ids) {
-    return ids.map(id => {
-      const image = findUpload(this.uploadDir, id);
-      if (!image) throw new HubError(400, 'MISSING_ATTACHMENT', '附件不存在：' + id);
-      return image.path;
-    });
+    const { imagePaths, fileAttachments } = this.#resolveAttachments(ids);
+    return [...imagePaths, ...fileAttachments.map(item => item.path)];
+  }
+
+  #appendFileAttachments(prompt, fileAttachments) {
+    if (!fileAttachments.length) return prompt;
+    const formatSize = bytes => bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MB'
+      : bytes >= 1024 ? Math.round(bytes / 1024) + ' KB' : bytes + ' B';
+    const lines = fileAttachments.map(file => `- ${file.name} (${formatSize(file.size)}): ${file.path}`);
+    return `${prompt}\n\n【随本条消息附带的本机文件（请直接读取分析）】\n${lines.join('\n')}`;
   }
 
   async #execute(agent, active, logPath) {
@@ -727,7 +745,7 @@ export class AgentScheduler {
         const interactive = adapter.interactive === true && typeof adapter.runTurn === 'function';
         const hubContext = agent.role === 'gm' || agent.role === 'manager'
           ? this.getHubContext?.(agent, active.run, { persistent: interactive && !active.parallel }) : undefined;
-        const attachments = this.#attachmentPaths(JSON.parse(active.run.attachments_json ?? '[]'));
+        const { imagePaths: attachments, fileAttachments } = this.#resolveAttachments(JSON.parse(active.run.attachments_json ?? '[]'));
         const promptSections = [];
         if (!agent.session_id) {
           const systemPrompt = agent.system_prompt?.trim();
@@ -737,8 +755,9 @@ export class AgentScheduler {
             if (summary) promptSections.push('【上一班次工作交接单（请无缝衔接）】\n' + summary);
           }
         }
+        const taskPrompt = this.#appendFileAttachments(active.run.prompt, fileAttachments);
         const effectivePrompt = promptSections.length
-          ? [...promptSections, '【本轮任务】\n' + active.run.prompt].join('\n\n') : active.run.prompt;
+          ? [...promptSections, '【本轮任务】\n' + taskPrompt].join('\n\n') : taskPrompt;
         if (interactive) {
           const onEvent = ({ type, payload }) => {
             if (active.abandoned) return;

@@ -1428,6 +1428,65 @@ details.trace-item pre {
 }
 .draft-remove:hover { background: var(--rose); }
 
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 260px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-default);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-primary);
+  text-decoration: none;
+  transition: border-color var(--transition), background var(--transition);
+}
+.file-chip:hover {
+  border-color: var(--accent-bright);
+  background: rgba(99, 102, 241, 0.1);
+}
+.file-chip-ext {
+  flex: none;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: rgba(99, 102, 241, 0.18);
+  color: #a5b4fc;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.file-chip-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+}
+.file-chip-name {
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-chip-size {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.draft-file-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 240px;
+  padding: 6px 28px 6px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border-default);
+  background: rgba(255, 255, 255, 0.04);
+}
+.draft-file-chip .draft-remove { top: 50%; right: 5px; transform: translateY(-50%); }
+
 /* Modal Composer */
 .composer-shell {
   padding: 10px 20px 16px;
@@ -3434,6 +3493,20 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
 :root[data-theme="light"] .notice-banner { color: #be123c; }
 :root[data-theme="light"] .notice-banner[data-tone="info"] { color: #0369a1; }
 :root[data-theme="light"] .thumb-btn { background: #f1f5f9; }
+:root[data-theme="light"] .file-chip,
+:root[data-theme="light"] .draft-file-chip {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+  color: var(--text-primary);
+}
+:root[data-theme="light"] .file-chip:hover {
+  background: #f5f3ff;
+  border-color: rgba(79, 70, 229, 0.36);
+}
+:root[data-theme="light"] .file-chip-ext {
+  background: rgba(79, 70, 229, 0.1);
+  color: #4338ca;
+}
 
 /* Right Drawer, Approvals, Schedules & Quota */
 :root[data-theme="light"] .activity-drawer {

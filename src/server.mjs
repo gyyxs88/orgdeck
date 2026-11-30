@@ -664,10 +664,24 @@ export function createHubServer({
         return reply(res, 200, db.listActivity({ limit: Math.min(limit, 200), offset, agentId, status, compact }));
       }
       if (pathname.startsWith('/api/uploads/')) {
-        const image = findUpload(uploadDir, pathname.slice('/api/uploads/'.length));
-        if (!image) throw new HubError(404, 'NOT_FOUND', '图片不存在');
-        res.writeHead(200, { 'Content-Type': image.mime, 'Content-Length': image.size, 'X-Content-Type-Options': 'nosniff' });
-        return pipeline(createReadStream(image.path), res);
+        const upload = findUpload(uploadDir, pathname.slice('/api/uploads/'.length));
+        if (!upload) throw new HubError(404, 'NOT_FOUND', '附件不存在');
+        if (url.searchParams.get('meta') === '1') {
+          return reply(res, 200, {
+            id: upload.id, name: upload.name, size: upload.size, mime: upload.mime, kind: upload.kind,
+            url: '/api/uploads/' + upload.id,
+          });
+        }
+        const headers = {
+          'Content-Type': upload.kind === 'image' ? upload.mime : 'application/octet-stream',
+          'Content-Length': upload.size,
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (upload.kind !== 'image') {
+          headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(upload.name)}`;
+        }
+        res.writeHead(200, headers);
+        return pipeline(createReadStream(upload.path), res);
       }
       if (pathname === '/api/events') return sse(res, url.searchParams.get('agentId'));
       if (pathname === '/api/agents') {
@@ -732,7 +746,7 @@ export function createHubServer({
       return reply(res, 200, action === 'approve' ? scheduler.approveRun(id, reason) : coordinator.reject(id, reason));
     }
     if (method === 'POST' && pathname === '/api/uploads') {
-      const body = await readBody(req, { limit: uploadBodyLimit, tooLarge: '图片超过 15 MiB' });
+      const body = await readBody(req, { limit: uploadBodyLimit, tooLarge: '文件超过 15 MiB' });
       return reply(res, 201, await saveUpload(uploadDir, body));
     }
     if (method === 'POST' && pathname === '/api/fs/pick-directory') {
@@ -784,13 +798,14 @@ export function createHubServer({
         const body = await readBody(req);
         const attachments = body.attachments === undefined ? [] : body.attachments;
         if (!Array.isArray(attachments)) invalid('attachments');
-        const attachmentIds = attachments.map(item => {
-          if (!item || typeof item !== 'object' || Object.keys(item).length !== 1 ||
-              !findUpload(uploadDir, item.id)) invalid('attachments');
-          return item.id;
+        const uploadedItems = attachments.map(item => {
+          const found = item && typeof item === 'object' && Object.keys(item).length === 1 && findUpload(uploadDir, item.id);
+          if (!found) invalid('attachments');
+          return found;
         });
+        const attachmentIds = uploadedItems.map(item => item.id);
         if (attachmentIds.length && (body.prompt === undefined || (typeof body.prompt === 'string' && !body.prompt.trim()))) {
-          body.prompt = '请描述附图。';
+          body.prompt = uploadedItems.every(item => item.kind === 'image') ? '请描述附图。' : '请查看并处理附带的文件。';
         }
         const { prompt, ...options } = taskFields(body);
         const result = scheduler.sendTask(id, prompt, { ...options, priority: 5, attachmentIds });
