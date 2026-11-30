@@ -3103,11 +3103,23 @@ function buildKeyProxyDraft(data) {
       status: k.status ?? 'active',
       requests: k.requests ?? 0,
       rateLimits: k.rateLimits ?? 0,
+      cooldownUntil: k.cooldownUntil ?? null,
       cooldownRemainingMs: k.cooldownRemainingMs ?? 0,
       lastError: k.lastError ?? null,
       isNew: false,
     })),
   }]));
+}
+
+function formatCooldownDuration(ms) {
+  const totalMins = Math.max(1, Math.ceil(ms / 60000));
+  if (totalMins < 60) return `${totalMins}m`;
+  const totalHours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (totalHours < 24) return mins ? `${totalHours}h ${mins}m` : `${totalHours}h`;
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours ? `${days}天${hours}小时` : `${days}天`;
 }
 
 function renderKeyProxyPanel() {
@@ -3193,11 +3205,13 @@ function renderKeyProxyPanel() {
       badgeText = '已停用';
       badgeClass = 'is-native';
     } else if (item.status === 'cooldown' && item.cooldownRemainingMs > 0) {
-      const mins = Math.max(1, Math.ceil(item.cooldownRemainingMs / 60000));
-      badgeText = `冷却中 · ${mins}m`;
+      badgeText = `冷却中 · ${formatCooldownDuration(item.cooldownRemainingMs)}`;
       badgeClass = 'is-missing';
     }
     const badge = el('span', 'ver-badge ' + badgeClass, badgeText);
+    if (item.status === 'cooldown' && item.cooldownUntil) {
+      badge.title = '预计恢复：' + new Date(item.cooldownUntil).toLocaleString();
+    }
     top.append(orderBox, labelInput, keyInput, badge);
 
     const foot = el('div', 'kp-row-foot');
