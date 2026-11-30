@@ -793,7 +793,7 @@ export function createHubServer({
           body.prompt = '请描述附图。';
         }
         const { prompt, ...options } = taskFields(body);
-        const result = scheduler.sendTask(id, prompt, { ...options, attachmentIds });
+        const result = scheduler.sendTask(id, prompt, { ...options, priority: 5, attachmentIds });
         return reply(res, result.duplicate ? 200 : 202, result.run);
       }
       if (method === 'POST' && action === 'handoff') return reply(res, 202, scheduler.handoffAgent(id).run);

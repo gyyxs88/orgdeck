@@ -464,13 +464,18 @@ function renderChatHeader(force = false) {
   $('stop').disabled = agent.status === 'stopping';
   const canSteer = Boolean(agent.can_steer && !agent.archived);
   const steerActive = canSteer && !$('queue').checked;
+  const willQueue = busy && !steerActive;
   $('steer').hidden = !steerActive;
   $('steer').disabled = sending;
   $('send').hidden = steerActive;
   $('send').disabled = sending || Boolean(agent.archived);
+  const sendLabel = $('send').querySelector('span');
+  if (sendLabel) sendLabel.textContent = willQueue ? '加入队列' : '发送';
   $('prompt').placeholder = canSteer
     ? 'Codex 运行中 · 输入补充指令按 Ctrl+Enter 实时插话纠偏，或勾选「忙时排队」排入下一轮…'
-    : '输入指令或消息… 支持 Ctrl+V 粘贴截图、拖拽图片';
+    : (busy
+        ? '角色运行中 · 输入消息按 Ctrl+Enter 将自动加入队列（优先于下属自动汇报）…'
+        : '输入指令或消息… 支持 Ctrl+V 粘贴截图、拖拽图片');
 
   const liveSession = liveSessionIds.get(agent.id);
   const displaySessionId = agent.session_id || (busy ? liveSession?.sessionId : null);
@@ -1421,8 +1426,10 @@ async function submitPrompt(forceSteer = false) {
   const agent = currentAgent();
   const images = [...draftImages];
   if (sending || !agentId || !agent || (!prompt.trim() && !images.length)) return;
-  const queue = $('queue').checked;
-  const doSteer = forceSteer || (Boolean(agent.can_steer) && !queue);
+  const busy = agent.status === 'running' || agent.status === 'stopping';
+  const canSteer = Boolean(agent.can_steer && !agent.archived);
+  const queue = $('queue').checked || (busy && !canSteer);
+  const doSteer = forceSteer || (canSteer && !$('queue').checked);
   const steerRunId = doSteer ? currentActiveRunId(agentId) : undefined;
   if (doSteer && !prompt.trim()) {
     report({ message: '插话纠偏需要输入文字指令' });
@@ -1455,7 +1462,12 @@ async function submitPrompt(forceSteer = false) {
     });
     pendingMessage = undefined;
     if (agentId === activeChatId) {
-      report();
+      if (run.status === 'queued') {
+        report({ message: '已加入队列，将在当前轮次完成后优先执行' }, 'notice', 'info');
+        setTimeout(() => { if ($('notice').textContent === '已加入队列，将在当前轮次完成后优先执行') report(); }, 2200);
+      } else {
+        report();
+      }
       if ($('prompt').value === prompt) {
         $('prompt').value = '';
         autoResizePrompt();

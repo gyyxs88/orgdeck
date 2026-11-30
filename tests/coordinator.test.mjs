@@ -195,3 +195,37 @@ test('coalesces multiple queued callbacks for a busy GM into one combined turn',
   finish(gm.id);
   await until(() => db.getRun(gmRuns[1].id).status === 'completed');
 });
+
+test('human REST queued messages jump ahead of queued subordinate callbacks', async t => {
+  const hub = await testHub(t);
+  const { db, scheduler, turns, finish } = hub;
+  const [gm] = db.listAgents();
+  const manager = addManager(hub, gm, { name: '主管丙' });
+
+  scheduler.sendTask(gm.id, '总经理当前轮次');
+  await until(() => turns.get(gm.id));
+  const task = scheduler.sendTask(manager.id, '子任务').run;
+  await until(() => turns.get(manager.id));
+  finish(manager.id, { text: '子任务汇报' });
+  const cb = await until(() => db.findRunByKey('callback:' + task.id));
+  assert.equal(cb.status, 'queued');
+
+  const res = await fetch(hub.url + `/api/agents/${gm.id}/send`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: '老板紧急插队指令', queue: true }),
+  });
+  assert.equal(res.status, 202);
+  const userRun = await res.json();
+  assert.equal(userRun.status, 'queued');
+  assert.equal(userRun.priority, 5);
+
+  finish(gm.id);
+  const nextTurn = await until(() => turns.get(gm.id));
+  assert.equal(nextTurn.prompt, '老板紧急插队指令');
+  finish(gm.id);
+  const cbTurn = await until(() => turns.get(gm.id));
+  assert.equal(cbTurn.prompt, cb.prompt);
+  finish(gm.id);
+  await until(() => db.getRun(cb.id).status === 'completed');
+});
