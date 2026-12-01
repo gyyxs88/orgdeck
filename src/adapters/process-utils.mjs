@@ -6,14 +6,17 @@ import { fileURLToPath } from 'node:url';
 
 const windows = process.platform === 'win32';
 export const hubMcpArgs = [fileURLToPath(new URL('../mcp-server.mjs', import.meta.url))];
+export const hubMcpArgsFor = agent => agent?.role === 'worker' ? [...hubMcpArgs, '--worker'] : hubMcpArgs;
 export const hubEnvNames = ['AGENT_HUB_URL', 'AGENT_HUB_TOKEN', 'AGENT_HUB_CALLER_ID', 'AGENT_HUB_CALLER_RUN_ID'];
 const isFile = candidate => statSync(candidate, { throwIfNoEntry: false })?.isFile();
 
 export function hubEnvironment(context, env = process.env) {
   if (!context) return env;
   const { url, token, callerId, runId } = context;
-  return { ...env, AGENT_HUB_URL: url, AGENT_HUB_TOKEN: token, AGENT_HUB_CALLER_ID: callerId,
-    AGENT_HUB_CALLER_RUN_ID: runId };
+  return {
+    ...env, AGENT_HUB_URL: url, AGENT_HUB_TOKEN: token, AGENT_HUB_CALLER_ID: callerId,
+    AGENT_HUB_CALLER_RUN_ID: runId,
+  };
 }
 
 export function resolveCommand(command, cwd = process.cwd(), env = process.env) {

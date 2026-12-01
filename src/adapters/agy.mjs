@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { hubEnvironment, hubMcpArgs, spawnWithPrompt } from './process-utils.mjs';
+import { hubEnvironment, hubMcpArgsFor, spawnWithPrompt } from './process-utils.mjs';
 
 const permissions = {
   readonly: ['--mode', 'plan', '--sandbox'],
@@ -53,7 +53,7 @@ export class AgyAdapter {
     const input = JSON.stringify({ event: 'user', message: { role: 'user', content: prompt } }) + '\n';
     const args = this.buildArgs(agent, { attachments });
     const options = { cwd: agent.cwd, input, env: this.env };
-    if (!hubContext || (agent.role !== 'gm' && agent.role !== 'manager')) {
+    if (!hubContext) {
       return spawnWithPrompt(this.command, args, options);
     }
 
@@ -70,7 +70,7 @@ export class AgyAdapter {
       const configDir = join(dir, '.agents');
       mkdirSync(configDir);
       writeFileSync(join(configDir, 'mcp_config.json'), JSON.stringify({
-        mcpServers: { agent_hub: { command: process.execPath, args: hubMcpArgs } },
+        mcpServers: { agent_hub: { command: process.execPath, args: hubMcpArgsFor(agent) } },
       }));
       const settings = join(dir, 'settings.json');
       const env = hubEnvironment(hubContext, this.env);

@@ -1,4 +1,4 @@
-import { hubEnvironment, hubEnvNames, hubMcpArgs, spawnWithPrompt } from './process-utils.mjs';
+import { hubEnvironment, hubEnvNames, hubMcpArgsFor, spawnWithPrompt } from './process-utils.mjs';
 
 const sandboxes = {
   readonly: 'read-only',
@@ -22,8 +22,8 @@ export class CodexAdapter {
     if (agent.effort) args.push('-c', 'model_reasoning_effort=' + agent.effort);
     if (agent.service_tier) args.push('-c', 'service_tier=' + agent.service_tier);
     args.push('-c', 'sandbox_mode=' + sandboxes[agent.permission_mode ?? 'workspace'], '-c', 'approval_policy=never');
-    if (hubContext && (agent.role === 'gm' || agent.role === 'manager')) {
-      const server = { command: process.execPath, args: hubMcpArgs, env_vars: hubEnvNames, default_tools_approval_mode: 'approve' };
+    if (hubContext) {
+      const server = { command: process.execPath, args: hubMcpArgsFor(agent), env_vars: hubEnvNames, default_tools_approval_mode: 'approve' };
       for (const [key, value] of Object.entries(server)) {
         args.push('-c', 'mcp_servers.agent_hub.' + key + '=' + JSON.stringify(value));
       }
@@ -33,7 +33,7 @@ export class CodexAdapter {
   }
 
   start(agent, prompt, { hubContext, attachments = [] } = {}) {
-    const context = agent.role === 'gm' || agent.role === 'manager' ? hubContext : undefined;
+    const context = hubContext ?? undefined;
     return spawnWithPrompt(this.command, this.buildArgs(agent, { hubContext: context, attachments }), {
       cwd: agent.cwd, input: prompt, env: hubEnvironment(context, this.env),
     });

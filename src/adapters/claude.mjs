@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
-import { hubEnvironment, hubMcpArgs, spawnWithPrompt } from './process-utils.mjs';
+import { hubEnvironment, hubMcpArgsFor, spawnWithPrompt } from './process-utils.mjs';
 
 const permissions = {
   readonly: ['--permission-mode', 'plan'],
@@ -45,14 +45,14 @@ export class ClaudeAdapter {
     const start = (mcpConfig, context) => spawnWithPrompt(this.command, this.buildArgs(agent, { attachments, mcpConfig }), {
       cwd: agent.cwd, input, env: hubEnvironment(context, env),
     });
-    if (!hubContext || (agent.role !== 'gm' && agent.role !== 'manager')) return start();
+    if (!hubContext) return start();
 
     const dir = mkdtempSync(join(tmpdir(), 'agent-hub-claude-mcp-'));
     const config = join(dir, 'mcp.json');
     const cleanup = () => rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
     try {
       writeFileSync(config, JSON.stringify({
-        mcpServers: { agent_hub: { command: process.execPath, args: hubMcpArgs } },
+        mcpServers: { agent_hub: { command: process.execPath, args: hubMcpArgsFor(agent) } },
       }));
       const child = start(config, hubContext);
       const removeConfig = () => {

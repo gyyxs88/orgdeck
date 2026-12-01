@@ -1,4 +1,4 @@
-import { hubEnvironment, hubMcpArgs, spawnWithPrompt } from './process-utils.mjs';
+import { hubEnvironment, hubMcpArgsFor, spawnWithPrompt } from './process-utils.mjs';
 
 export function openCodeArguments(agent, attachments = []) {
   const args = ['run', '--format', 'json', '--dir', agent.cwd, '--thinking'];
@@ -23,13 +23,13 @@ export class OpenCodeAdapter {
 
   start(agent, prompt, { hubContext, attachments = [] } = {}) {
     let env = { ...this.env, OPENCODE_DISABLE_AUTOUPDATE: 'true' };
-    if (hubContext && (agent.role === 'gm' || agent.role === 'manager')) {
+    if (hubContext) {
       let config = {};
       try { config = JSON.parse(env.OPENCODE_CONFIG_CONTENT || '{}') ?? {}; }
       catch { /* Use a fresh inline config when the inherited one cannot be parsed. */ }
       env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
         ...config,
-        mcp: { ...config.mcp, agent_hub: { type: 'local', command: [process.execPath, ...hubMcpArgs], enabled: true } },
+        mcp: { ...config.mcp, agent_hub: { type: 'local', command: [process.execPath, ...hubMcpArgsFor(agent)], enabled: true } },
       });
       env = hubEnvironment(hubContext, env);
     }

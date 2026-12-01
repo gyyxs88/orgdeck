@@ -97,8 +97,14 @@ test('Claude sends text and native image blocks over UTF-8 stdin and cleans its 
   writeFileSync(image, Buffer.from(imageData, 'base64'));
   const worker = await inspect(adapter.start({ cwd, role: 'worker' }, prompt, { hubContext: context }));
   assert.equal(worker.input, prompt);
-  assert.equal(worker.mcpFile, undefined);
-  assert.deepEqual(worker.env, {});
+  assert.deepEqual(JSON.parse(worker.mcp), {
+    mcpServers: { agent_hub: { command: process.execPath, args: [...hubMcpArgs, '--worker'] } },
+  });
+  assert.deepEqual(worker.env, inspectedEnv);
+  assert.equal(existsSync(dirname(worker.mcpFile)), false);
+  const workerNoHub = await inspect(adapter.start({ cwd, role: 'worker' }, prompt));
+  assert.equal(workerNoHub.mcpFile, undefined);
+  assert.deepEqual(workerNoHub.env, {});
   const manager = await inspect(adapter.start({ cwd, role: 'manager', session_id: 'prior' }, prompt,
     { hubContext: context, attachments: [image] }));
   assert.deepEqual(JSON.parse(manager.input), {
@@ -188,8 +194,13 @@ test('OpenCode arguments and turn-local MCP preserve the inherited inline config
   assert.deepEqual(launch.env, inspectedEnv);
   assert.ok(!launch.openCodeConfig.includes(context.token));
   const worker = await inspect(adapter.start({ ...agent, role: 'worker' }, prompt, { hubContext: context }));
-  assert.equal(worker.openCodeConfig, original);
-  assert.deepEqual(worker.env, {});
+  assert.deepEqual(JSON.parse(worker.openCodeConfig), { share: 'disabled', mcp: {
+    other: { enabled: false }, agent_hub: { type: 'local', enabled: true, command: [process.execPath, ...hubMcpArgs, '--worker'] },
+  } });
+  assert.deepEqual(worker.env, inspectedEnv);
+  const workerNoHub = await inspect(adapter.start({ ...agent, role: 'worker' }, prompt));
+  assert.equal(workerNoHub.openCodeConfig, original);
+  assert.deepEqual(workerNoHub.env, {});
   assert.equal(env.OPENCODE_CONFIG_CONTENT, original);
 });
 

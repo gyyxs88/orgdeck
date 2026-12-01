@@ -82,8 +82,22 @@ const tools = [
   }, ['scheduleId']),
   tool('delete_schedule', '删除指定定时任务。', { scheduleId: string }, ['scheduleId']),
   tool('run_schedule', '立即触发指定定时任务。', { scheduleId: string }, ['scheduleId']),
-  tool('read_run', '读取指定轮次的完整信息，可附带事件明细。', {
-    runId: string, includeEvents: boolean,
+  tool('search_history', '按关键词、角色、来源、状态或时间范围检索 OrgDeck 全量历史执行记录（跨引擎、不限最近 20 条，支持同时搜事件与工具输出）。', {
+    query: { type: 'string', description: '检索关键词（不区分大小写，匹配提问、回复、错误信息；includeEvents 为 true 时也匹配工具调用与事件内容）。不传则按时间倒序分页列出全部历史。' },
+    agentId: { type: 'string', description: '可选：限定查询指定角色 ID（员工只能查自己，主管可查自己与下属，总经理可查全部）。' },
+    source: string, status: string,
+    since: { type: 'string', description: '可选：起始 ISO 时间（如 2026-12-01T00:00:00+08:00）' },
+    until: { type: 'string', description: '可选：截止 ISO 时间' },
+    includeEvents: { type: 'boolean', description: '是否在关键词检索时同时搜索工具调用与事件明细（默认 false）' },
+    limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
+    offset: { type: 'integer', minimum: 0, default: 0 },
+  }),
+  tool('read_run', '读取指定轮次的完整无截断信息（含完整 prompt、final_text），可按需附带并分页筛选事件明细。', {
+    runId: string,
+    includeEvents: boolean,
+    eventOffset: { type: 'integer', minimum: 0, description: '事件分页偏移量（与 eventLimit 搭配使用，避免大轮次撑爆上下文）' },
+    eventLimit: { type: 'integer', minimum: 1, maximum: 200, description: '单次返回的事件条数（最大 200）' },
+    eventTypes: { type: 'array', items: { type: 'string' }, description: '可选事件类型过滤，如 ["tool_call", "tool_result", "text", "thought", "error"]' },
   }, ['runId']),
   tool('retry_run', '重试失败、已停止或已驳回的轮次。', { runId: string, queue: boolean }, ['runId']),
   tool('list_pending_approvals', '列出当前分配给你审理的待审批事项（包含下属运行中权限/提问交互与高危派发审批）。', {
@@ -97,8 +111,12 @@ const tools = [
     targetType: approvalTargetType, id: string, note: string,
   }, ['targetType', 'id', 'note']),
 ];
+const isWorkerRole = process.argv.includes('--worker') || process.env.AGENT_HUB_CALLER_ROLE === 'worker';
+const activeTools = isWorkerRole ? tools.filter(item => item.name === 'search_history' || item.name === 'read_run') : tools;
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const workerInstructions = '你是 OrgDeck 平台内的执行员工。当需要核对本角色此前的执行记录、历史结论或跨引擎切换前的工具输出时，可调用 search_history 检索全量历史，再用 read_run 读取完整原文与分页事件明细（仅限本角色自身记录，只读）。';
 const instructions = '总经理负责派发、验收与决定后续安排，项目主管负责所辖项目与下属团队（可按需下设子项目主管或员工）。派发任务给下属后立即结束本轮待命，禁止轮询等待，下属完成后平台会自动回调通知你。' +
+  '所有历史执行记录（无论此前使用 Agy、Codex、Claude 还是 OpenCode）均完整保存在 OrgDeck 账本中；当切换引擎、换班或需要回查更早执行记录与工具细节时，直接调用 search_history 按关键词/时间检索全量历史，再调用 read_run 读取完整无截断内容与分页事件明细，切勿因新会话未带旧窗口而回复“查不到”。' +
   '派活前可查看下属 session_input_tokens 与 session_turns，切无关新项目用 sessionMode: "fresh"，同项目进入下一阶段或上下文偏满时用 sessionMode: "handoff"，临时独立查询用 "ephemeral"。' +
   '对运行中的下属做补充或纠偏按三级处理：①轻度补充且下属为 Codex 时，用 steer_agent 无损插话；②非 Codex 引擎且无需打断当前步骤时，用 send_task(queue: true) 排队接续；③若下属方向严重偏离必须立刻止损，先显式调用 stop_agent 强停，再用 send_task 发送以「【纠偏】」开头的指令（同一会话会自动承接上下文）。' +
   '创建 opencode-ssh 远端员工前，先调用 probe_remote_opencode 检查远端是否已安装 OpenCode 及可执行路径；未安装可调用 bootstrap_remote_opencode 一键安装；创建或更新时在 extra_config_json 中一并配置 sshHost、remoteBin、useKeyProxy: true 和 standaloneCli: true（沿用既有 opencode-orgdeck 包装脚本的旧任务除外）。若需远端员工在任务结束后保留预览或测试服务，要求其使用 nohup ... >/dev/null 2>&1 </dev/null & 或 setsid 脱离终端启动，避免留在托管后台导致等待超时。' +
@@ -152,17 +170,17 @@ async function handle(line) {
         protocolVersion: protocolVersions.includes(params?.protocolVersion) ? params.protocolVersion : protocolVersions[0],
         capabilities: { tools: {} },
         serverInfo: { name: 'agent_hub', version: '0.2.0' },
-        instructions,
+        instructions: isWorkerRole ? workerInstructions : instructions,
       };
       break;
     case 'ping':
       result = {};
       break;
     case 'tools/list':
-      result = { tools };
+      result = { tools: activeTools };
       break;
     case 'tools/call':
-      if (!tools.some(tool => tool.name === params?.name)) return error(id, -32602, 'Unknown tool');
+      if (!activeTools.some(tool => tool.name === params?.name)) return error(id, -32602, 'Unknown tool');
       result = await call(params.name, params.arguments ?? {});
       break;
     default:

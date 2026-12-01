@@ -323,7 +323,8 @@ export function createHubServer({
     const host = { '127.0.0.1': '127.0.0.1', '0.0.0.0': '127.0.0.1', '::1': '[::1]', '::': '[::1]' }[address.address];
     const runId = persistent ? 'active' : run.id;
     if (host) return {
-      url: 'http://' + host + ':' + address.port, token: tokenFor(agent.id, runId), callerId: agent.id, runId,
+      url: 'http://' + host + ':' + address.port, token: tokenFor(agent.id, runId),
+      callerId: agent.id, runId, role: agent.role,
     };
   }
 
@@ -376,6 +377,8 @@ export function createHubServer({
     if (body.resetSession !== undefined && typeof body.resetSession !== 'boolean') invalid('resetSession');
     if (body.resetSession || (fields.engine && fields.engine !== current.engine) ||
       (fields.cwd && fields.cwd !== current.cwd)) fields.session_id = null;
+    if (fields.engine && fields.engine !== current.engine) fields.switched_from_engine = current.engine;
+    if (body.resetSession) fields.switched_from_engine = null;
     if (current.engine === 'opencode-ssh' && (fields.engine ?? current.engine) === 'opencode-ssh' &&
         fields.extra_config_json !== undefined && fields.session_id !== null) {
       const before = remoteOpenCodeConfig(current);
@@ -559,8 +562,29 @@ export function createHubServer({
       throw new HubError(403, 'FORBIDDEN', '内部管理凭证无效');
     }
     const { name, arguments: args } = await readBody(req);
-    const { agent: caller, run } = coordinator.caller(callerId, runId);
+    const isReadOnlyHistory = name === 'search_history' || name === 'read_run';
+    const { agent: caller, run } = coordinator.caller(callerId, runId, { allowWorker: isReadOnlyHistory });
     if (!args || typeof args !== 'object' || Array.isArray(args)) invalid('arguments');
+    if (name === 'search_history') {
+      if (args.agentId !== undefined && (typeof args.agentId !== 'string' || !args.agentId.trim())) invalid('agentId');
+      if (args.query !== undefined && typeof args.query !== 'string') invalid('query');
+      if (args.source !== undefined && (typeof args.source !== 'string' || !args.source.trim())) invalid('source');
+      if (args.status !== undefined && (typeof args.status !== 'string' || !args.status.trim())) invalid('status');
+      for (const timeKey of ['since', 'until']) {
+        if (args[timeKey] !== undefined && (typeof args[timeKey] !== 'string' || Number.isNaN(Date.parse(args[timeKey])))) {
+          invalid(timeKey);
+        }
+      }
+      if (args.includeEvents !== undefined && typeof args.includeEvents !== 'boolean') invalid('includeEvents');
+      const limit = args.limit === undefined ? 20 : args.limit;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) invalid('limit');
+      const offset = args.offset === undefined ? 0 : args.offset;
+      if (!Number.isSafeInteger(offset) || offset < 0) invalid('offset');
+      return coordinator.searchHistory(caller, {
+        agentId: args.agentId?.trim(), query: args.query, source: args.source?.trim(), status: args.status?.trim(),
+        since: args.since, until: args.until, includeEvents: args.includeEvents === true, limit, offset,
+      });
+    }
     if (['list_pending_approvals', 'decide_approval', 'escalate_approval'].includes(name)) {
       return callApprovalMcp(caller, name, args, run);
     }
@@ -594,9 +618,35 @@ export function createHubServer({
         if (args.queue !== undefined && typeof args.queue !== 'boolean') invalid('queue');
         return coordinator.retry(caller, run, targetRun, args.queue);
       }
-      if (targetRun.agent_id !== caller.id) coordinator.target(caller, targetRun.agent_id, 'read_agent');
+      if (targetRun.agent_id !== caller.id) {
+        if (caller.role === 'worker') throw new HubError(403, 'FORBIDDEN', '当前角色没有此操作的权限');
+        coordinator.target(caller, targetRun.agent_id, 'read_agent');
+      }
       if (args.includeEvents !== undefined && typeof args.includeEvents !== 'boolean') invalid('includeEvents');
-      return { run: targetRun, ...(args.includeEvents ? { events: runEvents(targetRun.id) } : {}) };
+      if (args.eventOffset !== undefined && (!Number.isSafeInteger(args.eventOffset) || args.eventOffset < 0)) invalid('eventOffset');
+      if (args.eventLimit !== undefined && (!Number.isSafeInteger(args.eventLimit) || args.eventLimit < 1 || args.eventLimit > 200)) {
+        invalid('eventLimit');
+      }
+      if (args.eventTypes !== undefined && (!Array.isArray(args.eventTypes) || args.eventTypes.some(t => typeof t !== 'string' || !t.trim()))) {
+        invalid('eventTypes');
+      }
+      const wantsPagedEvents = args.eventOffset !== undefined || args.eventLimit !== undefined || args.eventTypes !== undefined;
+      if (args.includeEvents || wantsPagedEvents) {
+        if (!wantsPagedEvents) return { run: targetRun, events: runEvents(targetRun.id) };
+        const page = db.listEventsPage(targetRun.id, {
+          offset: args.eventOffset ?? 0,
+          limit: args.eventLimit ?? 50,
+          types: args.eventTypes,
+        });
+        return {
+          run: targetRun,
+          events: page.items.map(event => ({ ...event, payload: JSON.parse(event.payload_json) })),
+          totalEvents: page.total,
+          eventOffset: page.offset,
+          eventLimit: page.limit,
+        };
+      }
+      return { run: targetRun };
     }
     if (!['send_task', 'read_agent', 'stop_agent', 'steer_agent', 'update_agent', 'delete_agent', 'handoff_agent'].includes(name)) {
       throw new HubError(404, 'NOT_FOUND', '管理工具不存在');

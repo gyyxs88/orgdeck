@@ -217,13 +217,12 @@ test('Phase 8 forwards ordinary permissions to REST and SSE, and only auto-allow
 
   const worker = await hub.add();
   const outside = await hub.send(worker, 'hub permission');
-  const pending = await until(() => hub.scheduler.listPendingInteractions(worker.id)[0]);
-  assert.equal(pending.params.toolCall.toolCallId, 'hub-tool');
-  assert.deepEqual(hub.calls('session/new').at(-1).message.params.mcpServers, []);
-  assert.notEqual(hub.calls('session/new')[0].pid, hub.calls('session/new').at(-1).pid);
-  await hub.api(200, '/api/interactions/' + pending.id + '/respond', 'POST', { cancelled: true });
   assert.equal((await hub.finished(outside)).status, 'completed');
-  assert.deepEqual(hub.replies().at(-1), cancelled);
+  const workerMcp = hub.calls('session/new').at(-1).message.params.mcpServers;
+  assert.equal(workerMcp.length, 1);
+  assert.deepEqual(workerMcp[0].args, [...hubMcpArgs, '--worker']);
+  assert.notEqual(hub.calls('session/new')[0].pid, hub.calls('session/new').at(-1).pid);
+  assert.deepEqual(hub.replies().at(-1), selected('allow'));
 });
 
 test('Phase 8 cancels turns and cleans hanging approvals through stop-all', async t => {
@@ -302,7 +301,10 @@ test('Phase 8 resumes the same session after idle eviction, launch changes and e
   assert.equal((await hub.finished(await hub.send(agent, 'resumed'))).status, 'completed');
   const restored = hub.calls('session/resume')[0];
   assert.notEqual(restored.pid, first.pid);
-  assert.deepEqual(restored.message.params, { cwd: hub.cwd, mcpServers: [], sessionId });
+  assert.equal(restored.message.params.cwd, hub.cwd);
+  assert.equal(restored.message.params.sessionId, sessionId);
+  assert.equal(restored.message.params.mcpServers.length, 1);
+  assert.deepEqual(restored.message.params.mcpServers[0].args, [...hubMcpArgs, '--worker']);
 
   await hub.api(200, '/api/agents/' + agent.id, 'PATCH', { permission_mode: 'full' });
   assert.equal((await hub.finished(await hub.send(agent, 'new process'))).status, 'completed');

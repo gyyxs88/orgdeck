@@ -137,7 +137,9 @@ test('Phase 7 launch overrides slim desktop context and preserve cloud apps by d
     assert.ok(args.some(arg => arg.startsWith('mcp_servers.agent_hub.env_vars=') && arg.includes('AGENT_HUB_CALLER_RUN_ID')));
     assert.ok(!args.join(' ').includes(hubContext.token));
   }
-  assert.ok(!buildAppServerArgs({ role: 'worker' }, { codexHome, hubContext }).some(arg => arg.includes('agent_hub')));
+  const workerArgs = buildAppServerArgs({ role: 'worker' }, { codexHome, hubContext });
+  assert.ok(workerArgs.some(arg => arg.startsWith('mcp_servers.agent_hub.args=') && arg.includes('"--worker"')));
+  assert.ok(!buildAppServerArgs({ role: 'worker' }, { codexHome }).some(arg => arg.includes('agent_hub')));
   assert.equal(readFileSync(configPath, 'utf8'), config);
 });
 

@@ -765,16 +765,37 @@ export class AgentScheduler {
         if ((active.run.source === 'handoff' || isCompact) && !agent.session_id) throw new Error(noActiveSession);
         const adapter = this.getAdapter(agent.engine);
         const interactive = adapter.interactive === true && typeof adapter.runTurn === 'function';
-        const hubContext = agent.role === 'gm' || agent.role === 'manager'
-          ? this.getHubContext?.(agent, active.run, { persistent: interactive && !active.parallel }) : undefined;
+        const hubContext = this.getHubContext?.(agent, active.run, { persistent: interactive && !active.parallel });
         const { imagePaths: attachments, fileAttachments } = this.#resolveAttachments(JSON.parse(active.run.attachments_json ?? '[]'));
         const promptSections = [];
         if (!isCompact && !agent.session_id) {
           const systemPrompt = agent.system_prompt?.trim();
           if (systemPrompt) promptSections.push('【角色岗位说明书（请严格遵守）】\n' + systemPrompt);
-          if (active.run.session_mode !== 'ephemeral' && active.run.session_mode !== 'fresh' && agent.handoff_pending === 1) {
-            const summary = agent.handoff_summary?.trim();
-            if (summary) promptSections.push('【上一班次工作交接单（请无缝衔接）】\n' + summary);
+          if (active.run.session_mode !== 'ephemeral' && active.run.session_mode !== 'fresh') {
+            if (agent.handoff_pending === 1) {
+              const summary = agent.handoff_summary?.trim();
+              if (summary) promptSections.push('【上一班次工作交接单（请无缝衔接）】\n' + summary);
+            }
+            const historyIndex = agent.switched_from_engine
+              ? this.db.getHistoryIndex?.(agent.id, { limit: 8, excludeRunId: active.run.id })
+              : null;
+            if (historyIndex?.total > 0) {
+              const lines = historyIndex.recent.map(item => {
+                const ts = (item.started_at || item.created_at || '').slice(0, 19).replace('T', ' ');
+                const title = (item.prompt_preview || item.final_preview || '').replace(/\s+/g, ' ').trim();
+                return `- ${item.id} | ${ts} | ${item.engine_used || agent.engine} | ${item.status} | ${title}`;
+              });
+              const mcpHint = agent.engine === 'opencode-ssh'
+                ? '如需进一步核对早先执行记录，请向直属上级索取对应 runId 明细。'
+                : '本角色此前所有轮次的完整原文与工具执行记录均完整保存在 OrgDeck 数据库中。若任务涉及任何历史记录、结论或之前引擎的执行细节，请直接调用 agent_hub 的 `search_history`（按关键词/时间检索全量记录，支持 `includeEvents: true` 搜工具输出）与 `read_run`（读取完整无截断正文及分页事件明细）核实，切勿回复“查不到”或“无上下文”。';
+              promptSections.push(
+                `【跨引擎切换历史账本索引（已从 ${agent.switched_from_engine} 切换至 ${agent.engine}）】\n` +
+                `- 角色信息：${agent.name}（role: ${agent.role}｜agentId: ${agent.id}｜当前引擎: ${agent.engine}）\n` +
+                `- 历史总轮次：${historyIndex.total} 轮（含切引擎前全部完整记录）\n` +
+                '- 最近轮次索引（由近到远）：\n' + lines.join('\n') + '\n' +
+                `- 查阅指引：${mcpHint}`,
+              );
+            }
           }
         }
         const taskPrompt = this.#appendFileAttachments(active.run.prompt, fileAttachments);
@@ -993,6 +1014,7 @@ export class AgentScheduler {
           session_input_tokens: contextUsage.context_tokens ?? undefined,
           ...(contextUsage.context_window != null ? { session_context_window: contextUsage.context_window } : {}),
           handoff_pending: 0,
+          switched_from_engine: null,
         });
       }
       this.db.updateAgent(agentId, agentPatch);

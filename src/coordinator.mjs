@@ -49,11 +49,12 @@ export class HubCoordinator {
     return target.id === caller.id || (caller.role === 'gm' ? target.role !== 'gm' : this.#isSubordinate(caller, target));
   }
 
-  caller(callerId, runId) {
+  caller(callerId, runId, { allowWorker = false } = {}) {
     const agent = this.db.getAgent(callerId);
     const parallel = runId !== 'active' ? this.scheduler.activeApprovals?.get(runId) : undefined;
     const active = parallel && parallel.run.agent_id === callerId ? parallel : this.scheduler.activeRuns.get(callerId);
-    if (!agent || agent.archived || (agent.role !== 'gm' && agent.role !== 'manager') ||
+    const roleAllowed = agent && (agent.role === 'gm' || agent.role === 'manager' || (allowWorker && agent.role === 'worker'));
+    if (!agent || agent.archived || !roleAllowed ||
         !active || active.stopping || (runId !== 'active' && active.run.id !== runId)) forbidden();
     return { agent, run: active.run };
   }
@@ -146,6 +147,22 @@ export class HubCoordinator {
       final_text: summarize(run.final_text), error_message: summarize(run.error_message), log_path: run.log_path,
     }));
     return { agent: target, recentRuns };
+  }
+
+  searchHistory(caller, { agentId, query, source, status, since, until, includeEvents = false, limit = 20, offset = 0 } = {}) {
+    let agentIds;
+    if (caller.role === 'worker') {
+      if (agentId !== undefined && agentId !== caller.id) forbidden();
+      agentIds = [caller.id];
+    } else if (agentId !== undefined) {
+      const target = this.target(caller, agentId, 'read_agent');
+      agentIds = [target.id];
+    } else {
+      agentIds = this.db.listAgents(true)
+        .filter(agent => caller.role === 'gm' || agent.id === caller.id || this.#isSubordinate(caller, agent))
+        .map(agent => agent.id);
+    }
+    return this.db.searchRuns({ agentIds, query, source, status, since, until, includeEvents, limit, offset });
   }
 
   send(caller, parent, target, { prompt, queue, idempotencyKey, sessionMode }) {

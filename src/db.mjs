@@ -9,6 +9,7 @@ const agentFields = [
   'effort', 'service_tier', 'permission_mode', 'extra_config_json', 'system_prompt', 'require_approval',
   'status', 'pinned', 'archived', 'last_error',
   'session_turns', 'session_input_tokens', 'session_context_window', 'handoff_summary', 'handoff_updated_at', 'handoff_pending',
+  'switched_from_engine',
 ];
 const runFields = [
   'status', 'engine_used', 'model_used', 'effort_used', 'permission_used', 'exit_code', 'final_text',
@@ -54,6 +55,7 @@ export class HubDatabase {
         handoff_summary TEXT,
         handoff_updated_at TEXT,
         handoff_pending INTEGER NOT NULL DEFAULT 0,
+        switched_from_engine TEXT,
         model TEXT,
         effort TEXT,
         service_tier TEXT,
@@ -139,6 +141,7 @@ export class HubDatabase {
         session_turns: 'INTEGER NOT NULL DEFAULT 0', session_input_tokens: 'INTEGER NOT NULL DEFAULT 0',
         session_context_window: 'INTEGER NOT NULL DEFAULT 0',
         handoff_summary: 'TEXT', handoff_updated_at: 'TEXT', handoff_pending: 'INTEGER NOT NULL DEFAULT 0',
+        switched_from_engine: 'TEXT',
       });
       this.#addColumns('runs', {
         parent_run_id: 'TEXT', chain_depth: 'INTEGER NOT NULL DEFAULT 0', attachments_json: 'TEXT', approval_reason: 'TEXT',
@@ -529,6 +532,132 @@ export class HubDatabase {
 
   listEvents(runId) {
     return this.sqlite.prepare('SELECT * FROM events WHERE run_id = ? ORDER BY seq').all(runId);
+  }
+
+  listEventsPage(runId, { offset = 0, limit = 50, types = null } = {}) {
+    const typeFilter = Array.isArray(types) && types.length ? types : null;
+    const where = typeFilter
+      ? `run_id = ? AND type IN (${typeFilter.map(() => '?').join(', ')})`
+      : 'run_id = ?';
+    const baseParams = typeFilter ? [runId, ...typeFilter] : [runId];
+    const total = this.sqlite.prepare(`SELECT count(*) AS total FROM events WHERE ${where}`).get(...baseParams).total;
+    const items = this.sqlite.prepare(`SELECT * FROM events WHERE ${where} ORDER BY seq LIMIT ? OFFSET ?`)
+      .all(...baseParams, limit, offset);
+    return { total, offset, limit, items };
+  }
+
+  getHistoryIndex(agentId, { limit = 8, excludeRunId = null } = {}) {
+    const total = this.sqlite.prepare(`
+      SELECT count(*) AS total FROM runs
+      WHERE agent_id = ? AND (? IS NULL OR id != ?) AND source NOT IN ('approval', 'handoff', 'compact')
+    `).get(agentId, excludeRunId, excludeRunId).total;
+    if (total === 0) return { total: 0, recent: [] };
+    const recent = this.sqlite.prepare(`
+      SELECT id, engine_used, source, status, created_at, started_at, finished_at,
+        substr(prompt, 1, 140) AS prompt_preview, substr(final_text, 1, 160) AS final_preview
+      FROM runs
+      WHERE agent_id = ? AND (? IS NULL OR id != ?) AND source NOT IN ('approval', 'handoff', 'compact')
+      ORDER BY ${runOrderDesc}
+      LIMIT ?
+    `).all(agentId, excludeRunId, excludeRunId, limit);
+    return { total, recent };
+  }
+
+  searchRuns({
+    agentIds, query = null, source = null, status = null, since = null, until = null,
+    includeEvents = false, limit = 20, offset = 0,
+  }) {
+    if (!Array.isArray(agentIds) || !agentIds.length) return { total: 0, offset, limit, items: [] };
+    const clauses = [`run.agent_id IN (${agentIds.map(() => '?').join(', ')})`];
+    const params = [...agentIds];
+    if (source) { clauses.push('run.source = ?'); params.push(source); }
+    if (status) { clauses.push('run.status = ?'); params.push(status); }
+    if (since) { clauses.push('run.created_at >= ?'); params.push(since); }
+    if (until) { clauses.push('run.created_at <= ?'); params.push(until); }
+    const needle = typeof query === 'string' && query.trim() ? query.trim().toLowerCase() : null;
+    if (needle) {
+      if (includeEvents) {
+        clauses.push(`(
+          instr(lower(coalesce(run.prompt, '')), ?) > 0 OR
+          instr(lower(coalesce(run.final_text, '')), ?) > 0 OR
+          instr(lower(coalesce(run.error_message, '')), ?) > 0 OR
+          EXISTS(SELECT 1 FROM events e WHERE e.run_id = run.id AND instr(lower(e.payload_json), ?) > 0)
+        )`);
+        params.push(needle, needle, needle, needle);
+      } else {
+        clauses.push(`(
+          instr(lower(coalesce(run.prompt, '')), ?) > 0 OR
+          instr(lower(coalesce(run.final_text, '')), ?) > 0 OR
+          instr(lower(coalesce(run.error_message, '')), ?) > 0
+        )`);
+        params.push(needle, needle, needle);
+      }
+    }
+    const where = clauses.join(' AND ');
+    const total = this.sqlite.prepare(`SELECT count(*) AS total FROM runs AS run WHERE ${where}`).get(...params).total;
+    const rows = this.sqlite.prepare(`
+      SELECT run.id, run.agent_id, agent.name AS agent_name, agent.role AS agent_role,
+        coalesce(run.engine_used, agent.engine) AS engine,
+        run.source, run.session_mode, run.status, run.created_at, run.started_at, run.finished_at,
+        run.prompt, run.final_text, run.error_message,
+        (SELECT count(*) FROM events e WHERE e.run_id = run.id) AS event_count
+      FROM runs AS run
+      JOIN agents AS agent ON agent.id = run.agent_id
+      WHERE ${where}
+      ORDER BY CASE WHEN run.status = 'queued' AND run.started_at IS NULL THEN 1 ELSE 0 END DESC,
+        COALESCE(run.started_at, run.created_at) DESC, run.created_at DESC, run.rowid DESC
+      LIMIT ? OFFSET ?
+    `).all(...params, limit, offset);
+
+    const clip = (text, max = 240) => {
+      if (!text) return null;
+      const flat = text.replace(/\s+/g, ' ').trim();
+      return flat.length > max ? flat.slice(0, max) + '…' : flat;
+    };
+    const snippetFor = row => {
+      if (!needle) return null;
+      for (const [label, text] of [['final', row.final_text], ['prompt', row.prompt], ['error', row.error_message]]) {
+        if (!text) continue;
+        const idx = text.toLowerCase().indexOf(needle);
+        if (idx >= 0) {
+          const start = Math.max(0, idx - 80);
+          const end = Math.min(text.length, idx + needle.length + 120);
+          return `[${label}] ` + (start > 0 ? '…' : '') + text.slice(start, end).replace(/\s+/g, ' ') + (end < text.length ? '…' : '');
+        }
+      }
+      if (includeEvents) {
+        const hit = this.sqlite.prepare(
+          'SELECT seq, type, payload_json FROM events WHERE run_id = ? AND instr(lower(payload_json), ?) > 0 ORDER BY seq LIMIT 1',
+        ).get(row.id, needle);
+        if (hit) {
+          const idx = hit.payload_json.toLowerCase().indexOf(needle);
+          const start = Math.max(0, idx - 60);
+          const end = Math.min(hit.payload_json.length, idx + needle.length + 100);
+          return `[event#${hit.seq}:${hit.type}] ` + (start > 0 ? '…' : '') + hit.payload_json.slice(start, end) + (end < hit.payload_json.length ? '…' : '');
+        }
+      }
+      return null;
+    };
+
+    const items = rows.map(row => ({
+      runId: row.id,
+      agentId: row.agent_id,
+      agentName: row.agent_name,
+      agentRole: row.agent_role,
+      engine: row.engine,
+      source: row.source,
+      sessionMode: row.session_mode,
+      status: row.status,
+      createdAt: row.created_at,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at,
+      eventCount: row.event_count,
+      promptPreview: clip(row.prompt, 220),
+      finalPreview: clip(row.final_text, 260),
+      ...(row.error_message ? { error: clip(row.error_message, 200) } : {}),
+      ...(needle ? { matchedSnippet: snippetFor(row) } : {}),
+    }));
+    return { total, offset, limit, items };
   }
 
   nextEventSeq(runId) {

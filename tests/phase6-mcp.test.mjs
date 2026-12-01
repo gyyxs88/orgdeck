@@ -59,7 +59,13 @@ test('Phase 6 tools/list advertises the new tools and their input schemas', asyn
     ['update_schedule', { scheduleId: 'string', ...scheduleFields }, ['scheduleId']],
     ['delete_schedule', { scheduleId: 'string' }, ['scheduleId']],
     ['run_schedule', { scheduleId: 'string' }, ['scheduleId']],
-    ['read_run', { runId: 'string', includeEvents: 'boolean' }, ['runId']],
+    ['search_history', {
+      query: 'string', agentId: 'string', source: 'string', status: 'string',
+      since: 'string', until: 'string', includeEvents: 'boolean', limit: 'integer', offset: 'integer',
+    }, []],
+    ['read_run', {
+      runId: 'string', includeEvents: 'boolean', eventOffset: 'integer', eventLimit: 'integer', eventTypes: 'array',
+    }, ['runId']],
     ['retry_run', { runId: 'string', queue: 'boolean' }, ['runId']],
   ];
   for (const [name, properties, required] of expected) {

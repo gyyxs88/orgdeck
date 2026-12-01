@@ -188,8 +188,11 @@ test('Codex npm shim preserves quoted TOML and passes credentials only in the en
     assert.ok(adapter.buildArgs({ ...gm, session_id: 'session' }, { hubContext: context })
       .some(arg => arg.startsWith('mcp_servers.agent_hub.')));
     const worker = await outputOf(adapter.start({ ...gm, role: 'worker' }, 'employee', { hubContext: context }));
-    assert.ok(!worker.args.some(arg => arg.includes('mcp_servers.agent_hub')));
-    assert.deepEqual(worker.env, {});
+    assert.ok(worker.args.includes('mcp_servers.agent_hub.args=' + JSON.stringify([...hubMcpArgs, '--worker'])));
+    assert.deepEqual(worker.env, inspectedEnv);
+    const noHub = await outputOf(adapter.start({ ...gm, role: 'worker' }, 'employee'));
+    assert.ok(!noHub.args.some(arg => arg.includes('mcp_servers.agent_hub')));
+    assert.deepEqual(noHub.env, {});
   });
 
 test('Agy loads MCP via an isolated additional directory and cleans it when the child closes', async t => {

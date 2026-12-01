@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hubEnvironment, hubMcpArgs, killProcessTree, readLines, readNdjson, settlesWithin, spawnPiped } from './process-utils.mjs';
+import { hubEnvironment, hubMcpArgsFor, killProcessTree, readLines, readNdjson, settlesWithin, spawnPiped } from './process-utils.mjs';
 
 export const agyHooksDir = fileURLToPath(new URL('./agy-hooks', import.meta.url));
 
@@ -134,7 +134,7 @@ export class AgyAcpAdapter {
 
   async #run(agent, text, attachments, hubContext, turn) {
     try {
-      const context = agent.role === 'gm' || agent.role === 'manager' ? hubContext : undefined;
+      const context = hubContext ?? undefined;
       const args = buildAcpArgs(agent);
       const { cwd } = agent;
       const hubEnv = hubEnvironment(context, {});
@@ -159,7 +159,7 @@ export class AgyAcpAdapter {
         if (turn.stopping) return this.#interrupted(turn);
         const mcpServers = [
           ...(context ? [{
-            name: 'agent_hub', command: process.execPath, args: hubMcpArgs,
+            name: 'agent_hub', command: process.execPath, args: hubMcpArgsFor(agent),
             env: Object.entries(hubEnv).map(([name, value]) => ({ name, value })),
           }] : []),
           ...extraMcpServers,

@@ -2,7 +2,7 @@ import { copyFileSync, mkdirSync, readdirSync, readFileSync, statSync } from 'no
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { CodexAdapter } from './codex.mjs';
-import { hubEnvironment, hubEnvNames, hubMcpArgs, killProcessTree, readLines, readNdjson, settlesWithin, spawnPiped } from './process-utils.mjs';
+import { hubEnvironment, hubEnvNames, hubMcpArgsFor, killProcessTree, readLines, readNdjson, settlesWithin, spawnPiped } from './process-utils.mjs';
 
 const desktopPlugins = ['codex-app-tools', 'computer-use', 'unified-computer-use', 'browser', 'chrome']
   .map(name => name + '@openai-bundled');
@@ -134,8 +134,8 @@ export function buildAppServerArgs(agent, { hubContext, codexHome = defaultCodex
   // Apply the table before dotted overrides so the CLI keeps both sets of keys.
   if (tableOverrides.length) args.push('-c', 'mcp_servers={' + tableOverrides.join(',') + '}');
   args.push(...dottedOverrides);
-  if (hubContext && (agent.role === 'gm' || agent.role === 'manager')) {
-    const server = { command: process.execPath, args: hubMcpArgs, env_vars: hubEnvNames, default_tools_approval_mode: 'approve' };
+  if (hubContext) {
+    const server = { command: process.execPath, args: hubMcpArgsFor(agent), env_vars: hubEnvNames, default_tools_approval_mode: 'approve' };
     for (const [key, value] of Object.entries(server)) {
       args.push('-c', 'mcp_servers.agent_hub.' + key + '=' + JSON.stringify(value));
     }
@@ -259,7 +259,7 @@ export class CodexAppServerAdapter extends CodexAdapter {
   }
 
   async #prepareTurn(agent, prompt, attachments, hubContext, turn) {
-    const context = agent.role === 'gm' || agent.role === 'manager' ? hubContext : undefined;
+    const context = hubContext ?? undefined;
     const args = buildAppServerArgs(agent, { hubContext: context, codexHome: this.codexHome });
     const { model, service_tier: serviceTier, effort, cwd } = agent;
     const approvalPolicy = agent.permission_mode === 'full' ? 'never' : 'on-request';

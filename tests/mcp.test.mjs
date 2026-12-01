@@ -117,7 +117,7 @@ test('internal credentials are local and active, and hierarchy is enforced by th
   const gmTurn = await turn(hub, gm);
   const managerTurn = await turn(hub, manager);
   const workerTurn = await turn(hub, worker);
-  assert.equal(workerTurn.context, undefined);
+  assert.equal(workerTurn.context.role, 'worker');
   assert.notEqual(managerTurn.context.token, gmTurn.context.token);
   const gmMcp = client(t, gmTurn.context);
   const managerMcp = client(t, managerTurn.context);
