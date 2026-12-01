@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { agyHooksDir } from '../src/adapters/agy-acp.mjs';
+import { agyHooksDir, loadAddDirMcpServers } from '../src/adapters/agy-acp.mjs';
 import { CronService } from '../src/cron.mjs';
 import { HubDatabase } from '../src/db.mjs';
 import { createHubServer } from '../src/server.mjs';
@@ -23,6 +23,28 @@ test('Agy static PreToolUse hook blocks native schedule and redirects to create_
   const decision = JSON.parse(stdout);
   assert.equal(decision.decision, 'deny');
   assert.match(decision.reason, /create_schedule/);
+});
+
+test('loadAddDirMcpServers loads per-agent stdio MCP configs without overriding agent_hub', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-adddir-mcp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, '.agents'), { recursive: true });
+  writeFileSync(join(dir, '.agents', 'mcp_config.json'), JSON.stringify({
+    mcpServers: {
+      agent_hub: { command: 'fake', args: [] },
+      disabled_one: { command: 'node', args: ['x.js'], disabled: true },
+      todoist: { command: 'node', args: ['main.js'], env: { TODOIST_API_KEY: 'secret' } },
+    },
+  }));
+  const servers = loadAddDirMcpServers({
+    extra_config_json: JSON.stringify({ addDirs: [dir, join(dir, 'missing')] }),
+  });
+  assert.deepEqual(servers, [{
+    name: 'todoist',
+    command: 'node',
+    args: ['main.js'],
+    env: [{ name: 'TODOIST_API_KEY', value: 'secret' }],
+  }]);
 });
 
 test('CronService triggers one-shot schedules once and disables them automatically', async t => {

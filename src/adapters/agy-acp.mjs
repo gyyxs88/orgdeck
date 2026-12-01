@@ -1,9 +1,43 @@
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { extname } from 'node:path';
+import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hubEnvironment, hubMcpArgs, killProcessTree, readLines, readNdjson, settlesWithin, spawnPiped } from './process-utils.mjs';
 
 export const agyHooksDir = fileURLToPath(new URL('./agy-hooks', import.meta.url));
+
+export function loadAddDirMcpServers(agent) {
+  const extra = JSON.parse(agent.extra_config_json ?? '{}') ?? {};
+  const servers = [];
+  const seen = new Set(['agent_hub']);
+  for (const dir of extra.addDirs ?? []) {
+    let raw;
+    try { raw = readFileSync(join(dir, '.agents', 'mcp_config.json'), 'utf8'); } catch { continue; }
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { continue; }
+    for (const [name, cfg] of Object.entries(parsed?.mcpServers ?? {})) {
+      if (!name || seen.has(name) || !cfg || typeof cfg !== 'object' || cfg.disabled === true) continue;
+      if (typeof cfg.command === 'string' && cfg.command.trim()) {
+        seen.add(name);
+        servers.push({
+          name,
+          command: cfg.command,
+          args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
+          env: Object.entries(cfg.env ?? {}).map(([k, v]) => ({ name: k, value: String(v) })),
+        });
+      } else if (typeof (cfg.url ?? cfg.serverUrl) === 'string' && (cfg.url ?? cfg.serverUrl).trim()) {
+        seen.add(name);
+        servers.push({
+          type: 'http',
+          name,
+          url: cfg.url ?? cfg.serverUrl,
+          headers: Object.entries(cfg.headers ?? {}).map(([k, v]) => ({ name: k, value: String(v) })),
+        });
+      }
+    }
+  }
+  return servers;
+}
 
 const modes = { readonly: 'plan', workspace: 'accept-edits', auto: 'auto', full: 'auto' };
 const bundledEffort = /-(low|medium|high|xhigh|max)$/i;
@@ -104,7 +138,8 @@ export class AgyAcpAdapter {
       const args = buildAcpArgs(agent);
       const { cwd } = agent;
       const hubEnv = hubEnvironment(context, {});
-      const signature = JSON.stringify([args, agent.role, cwd, hubEnv]);
+      const extraMcpServers = loadAddDirMcpServers(agent);
+      const signature = JSON.stringify([args, agent.role, cwd, hubEnv, extraMcpServers]);
       let session = this.sessions.get(turn.key);
       if (session && (session.closing || session.signature !== signature || session.id !== (agent.session_id ?? null) ||
           (session.model != null && agent.model === null) || (session.effort != null && agent.effort === null))) {
@@ -122,10 +157,13 @@ export class AgyAcpAdapter {
         const { protocolVersion, agentCapabilities } = await this.#rpc(session, 'initialize', initializeParams);
         if (protocolVersion !== 1) throw new Error('Unsupported Agy ACP protocol version: ' + protocolVersion);
         if (turn.stopping) return this.#interrupted(turn);
-        const mcpServers = context ? [{
-          name: 'agent_hub', command: process.execPath, args: hubMcpArgs,
-          env: Object.entries(hubEnv).map(([name, value]) => ({ name, value })),
-        }] : [];
+        const mcpServers = [
+          ...(context ? [{
+            name: 'agent_hub', command: process.execPath, args: hubMcpArgs,
+            env: Object.entries(hubEnv).map(([name, value]) => ({ name, value })),
+          }] : []),
+          ...extraMcpServers,
+        ];
         const sessionId = agent.session_id;
         const params = { cwd, mcpServers, ...(sessionId && { sessionId }) };
         const capabilities = agentCapabilities?.sessionCapabilities;
