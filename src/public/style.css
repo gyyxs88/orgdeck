@@ -2874,6 +2874,32 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
 }
 
 /* GM Executive Decision Approval Board Cards */
+.decision-batch-bar {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 11px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+}
+.decision-batch-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.decision-batch-count {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: #bae6fd;
+}
 .decision-card {
   padding: 13px 14px;
   border-radius: 13px;
@@ -3823,6 +3849,12 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
 :root[data-theme="light"] .ssh-probe-status[data-tone="error"] { color: #be123c; }
 :root[data-theme="light"] .ssh-probe-status[data-tone="info"] { color: #0369a1; }
 :root[data-theme="light"] .act-card:hover { background: #fafcff; }
+:root[data-theme="light"] .decision-batch-bar {
+  background: rgba(240, 249, 255, 0.96);
+  border-color: rgba(2, 132, 199, 0.35);
+  box-shadow: 0 4px 14px rgba(2, 132, 199, 0.1);
+}
+:root[data-theme="light"] .decision-batch-count { color: #0369a1; }
 :root[data-theme="light"] .act-card.is-pending,
 :root[data-theme="light"] .interaction-card,
 :root[data-theme="light"] .decision-card {

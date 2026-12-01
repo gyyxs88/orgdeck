@@ -3011,6 +3011,60 @@ async function submitDecisionAction(id, { choice, choices, note }, buttons) {
   }
 }
 
+function getDecisionDraftPayload(item) {
+  const saved = draftDecisionChoices.get(item.id);
+  const choices = Array.isArray(saved) ? saved.filter(Boolean) : (saved ? [saved] : []);
+  const note = (draftDecisionNotes.get(item.id) ?? '').trim();
+  if (!choices.length && !note) return null;
+  return {
+    id: item.id,
+    choices: choices.length ? choices : undefined,
+    choice: choices.length ? choices.join('；') : '自定义指示',
+    note,
+  };
+}
+
+function updateDecisionBatchBar() {
+  const bar = $('decision-batch-bar');
+  if (!bar) return;
+  const pending = decisionItems.filter(item => item.status === 'pending');
+  const ready = pending.map(getDecisionDraftPayload).filter(Boolean);
+  const countEl = bar.querySelector('.decision-batch-count');
+  const submitBtn = bar.querySelector('.decision-batch-submit');
+  if (countEl) countEl.textContent = `已选 ${ready.length} / ${pending.length} 项`;
+  if (submitBtn) {
+    submitBtn.disabled = ready.length === 0;
+    submitBtn.textContent = ready.length > 0 ? `✓ 打包提交已选（${ready.length} 项）` : '先在下方点选或填写决定';
+  }
+}
+
+async function submitDecisionBatchAction(button) {
+  const pending = decisionItems.filter(item => item.status === 'pending');
+  const items = pending.map(getDecisionDraftPayload).filter(Boolean);
+  if (!items.length) return;
+  button.disabled = true;
+  try {
+    const res = await api('/decisions/decide-batch', 'POST', { items });
+    for (const entry of items) {
+      draftDecisionNotes.delete(entry.id);
+      draftDecisionChoices.delete(entry.id);
+    }
+    notifyGlobal(
+      res.merged
+        ? `已打包提交 ${res.count} 项拍板，已合并进总经理排队任务`
+        : (res.queued ? `已打包提交 ${res.count} 项拍板，已合并排入总经理队列` : `已打包提交 ${res.count} 项拍板，总经理正在一轮统筹处理`),
+      'info'
+    );
+    await Promise.all([loadAgents(), loadActivityPanel({ tab: 'approvals' })]);
+    if (activeChatId && $('chat-dialog').open && res.decisions?.some(d => d.agent_id === activeChatId)) {
+      loadHistory().catch(() => {});
+    }
+  } catch (err) {
+    notifyGlobal(err.message);
+    updateDecisionBatchBar();
+  }
+}
+
 async function cancelDecisionAction(id, buttons) {
   for (const b of buttons) b.disabled = true;
   try {
@@ -3093,13 +3147,14 @@ function buildDecisionCard(item) {
         else draftDecisionChoices.delete(item.id);
         for (const [entryBtn, entryLabel] of optBtns) entryBtn.classList.toggle('is-picked', pickedSet.has(entryLabel));
         syncConfirm();
+        updateDecisionBatchBar();
       };
       optBtns.push([btn, opt.label]);
       optWrap.append(btn);
     }
     card.append(optWrap);
     card.append(noteInput);
-    noteInput.addEventListener('input', syncConfirm);
+    noteInput.addEventListener('input', () => { syncConfirm(); updateDecisionBatchBar(); });
 
     const ignoreBtn = el('button', 'act-btn', '忽略');
     ignoreBtn.type = 'button';
@@ -3201,6 +3256,20 @@ function renderActivityDrawer() {
     const nodes = [];
     if (pendingDecisions.length > 0) {
       nodes.push(el('div', 'drawer-section-label', `待我拍板（${pendingDecisions.length}）`));
+      if (pendingDecisions.length >= 2) {
+        const bar = el('div', 'decision-batch-bar');
+        bar.id = 'decision-batch-bar';
+        const info = el('div', 'decision-batch-info');
+        info.append(
+          el('span', 'decision-batch-count', ''),
+          el('span', 'field-hint', '多选完后可一次打包发给总经理统筹处理')
+        );
+        const batchBtn = el('button', 'act-btn approve decision-batch-submit', '');
+        batchBtn.type = 'button';
+        batchBtn.onclick = () => submitDecisionBatchAction(batchBtn);
+        bar.append(info, batchBtn);
+        nodes.push(bar);
+      }
       for (const item of pendingDecisions) nodes.push(buildDecisionCard(item));
     }
 
@@ -3246,6 +3315,7 @@ function renderActivityDrawer() {
     }
 
     list.replaceChildren(...nodes);
+    updateDecisionBatchBar();
     list.scrollTop = scrollPos;
     restoreFocusState(list, focusState);
     return;

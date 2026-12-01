@@ -764,13 +764,14 @@ export class HubDatabase {
       if (!existing) return null;
       if (existing.prompt.includes(`事项 ID：${decisionId}`)) return { merged: existing, duplicate: true };
       const count = (existing.prompt.match(/事项 ID：/g) ?? []).length;
-      if (count >= maxBatch) return null;
+      const addedCount = (decisionBlock.match(/事项 ID：/g) ?? []).length || 1;
+      if (count + addedCount > maxBatch) return null;
       const footer = '\n\n请按上述';
       const firstNl = existing.prompt.indexOf('\n');
       const footerIdx = existing.prompt.lastIndexOf(footer);
       const body = existing.prompt.slice(firstNl >= 0 ? firstNl + 1 : 0, footerIdx >= 0 ? footerIdx : undefined).trim();
       const mergedPrompt =
-        `【审批看板拍板结果（已自动合并 ${count + 1} 条拍板）】\n${body}\n\n---\n${decisionBlock}\n\n` +
+        `【审批看板拍板结果（已自动合并 ${count + addedCount} 条拍板）】\n${body}\n\n---\n${decisionBlock}\n\n` +
         '请按上述全部老板拍板结果统筹推进或安排相关团队执行。';
       const merged = this.sqlite.prepare(`
         UPDATE runs SET prompt = ? WHERE id = ? AND status = 'queued' RETURNING *

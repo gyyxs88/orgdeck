@@ -224,3 +224,70 @@ test('approving multiple decisions rapidly coalesces queued decisions into one c
   hub.finish(gm.id, { text: '已统筹处理两项拍板' });
   await until(() => hub.db.getAgent(gm.id).status === 'idle');
 });
+
+test('POST /api/decisions/decide-batch atomically decides multiple items and dispatches ONE combined GM turn', async t => {
+  const hub = await testHub(t);
+  const [gm] = hub.db.listAgents();
+
+  const d1 = hub.db.createDecision({
+    agent_id: gm.id, title: '事项 A：定价策略', summary: '定档', options: [{ label: '99 元/月' }, { label: '199 元/月' }],
+  });
+  const d2 = hub.db.createDecision({
+    agent_id: gm.id, title: '事项 B：灰度范围', summary: '多选', options: [{ label: '内部群' }, { label: '老客户' }], multi_select: true,
+  });
+  const d3 = hub.db.createDecision({
+    agent_id: gm.id, title: '事项 C：发布窗口', summary: '选时间', options: [{ label: '周三晚' }, { label: '周五晚' }],
+  });
+
+  // Invalid batch (duplicate id) fails atomically without mutating any item.
+  const badRes = await fetch(hub.url + '/api/decisions/decide-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: [{ id: d1.id, choice: '99 元/月' }, { id: d1.id, choice: '199 元/月' }] }),
+  });
+  assert.equal(badRes.status, 400);
+  assert.equal(hub.db.getDecision(d1.id).status, 'pending');
+
+  // Batch submit all 3 items at once -> ONE single run dispatched to GM containing all 3!
+  const res = await fetch(hub.url + '/api/decisions/decide-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      items: [
+        { id: d1.id, choice: '199 元/月', note: '先按季度收款' },
+        { id: d2.id, choices: ['内部群', '老客户'] },
+        { id: d3.id, note: '改到下周一上午' },
+      ],
+    }),
+  });
+  assert.equal(res.status, 200);
+  const payload = await res.json();
+  assert.equal(payload.count, 3);
+  assert.equal(payload.runs.length, 1);
+  assert.equal(payload.queued, false);
+  for (const d of payload.decisions) {
+    assert.equal(d.status, 'decided');
+    assert.equal(d.decided_run_id, payload.runs[0].id);
+  }
+  assert.equal(payload.decisions[1].decision_choice, '内部群；老客户');
+  assert.equal(payload.decisions[2].decision_choice, '自定义指示');
+  assert.equal(payload.decisions[2].decision_note, '改到下周一上午');
+
+  const gmTurn = await until(() => hub.turns.get(gm.id));
+  assert.match(gmTurn.prompt, /批量打包 3 条拍板/);
+  assert.match(gmTurn.prompt, /事项 A：定价策略/);
+  assert.match(gmTurn.prompt, /199 元\/月/);
+  assert.match(gmTurn.prompt, /内部群；老客户/);
+  assert.match(gmTurn.prompt, /改到下周一上午/);
+
+  // Re-submitting already decided batch returns 409 CONFLICT.
+  const dupRes = await fetch(hub.url + '/api/decisions/decide-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items: [{ id: d1.id, choice: '99 元/月' }] }),
+  });
+  assert.equal(dupRes.status, 409);
+
+  hub.finish(gm.id, { text: '已统一按 3 项打包拍板安排执行' });
+  await until(() => hub.db.getAgent(gm.id).status === 'idle');
+});

@@ -263,10 +263,7 @@ export function createHubServer({
   const approvalRouter = new ApprovalRouter(db, scheduler, {
     escalationTimeoutMs: settings.approval_escalation_minutes * 60 * 1000,
   });
-  function decideDecisionItem(id, { choice, choices, note } = {}) {
-    const existing = db.getDecision(id);
-    if (!existing) throw new HubError(404, 'NOT_FOUND', '审批事项不存在');
-    if (existing.status !== 'pending') throw new HubError(409, 'CONFLICT', '该审批事项已处理');
+  function parseDecisionInput({ choice, choices, note } = {}) {
     if (choice !== undefined && typeof choice !== 'string') invalid('choice');
     if (choices !== undefined && (!Array.isArray(choices) || !choices.every(c => typeof c === 'string'))) {
       invalid('choices');
@@ -278,23 +275,35 @@ export function createHubServer({
       : (choice?.trim() ? [choice.trim()] : []);
     const finalChoice = pickedList.length ? pickedList.join('；') : (cleanNote ? '自定义指示' : '');
     if (!finalChoice) invalid('choice');
+    return { finalChoice, cleanNote };
+  }
+
+  function formatDecisionBlock(decision, choice, note) {
+    const lines = [
+      `事项：${decision.title}`,
+      `事项 ID：${decision.id}`,
+      `老板决定：${choice}`,
+    ];
+    if (note) lines.push(`补充指示：${note}`);
+    return lines.join('\n');
+  }
+
+  function decideDecisionItem(id, input = {}) {
+    const existing = db.getDecision(id);
+    if (!existing) throw new HubError(404, 'NOT_FOUND', '审批事项不存在');
+    if (existing.status !== 'pending') throw new HubError(409, 'CONFLICT', '该审批事项已处理');
+    const { finalChoice, cleanNote } = parseDecisionInput(input);
     const decided = db.decideDecision(id, { choice: finalChoice, note: cleanNote });
     if (!decided) throw new HubError(409, 'CONFLICT', '该审批事项已处理');
     let dispatched = null;
     let merged = false;
     const target = db.getAgent(decided.agent_id);
     if (target && !target.archived) {
-      const blockLines = [
-        `事项：${decided.title}`,
-        `事项 ID：${decided.id}`,
-        `老板决定：${finalChoice}`,
-      ];
-      if (cleanNote) blockLines.push(`补充指示：${cleanNote}`);
-      const decisionBlock = blockLines.join('\n');
+      const decisionBlock = formatDecisionBlock(decided, finalChoice, cleanNote);
       const coalesced = db.mergeQueuedDecision(target.id, { decisionBlock, decisionId: decided.id });
       if (coalesced?.merged) {
         merged = true;
-        dispatched = { run: coalesced.merged, queued: true };
+        dispatched = { run: coalesced.merged };
       } else {
         dispatched = scheduler.sendTask(
           target.id,
@@ -310,6 +319,79 @@ export function createHubServer({
       type: 'decision_updated', payload: { decision: finalDecision, action: 'decided', runId: dispatched?.run?.id ?? null, merged },
     });
     return { decision: finalDecision, run: dispatched?.run ?? null, queued: dispatched?.run?.status === 'queued', merged };
+  }
+
+  function decideDecisionBatch(rawItems) {
+    if (!Array.isArray(rawItems) || !rawItems.length || rawItems.length > 50) invalid('items');
+    const seen = new Set();
+    const validated = rawItems.map(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) invalid('items');
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      if (!id || seen.has(id)) invalid('items');
+      seen.add(id);
+      const existing = db.getDecision(id);
+      if (!existing) throw new HubError(404, 'NOT_FOUND', `审批事项不存在：${id}`);
+      if (existing.status !== 'pending') throw new HubError(409, 'CONFLICT', `审批事项已处理：${existing.title}`);
+      const { finalChoice, cleanNote } = parseDecisionInput(item);
+      return { existing, finalChoice, cleanNote };
+    });
+
+    const decidedList = db.transaction(() => validated.map(({ existing, finalChoice, cleanNote }) => {
+      const decided = db.decideDecision(existing.id, { choice: finalChoice, note: cleanNote });
+      if (!decided) throw new HubError(409, 'CONFLICT', `审批事项已处理：${existing.title}`);
+      return { decided, finalChoice, cleanNote };
+    }));
+
+    const byAgent = new Map();
+    for (const entry of decidedList) {
+      const group = byAgent.get(entry.decided.agent_id) ?? [];
+      group.push(entry);
+      byAgent.set(entry.decided.agent_id, group);
+    }
+
+    const runs = [];
+    let anyQueued = false;
+    let anyMerged = false;
+    for (const [agentId, entries] of byAgent) {
+      const target = db.getAgent(agentId);
+      if (!target || target.archived) continue;
+      const blocks = entries.map(({ decided, finalChoice, cleanNote }) => formatDecisionBlock(decided, finalChoice, cleanNote));
+      const combinedBlock = blocks.join('\n\n---\n');
+      let dispatched = null;
+      const coalesced = db.mergeQueuedDecision(target.id, {
+        decisionBlock: combinedBlock,
+        decisionId: entries[0].decided.id,
+      });
+      if (coalesced?.merged) {
+        anyMerged = true;
+        anyQueued = true;
+        dispatched = { run: coalesced.merged };
+      } else {
+        const header = entries.length > 1
+          ? `【审批看板拍板结果（批量打包 ${entries.length} 条拍板）】`
+          : '【审批看板拍板结果】';
+        const footer = entries.length > 1
+          ? '请按上述全部老板拍板结果统筹推进或安排相关团队执行。'
+          : '请按上述老板拍板结果继续推进或安排相关团队执行。';
+        dispatched = scheduler.sendTask(
+          target.id,
+          `${header}\n${combinedBlock}\n\n${footer}`,
+          { queue: true, source: 'user', sessionMode: 'continue', idempotencyKey: 'decision:' + entries[0].decided.id },
+        );
+        if (dispatched.run.status === 'queued') anyQueued = true;
+      }
+      runs.push(dispatched.run);
+      for (const { decided } of entries) db.attachDecisionRun(decided.id, dispatched.run.id);
+    }
+
+    const finalDecisions = decidedList.map(({ decided }) => db.getDecision(decided.id));
+    for (const finalDecision of finalDecisions) {
+      scheduler.publishEvent({
+        id: 0, run_id: finalDecision.decided_run_id ?? null, agent_id: finalDecision.agent_id, seq: 0,
+        type: 'decision_updated', payload: { decision: finalDecision, action: 'decided', runId: finalDecision.decided_run_id ?? null, batch: true },
+      });
+    }
+    return { count: finalDecisions.length, decisions: finalDecisions, runs, queued: anyQueued, merged: anyMerged };
   }
 
   function cancelDecisionItem(id, { reason } = {}) {
@@ -1109,6 +1191,11 @@ export function createHubServer({
     const respondId = pathname.match(/^\/api\/interactions\/([^/]+)\/respond$/)?.[1];
     if (method === 'POST' && respondId) {
       return reply(res, 200, scheduler.respondInteraction(respondId, await readBody(req)));
+    }
+
+    if (method === 'POST' && pathname === '/api/decisions/decide-batch') {
+      const body = await readBody(req);
+      return reply(res, 200, decideDecisionBatch(body?.items));
     }
 
     const decisionAction = pathname.match(/^\/api\/decisions\/([^/]+)\/(decide|cancel)$/);
