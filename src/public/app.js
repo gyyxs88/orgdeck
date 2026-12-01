@@ -2996,7 +2996,10 @@ async function submitDecisionAction(id, { choice, choices, note }, buttons) {
     const res = await api('/decisions/' + id + '/decide', 'POST', { choice, choices, note });
     draftDecisionNotes.delete(id);
     draftDecisionChoices.delete(id);
-    notifyGlobal(res.queued ? '已拍板，指令已排入总经理队列' : '已拍板，总经理正在按决定执行', 'info');
+    notifyGlobal(
+      res.merged ? '已拍板，已自动合并进总经理排队任务' : (res.queued ? '已拍板，指令已排入总经理队列' : '已拍板，总经理正在按决定执行'),
+      'info'
+    );
     await Promise.all([loadAgents(), loadActivityPanel({ tab: 'approvals' })]);
     if (activeChatId && $('chat-dialog').open && res.decision?.agent_id === activeChatId) {
       loadHistory().catch(() => {});

@@ -754,6 +754,31 @@ export class HubDatabase {
     return this.getDecision(id);
   }
 
+  mergeQueuedDecision(agentId, { decisionBlock, decisionId, maxBatch = 10 }) {
+    return this.transaction(() => {
+      const existing = this.sqlite.prepare(`
+        SELECT * FROM runs
+        WHERE agent_id = ? AND status = 'queued' AND source = 'user' AND idempotency_key LIKE 'decision:%'
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+      `).get(agentId);
+      if (!existing) return null;
+      if (existing.prompt.includes(`事项 ID：${decisionId}`)) return { merged: existing, duplicate: true };
+      const count = (existing.prompt.match(/事项 ID：/g) ?? []).length;
+      if (count >= maxBatch) return null;
+      const footer = '\n\n请按上述';
+      const firstNl = existing.prompt.indexOf('\n');
+      const footerIdx = existing.prompt.lastIndexOf(footer);
+      const body = existing.prompt.slice(firstNl >= 0 ? firstNl + 1 : 0, footerIdx >= 0 ? footerIdx : undefined).trim();
+      const mergedPrompt =
+        `【审批看板拍板结果（已自动合并 ${count + 1} 条拍板）】\n${body}\n\n---\n${decisionBlock}\n\n` +
+        '请按上述全部老板拍板结果统筹推进或安排相关团队执行。';
+      const merged = this.sqlite.prepare(`
+        UPDATE runs SET prompt = ? WHERE id = ? AND status = 'queued' RETURNING *
+      `).get(mergedPrompt, existing.id);
+      return merged ? { merged, duplicate: false } : null;
+    });
+  }
+
   cancelDecision(id, { note = null } = {}) {
     const timestamp = now();
     const updated = this.sqlite.prepare(`

@@ -31,15 +31,17 @@ function buildCard({ title, template = 'blue', markdown, buttons = [], note = ''
   const elements = [];
   if (markdown) elements.push({ tag: 'markdown', content: markdown });
   if (buttons.length) {
-    elements.push({
-      tag: 'action',
-      actions: buttons.map(btn => ({
-        tag: 'button',
-        text: { tag: 'plain_text', content: btn.label },
-        type: btn.type ?? 'default',
-        value: btn.value,
-      })),
-    });
+    for (let i = 0; i < buttons.length; i += 4) {
+      elements.push({
+        tag: 'action',
+        actions: buttons.slice(i, i + 4).map(btn => ({
+          tag: 'button',
+          text: { tag: 'plain_text', content: btn.label },
+          type: btn.type ?? 'default',
+          value: btn.value,
+        })),
+      });
+    }
   }
   if (note) {
     elements.push({
@@ -94,6 +96,7 @@ export class FeishuBridge {
   #db;
   #scheduler;
   #coordinator;
+  #decisions;
   #uploadDir;
   #fetch;
   #wsFactory;
@@ -107,12 +110,13 @@ export class FeishuBridge {
   #targetAgentId = null;
   #pairingCode = randomBytes(3).toString('hex').toUpperCase();
 
-  constructor({ dataDir, uploadDir, db, scheduler, coordinator, fetchImpl = fetch, wsFactory }) {
+  constructor({ dataDir, uploadDir, db, scheduler, coordinator, decisions = null, fetchImpl = fetch, wsFactory }) {
     this.#configPath = join(dataDir, 'feishu.json');
     this.#uploadDir = uploadDir;
     this.#db = db;
     this.#scheduler = scheduler;
     this.#coordinator = coordinator;
+    this.#decisions = decisions;
     this.#fetch = fetchImpl;
     this.#wsFactory = wsFactory;
     this.#config = this.#loadConfig();
@@ -610,7 +614,60 @@ export class FeishuBridge {
         const entry = this.#scheduler.getPendingInteraction(payload.id);
         if (entry) await this.#pushInteractionCard(entry.info);
       }
+    } else if (event.type === 'decision_created' && payload.decision) {
+      await this.#pushDecisionCard(payload.decision);
     }
+  }
+
+  async #pushDecisionCard(decision) {
+    const isHigh = decision.urgency === 'high';
+    const options = Array.isArray(decision.options) ? decision.options : [];
+    const lines = [
+      `**请示角色**：${decision.agent_name || '总经理'}`,
+      `**背景与影响**：\n${truncate(decision.summary || '（无摘要）', 1200)}`,
+    ];
+    if (decision.recommendation) {
+      lines.push('', `**推荐理由**：${truncate(decision.recommendation, 500)}`);
+    }
+    if (options.length) {
+      lines.push('', `**可选方案**${decision.multi_select ? '（支持多选）' : ''}：`);
+      options.forEach((opt, idx) => {
+        const rec = opt.recommended ? ' **[推荐]**' : '';
+        const desc = opt.description ? ` — ${opt.description}` : '';
+        lines.push(`${idx + 1}. **${opt.label}**${rec}${desc}`);
+      });
+    }
+
+    const buttons = [];
+    if (decision.multi_select) {
+      lines.push('', '> 本事项支持多选或需补充详细指示，请回 OrgDeck 侧边抽屉「待审批」看板勾选拍板。');
+      buttons.push({
+        label: '忽略关闭',
+        type: 'default',
+        value: { orgdeckAction: 'cancel_decision', id: decision.id },
+      });
+    } else {
+      for (const opt of options) {
+        buttons.push({
+          label: truncate((opt.recommended ? '★ ' : '') + opt.label, 28),
+          type: opt.recommended ? 'primary' : 'default',
+          value: { orgdeckAction: 'decide_decision', id: decision.id, choice: opt.label },
+        });
+      }
+      buttons.push({
+        label: '忽略',
+        type: 'default',
+        value: { orgdeckAction: 'cancel_decision', id: decision.id },
+      });
+    }
+
+    await this.#api.sendCard(this.#config.allowedOpenId, buildCard({
+      title: `${isHigh ? '🚨 紧急拍板' : '🔔 待你拍板'} · ${truncate(decision.title, 44)}`,
+      template: isHigh ? 'red' : 'orange',
+      markdown: lines.join('\n'),
+      buttons,
+      note: '点击按钮立即生效（连续拍板多条时会自动合并进队列）· 如需自定义指示请回 OrgDeck 看板',
+    }));
   }
 
   async #pushDispatchApprovalCard({ runId, agentName, promptSummary, trail = [] }) {
@@ -713,6 +770,17 @@ export class FeishuBridge {
         this.#scheduler.respondInteraction(id, response);
         const declined = response?.decision === 'decline' || response?.action === 'decline' || response?.accept === false;
         summary = declined ? '已拒绝请求' : '已放行继续执行';
+      } else if (orgdeckAction === 'decide_decision') {
+        if (!this.#decisions?.decide) throw new Error('当前实例未启用拍板服务');
+        const choice = typeof value.choice === 'string' ? value.choice.trim() : '';
+        if (!choice) throw new Error('缺少拍板选项');
+        const res = this.#decisions.decide(id, { choice, note: '老板通过飞书卡片拍板' });
+        const queueSuffix = res.merged ? '（已自动合并进排队任务）' : (res.queued ? '（已排入总经理队列）' : '');
+        summary = `已拍板：${choice}${queueSuffix}`;
+      } else if (orgdeckAction === 'cancel_decision') {
+        if (!this.#decisions?.cancel) throw new Error('当前实例未启用拍板服务');
+        this.#decisions.cancel(id, { reason: '老板通过飞书卡片忽略关闭' });
+        summary = '已忽略关闭该拍板事项';
       } else {
         return { toast: { type: 'error', content: '不支持的操作类型' } };
       }

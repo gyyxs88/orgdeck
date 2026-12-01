@@ -169,3 +169,58 @@ test('GM decision approval board supports MCP request/list/cancel, manager 403 i
   assert.ok(sseEvents.some(e => e.type === 'decision_created' && e.payload.decision.id === d1.id));
   assert.ok(sseEvents.some(e => e.type === 'decision_updated' && e.payload.decision.id === d1.id && e.payload.action === 'decided'));
 });
+
+test('approving multiple decisions rapidly coalesces queued decisions into one combined GM turn', async t => {
+  const hub = await testHub(t);
+  const [gm] = hub.db.listAgents();
+
+  const d1 = hub.db.createDecision({
+    agent_id: gm.id, title: '事项一：数据库迁移窗口', summary: '选时间窗口', options: [{ label: '今晚 23:00', recommended: true }, { label: '明早 06:00' }],
+  });
+  const d2 = hub.db.createDecision({
+    agent_id: gm.id, title: '事项二：广告预算调整', summary: '预算方向', options: [{ label: '维持当前' }, { label: '加投 20%' }],
+  });
+  const d3 = hub.db.createDecision({
+    agent_id: gm.id, title: '事项三：邮件对外发送', summary: '确认文案', options: [{ label: '立即发送' }, { label: '先改第二段' }],
+  });
+
+  // 1st click starts GM immediately.
+  const r1 = await (await fetch(hub.url + `/api/decisions/${d1.id}/decide`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ choice: '今晚 23:00' }),
+  })).json();
+  assert.equal(r1.queued, false);
+  assert.equal(r1.merged, false);
+  await until(() => hub.turns.has(gm.id));
+
+  // 2nd click enters GM's queue.
+  const r2 = await (await fetch(hub.url + `/api/decisions/${d2.id}/decide`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ choice: '加投 20%' }),
+  })).json();
+  assert.equal(r2.queued, true);
+  assert.equal(r2.merged, false);
+
+  // 3rd click while GM is still busy automatically coalesces into the queued run from #2!
+  const r3 = await (await fetch(hub.url + `/api/decisions/${d3.id}/decide`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ choice: '立即发送', note: '抄送财务' }),
+  })).json();
+  assert.equal(r3.queued, true);
+  assert.equal(r3.merged, true);
+  assert.equal(r3.run.id, r2.run.id);
+  assert.equal(r3.decision.decided_run_id, r2.run.id);
+
+  // Finish turn 1 -> GM receives ONE combined turn containing BOTH decision #2 and decision #3!
+  hub.finish(gm.id, { text: '已安排今晚 23:00 迁移' });
+  const combinedTurn = await until(() => {
+    const active = hub.turns.get(gm.id);
+    return active && active.prompt.includes('事项二：广告预算调整') ? active : null;
+  });
+  assert.match(combinedTurn.prompt, /已自动合并 2 条拍板/);
+  assert.match(combinedTurn.prompt, /事项二：广告预算调整/);
+  assert.match(combinedTurn.prompt, /加投 20%/);
+  assert.match(combinedTurn.prompt, /事项三：邮件对外发送/);
+  assert.match(combinedTurn.prompt, /立即发送/);
+  assert.match(combinedTurn.prompt, /抄送财务/);
+
+  hub.finish(gm.id, { text: '已统筹处理两项拍板' });
+  await until(() => hub.db.getAgent(gm.id).status === 'idle');
+});

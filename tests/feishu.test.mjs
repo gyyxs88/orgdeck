@@ -135,6 +135,7 @@ async function setupFeishuHub(t) {
     db: hub.db,
     scheduler: hub.scheduler,
     coordinator: hub.coordinator,
+    decisions: hub.decisions,
     fetchImpl: env.fetchImpl,
     wsFactory: env.wsFactory,
   });
@@ -436,6 +437,56 @@ test('FeishuBridge pushes human approval card and processes card.action.trigger'
 
   finish(guarded.id, { text: '生产发布完成' });
   finish(gm.id, { text: '全部流程结束' });
+  await until(() => hub.db.getAgent(gm.id).status === 'idle');
+
+  // GM submits an executive decision -> Feishu pushes card with GM's custom options and allows one-click decision
+  const decision = hub.db.createDecision({
+    agent_id: gm.id,
+    title: '选择 212 扩容方案',
+    summary: '磁盘剩余不足 12%，请选方案。',
+    recommendation: '方案 A 零停机',
+    options: [
+      { label: '方案 A：迁冷数据', description: '无停机', recommended: true },
+      { label: '方案 B：买新 SSD' },
+    ],
+    urgency: 'high',
+  });
+  hub.scheduler.publishEvent({
+    id: 0, run_id: null, agent_id: gm.id, seq: 0,
+    type: 'decision_created', payload: { decision },
+  });
+
+  const pushedDecision = await until(() => env.sentMessages().find(m => m.body.content.includes('选择 212 扩容方案')));
+  const pushedCard = JSON.parse(pushedDecision.body.content);
+  assert.equal(pushedCard.header.template, 'red');
+  const actionButtons = pushedCard.elements.filter(e => e.tag === 'action').flatMap(e => e.actions);
+  assert.equal(actionButtons.length, 3); // 2 options + 忽略
+  assert.equal(actionButtons[0].type, 'primary');
+  assert.equal(actionButtons[0].value.orgdeckAction, 'decide_decision');
+  assert.equal(actionButtons[0].value.choice, '方案 A：迁冷数据');
+
+  // Boss clicks "方案 A：迁冷数据" directly on Feishu card
+  ws.deliverFrame({
+    seqId: 101n, logId: 101n, service: 42, method: 1,
+    headers: [{ key: 'type', value: 'card' }, { key: 'message_id', value: 'card_3' }],
+    payload: Buffer.from(JSON.stringify({
+      schema: '2.0',
+      header: { event_type: 'card.action.trigger' },
+      event: {
+        operator: { open_id: 'ou_boss_approve' },
+        action: { value: { orgdeckAction: 'decide_decision', id: decision.id, choice: '方案 A：迁冷数据' } },
+      },
+    })),
+  });
+
+  const decisionAck = await until(() => ws.sent.map(decodeFrame).find(f => f.method === 1 && f.seqId === 101n));
+  const decisionResp = JSON.parse(Buffer.from(JSON.parse(decisionAck.payload.toString('utf8')).data, 'base64').toString('utf8'));
+  assert.equal(decisionResp.toast.type, 'success');
+  assert.match(decisionResp.toast.content, /已拍板：方案 A：迁冷数据/);
+  assert.equal(hub.db.getDecision(decision.id).status, 'decided');
+  await until(() => turns.has(gm.id));
+  assert.match(turns.get(gm.id).prompt, /方案 A：迁冷数据/);
+  finish(gm.id, { text: '已按飞书拍板开始迁冷数据' });
 });
 
 test('REST /api/feishu validates input, masks secret, and preserves secret on partial update', async t => {

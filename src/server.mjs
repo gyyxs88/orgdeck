@@ -263,7 +263,71 @@ export function createHubServer({
   const approvalRouter = new ApprovalRouter(db, scheduler, {
     escalationTimeoutMs: settings.approval_escalation_minutes * 60 * 1000,
   });
-  const feishu = feishuBridge ?? new FeishuBridge({ dataDir, uploadDir, db, scheduler, coordinator });
+  function decideDecisionItem(id, { choice, choices, note } = {}) {
+    const existing = db.getDecision(id);
+    if (!existing) throw new HubError(404, 'NOT_FOUND', '审批事项不存在');
+    if (existing.status !== 'pending') throw new HubError(409, 'CONFLICT', '该审批事项已处理');
+    if (choice !== undefined && typeof choice !== 'string') invalid('choice');
+    if (choices !== undefined && (!Array.isArray(choices) || !choices.every(c => typeof c === 'string'))) {
+      invalid('choices');
+    }
+    if (note !== undefined && typeof note !== 'string') invalid('note');
+    const cleanNote = note?.trim() || null;
+    const pickedList = Array.isArray(choices)
+      ? choices.map(c => c.trim()).filter(Boolean)
+      : (choice?.trim() ? [choice.trim()] : []);
+    const finalChoice = pickedList.length ? pickedList.join('；') : (cleanNote ? '自定义指示' : '');
+    if (!finalChoice) invalid('choice');
+    const decided = db.decideDecision(id, { choice: finalChoice, note: cleanNote });
+    if (!decided) throw new HubError(409, 'CONFLICT', '该审批事项已处理');
+    let dispatched = null;
+    let merged = false;
+    const target = db.getAgent(decided.agent_id);
+    if (target && !target.archived) {
+      const blockLines = [
+        `事项：${decided.title}`,
+        `事项 ID：${decided.id}`,
+        `老板决定：${finalChoice}`,
+      ];
+      if (cleanNote) blockLines.push(`补充指示：${cleanNote}`);
+      const decisionBlock = blockLines.join('\n');
+      const coalesced = db.mergeQueuedDecision(target.id, { decisionBlock, decisionId: decided.id });
+      if (coalesced?.merged) {
+        merged = true;
+        dispatched = { run: coalesced.merged, queued: true };
+      } else {
+        dispatched = scheduler.sendTask(
+          target.id,
+          `【审批看板拍板结果】\n${decisionBlock}\n\n请按上述老板拍板结果继续推进或安排相关团队执行。`,
+          { queue: true, source: 'user', sessionMode: 'continue', idempotencyKey: 'decision:' + decided.id },
+        );
+      }
+      db.attachDecisionRun(decided.id, dispatched.run.id);
+    }
+    const finalDecision = db.getDecision(decided.id);
+    scheduler.publishEvent({
+      id: 0, run_id: dispatched?.run?.id ?? null, agent_id: finalDecision.agent_id, seq: 0,
+      type: 'decision_updated', payload: { decision: finalDecision, action: 'decided', runId: dispatched?.run?.id ?? null, merged },
+    });
+    return { decision: finalDecision, run: dispatched?.run ?? null, queued: dispatched?.run?.status === 'queued', merged };
+  }
+
+  function cancelDecisionItem(id, { reason } = {}) {
+    const existing = db.getDecision(id);
+    if (!existing) throw new HubError(404, 'NOT_FOUND', '审批事项不存在');
+    if (existing.status !== 'pending') throw new HubError(409, 'CONFLICT', '该审批事项已处理');
+    if (reason !== undefined && typeof reason !== 'string') invalid('reason');
+    const cancelled = db.cancelDecision(id, { note: reason?.trim() || null });
+    if (!cancelled) throw new HubError(409, 'CONFLICT', '该审批事项已处理');
+    scheduler.publishEvent({
+      id: 0, run_id: null, agent_id: cancelled.agent_id, seq: 0,
+      type: 'decision_updated', payload: { decision: cancelled, action: 'cancelled' },
+    });
+    return { decision: cancelled };
+  }
+
+  const decisionService = { decide: decideDecisionItem, cancel: cancelDecisionItem };
+  const feishu = feishuBridge ?? new FeishuBridge({ dataDir, uploadDir, db, scheduler, coordinator, decisions: decisionService });
   const remote = remoteAccess ?? new RemoteAccessManager({ dataDir, feishuBridge: feishu });
   if (!getAdapter || savedSettings.idle_session_minutes !== undefined) {
     scheduler.setIdleTimeoutMs(settings.idle_session_minutes * 60 * 1000);
@@ -1051,54 +1115,7 @@ export function createHubServer({
     if (method === 'POST' && decisionAction) {
       const [, id, action] = decisionAction;
       const body = await readBody(req, { allowEmpty: true });
-      const existing = db.getDecision(id);
-      if (!existing) throw new HubError(404, 'NOT_FOUND', '审批事项不存在');
-      if (existing.status !== 'pending') throw new HubError(409, 'CONFLICT', '该审批事项已处理');
-      if (action === 'cancel') {
-        if (body.reason !== undefined && typeof body.reason !== 'string') invalid('reason');
-        const cancelled = db.cancelDecision(id, { note: body.reason?.trim() || null });
-        if (!cancelled) throw new HubError(409, 'CONFLICT', '该审批事项已处理');
-        scheduler.publishEvent({
-          id: 0, run_id: null, agent_id: cancelled.agent_id, seq: 0,
-          type: 'decision_updated', payload: { decision: cancelled, action: 'cancelled' },
-        });
-        return reply(res, 200, { decision: cancelled });
-      }
-      if (body.choice !== undefined && typeof body.choice !== 'string') invalid('choice');
-      if (body.choices !== undefined && (!Array.isArray(body.choices) || !body.choices.every(c => typeof c === 'string'))) {
-        invalid('choices');
-      }
-      if (body.note !== undefined && typeof body.note !== 'string') invalid('note');
-      const note = body.note?.trim() || null;
-      const pickedList = Array.isArray(body.choices)
-        ? body.choices.map(c => c.trim()).filter(Boolean)
-        : (body.choice?.trim() ? [body.choice.trim()] : []);
-      const choice = pickedList.length ? pickedList.join('；') : (note ? '自定义指示' : '');
-      if (!choice) invalid('choice');
-      const decided = db.decideDecision(id, { choice, note });
-      if (!decided) throw new HubError(409, 'CONFLICT', '该审批事项已处理');
-      let dispatched = null;
-      const target = db.getAgent(decided.agent_id);
-      if (target && !target.archived) {
-        const lines = [
-          '【审批看板拍板结果】',
-          `事项：${decided.title}`,
-          `事项 ID：${decided.id}`,
-          `老板决定：${choice}`,
-        ];
-        if (note) lines.push(`补充指示：${note}`);
-        lines.push('', '请按上述老板拍板结果继续推进或安排相关团队执行。');
-        dispatched = scheduler.sendTask(target.id, lines.join('\n'), {
-          queue: true, source: 'user', sessionMode: 'continue',
-        });
-        db.attachDecisionRun(decided.id, dispatched.run.id);
-      }
-      const finalDecision = db.getDecision(decided.id);
-      scheduler.publishEvent({
-        id: 0, run_id: dispatched?.run?.id ?? null, agent_id: finalDecision.agent_id, seq: 0,
-        type: 'decision_updated', payload: { decision: finalDecision, action: 'decided', runId: dispatched?.run?.id ?? null },
-      });
-      return reply(res, 200, { decision: finalDecision, run: dispatched?.run ?? null, queued: dispatched?.queued ?? false });
+      return reply(res, 200, action === 'cancel' ? cancelDecisionItem(id, body) : decideDecisionItem(id, body));
     }
 
     const match = pathname.match(/^\/api\/agents\/([^/]+)(?:\/(runs|send|stop|steer|handoff|compact))?$/);
@@ -1223,7 +1240,7 @@ export function createHubServer({
     }
   }
 
-  return { server, scheduler, coordinator, approvalRouter, cron, db, keyProxy, feishuBridge: feishu, remoteAccess: remote, close };
+  return { server, scheduler, coordinator, approvalRouter, decisions: decisionService, cron, db, keyProxy, feishuBridge: feishu, remoteAccess: remote, close };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
