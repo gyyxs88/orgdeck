@@ -2873,6 +2873,199 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
   padding: 0 10px 10px;
 }
 
+/* GM Executive Decision Approval Board Cards */
+.decision-card {
+  padding: 13px 14px;
+  border-radius: 13px;
+  background: linear-gradient(155deg, rgba(245, 158, 11, 0.13), rgba(16, 20, 34, 0.88));
+  border: 1px solid rgba(251, 191, 36, 0.48);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.decision-card.is-high {
+  background: linear-gradient(155deg, rgba(244, 63, 94, 0.16), rgba(16, 20, 34, 0.9));
+  border-color: rgba(251, 113, 133, 0.62);
+}
+.decision-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.decision-tags,
+.decision-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.decision-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: rgba(245, 158, 11, 0.24);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fef3c7;
+}
+.decision-urgency-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(244, 63, 94, 0.24);
+  border: 1px solid rgba(251, 113, 133, 0.55);
+  color: #fecdd3;
+}
+.decision-time {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.decision-chat-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.decision-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+.decision-summary {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.decision-rec {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(34, 197, 94, 0.1);
+  border: 1px solid rgba(74, 222, 128, 0.28);
+}
+.decision-rec-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #86efac;
+  letter-spacing: 0.02em;
+}
+.decision-rec-text {
+  font-size: 12px;
+  color: var(--text-primary);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+.decision-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.decision-opt-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.decision-opt-btn:hover {
+  border-color: rgba(251, 191, 36, 0.55);
+  background: rgba(251, 191, 36, 0.08);
+}
+.decision-opt-btn.is-picked {
+  border-color: rgba(56, 189, 248, 0.78);
+  background: rgba(56, 189, 248, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.3);
+}
+.decision-opt-label {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.decision-opt-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+.decision-history-fold {
+  margin-top: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.025);
+  overflow: hidden;
+}
+.decision-history-fold > summary {
+  padding: 9px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.decision-history-fold > summary::-webkit-details-marker { display: none; }
+.decision-history-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px 10px;
+}
+.decision-history-row {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.18);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.decision-history-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.decision-history-status {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+}
+.decision-history-status.is-decided {
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+}
+.decision-history-status.is-cancelled {
+  background: rgba(148, 163, 184, 0.18);
+  color: #cbd5e1;
+}
+.decision-history-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  flex: 1;
+  min-width: 120px;
+}
+.decision-history-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
 /* ---------------- Phase 12: Context Health, Handoff & Ephemeral Modes ---------------- */
 .session-health {
   font-family: var(--font-mono);
@@ -3606,11 +3799,37 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
 :root[data-theme="light"] .ssh-probe-status[data-tone="info"] { color: #0369a1; }
 :root[data-theme="light"] .act-card:hover { background: #fafcff; }
 :root[data-theme="light"] .act-card.is-pending,
-:root[data-theme="light"] .interaction-card {
+:root[data-theme="light"] .interaction-card,
+:root[data-theme="light"] .decision-card {
   background: linear-gradient(155deg, #fffbeb 0%, #ffffff 100%);
   border-color: rgba(217, 119, 6, 0.38);
   box-shadow: 0 4px 16px rgba(217, 119, 6, 0.09);
 }
+:root[data-theme="light"] .decision-card.is-high {
+  background: linear-gradient(155deg, #fff1f2 0%, #ffffff 100%);
+  border-color: rgba(225, 29, 72, 0.45);
+}
+:root[data-theme="light"] .decision-badge {
+  background: rgba(245, 158, 11, 0.16);
+  color: #92400e;
+}
+:root[data-theme="light"] .decision-urgency-badge {
+  background: rgba(225, 29, 72, 0.14);
+  color: #be123c;
+}
+:root[data-theme="light"] .decision-rec {
+  background: #f0fdf4;
+  border-color: rgba(22, 163, 74, 0.25);
+}
+:root[data-theme="light"] .decision-rec-label { color: #15803d; }
+:root[data-theme="light"] .decision-opt-btn { background: #ffffff; }
+:root[data-theme="light"] .decision-opt-btn.is-picked {
+  background: #e0f2fe;
+  border-color: #0284c7;
+}
+:root[data-theme="light"] .decision-history-row { background: #f8fafc; }
+:root[data-theme="light"] .decision-history-status.is-decided { color: #15803d; }
+:root[data-theme="light"] .decision-history-status.is-cancelled { color: #475569; }
 :root[data-theme="light"] .act-card.is-internal,
 :root[data-theme="light"] .interaction-card.is-internal {
   background: linear-gradient(160deg, #eef2ff 0%, #ffffff 100%);

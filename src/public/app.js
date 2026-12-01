@@ -48,6 +48,7 @@ const activityPageSize = 20;
 const activityLoadedTabs = new Set();
 let approvalItems = [];
 let interactionItems = [];
+let decisionItems = [];
 let scheduleItems = [];
 let quotaData = null;
 let quotaRange = 'today';
@@ -94,6 +95,8 @@ let settingsFormDirty = false;
 let historyDeferred = false;
 const draftApprovalReasons = new Map();
 const draftInteractionValues = new Map();
+const draftDecisionNotes = new Map();
+const draftDecisionChoices = new Map();
 const liveSessionIds = new Map();
 const expandedPrompts = new Set();
 
@@ -380,7 +383,10 @@ function renderOverview() {
   const running = allAgents.filter(a => ['running', 'stopping'].includes(a.status)).length;
   const queued = allAgents.reduce((sum, a) => sum + (a.queued_runs ?? 0), 0);
   const errors = allAgents.filter(a => a.status === 'error' && !a.archived).length;
-  const pending = allAgents.reduce((sum, a) => sum + (a.pending_approvals ?? 0) + (a.pending_interactions ?? 0), 0);
+  const pending = allAgents.reduce(
+    (sum, a) => sum + (a.pending_approvals ?? 0) + (a.pending_interactions ?? 0) + (a.pending_decisions ?? 0),
+    0
+  );
   const activeSchedules = allAgents.reduce((sum, a) => sum + (a.active_schedules ?? 0), 0);
   const totalTok = allAgents.reduce((sum, a) => sum + (a.total_tokens ?? 0), 0);
   const inputTok = allAgents.reduce((sum, a) => sum + (a.input_tokens ?? 0), 0);
@@ -1381,6 +1387,26 @@ stream.onmessage = ({ data }) => {
     canvas.setLiveNote(event.agent_id, '继续执行中…');
     loadAgents().catch(err => notifyGlobal(err.message));
     if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
+  } else if (event.type === 'decision_created') {
+    const d = payload.decision;
+    const title = d?.title ? `：${d.title}` : '';
+    const msg = `${d?.agent_name || '总经理'} 登记了新的待拍板事项${title}`;
+    notifyGlobal(msg, 'info');
+    sendDesktopNotification('OrgDeck · 待老板拍板', msg, event.agent_id);
+    loadAgents().catch(err => notifyGlobal(err.message));
+    if ($('activity-drawer').classList.contains('is-open') && activityTab === 'approvals') {
+      loadActivityPanel({ tab: 'approvals' }).catch(() => {});
+    }
+  } else if (event.type === 'decision_updated') {
+    const dId = payload.decision?.id;
+    if (dId) {
+      draftDecisionNotes.delete(dId);
+      draftDecisionChoices.delete(dId);
+    }
+    loadAgents().catch(err => notifyGlobal(err.message));
+    if ($('activity-drawer').classList.contains('is-open') && activityTab === 'approvals') {
+      loadActivityPanel({ tab: 'approvals' }).catch(() => {});
+    }
   } else if (event.type === 'session' && payload.sessionId) {
     if (runs.get(event.run_id)?.session_mode !== 'ephemeral') {
       liveSessionIds.set(event.agent_id, { runId: event.run_id, sessionId: payload.sessionId });
@@ -2964,11 +2990,155 @@ async function loadQuotaData({ refresh = false } = {}) {
   }
 }
 
+async function submitDecisionAction(id, { choice, note }, buttons) {
+  for (const b of buttons) b.disabled = true;
+  try {
+    const res = await api('/decisions/' + id + '/decide', 'POST', { choice, note });
+    draftDecisionNotes.delete(id);
+    draftDecisionChoices.delete(id);
+    notifyGlobal(res.queued ? '已拍板，指令已排入总经理队列' : '已拍板，总经理正在按决定执行', 'info');
+    await Promise.all([loadAgents(), loadActivityPanel({ tab: 'approvals' })]);
+    if (activeChatId && $('chat-dialog').open && res.decision?.agent_id === activeChatId) {
+      loadHistory().catch(() => {});
+    }
+  } catch (err) {
+    notifyGlobal(err.message);
+  } finally {
+    for (const b of buttons) b.disabled = false;
+  }
+}
+
+async function cancelDecisionAction(id, buttons) {
+  for (const b of buttons) b.disabled = true;
+  try {
+    await api('/decisions/' + id + '/cancel', 'POST', { reason: '老板从看板忽略关闭' });
+    draftDecisionNotes.delete(id);
+    draftDecisionChoices.delete(id);
+    notifyGlobal('已关闭该审批事项', 'info');
+    await Promise.all([loadAgents(), loadActivityPanel({ tab: 'approvals' })]);
+  } catch (err) {
+    notifyGlobal(err.message);
+  } finally {
+    for (const b of buttons) b.disabled = false;
+  }
+}
+
+function buildDecisionCard(item) {
+  const isHigh = item.urgency === 'high';
+  const card = el('div', 'decision-card' + (isHigh ? ' is-high' : ''));
+
+  const head = el('div', 'decision-head');
+  const tags = el('div', 'decision-tags');
+  tags.append(el('span', 'decision-badge', (item.agent_name || '总经理') + ' · 请示拍板'));
+  if (isHigh) tags.append(el('span', 'decision-urgency-badge', '紧急'));
+  const headRight = el('div', 'decision-head-right');
+  headRight.append(el('span', 'decision-time', formatChatTimestamp(item.created_at)));
+  const chatBtn = el('button', 'act-btn decision-chat-btn', '去对话');
+  chatBtn.type = 'button';
+  chatBtn.onclick = () => openChatModal(item.agent_id);
+  headRight.append(chatBtn);
+  head.append(tags, headRight);
+  card.append(head);
+
+  card.append(el('div', 'decision-title', item.title));
+  card.append(el('div', 'decision-summary', item.summary));
+
+  if (item.recommendation) {
+    const rec = el('div', 'decision-rec');
+    rec.append(el('span', 'decision-rec-label', '建议方案'), el('span', 'decision-rec-text', item.recommendation));
+    card.append(rec);
+  }
+
+  const options = Array.isArray(item.options) ? item.options : [];
+  const noteInput = el('input', 'approval-reason-input');
+  noteInput.placeholder = options.length ? '补充指示，或直接输入自定义决定（可选）' : '补充意见 / 指示（可选）';
+  bindDraftInput(noteInput, draftDecisionNotes, item.id);
+
+  if (options.length) {
+    const optWrap = el('div', 'decision-options');
+    let picked = draftDecisionChoices.get(item.id) ?? '';
+    const optBtns = [];
+    const confirmBtn = el('button', 'act-btn approve', '✓ 确认拍板');
+    confirmBtn.type = 'button';
+    const syncConfirm = () => {
+      confirmBtn.disabled = !picked && !noteInput.value.trim();
+    };
+    for (const opt of options) {
+      const btn = el('button', 'decision-opt-btn' + (picked === opt.label ? ' is-picked' : ''));
+      btn.type = 'button';
+      btn.append(el('span', 'decision-opt-label', opt.label));
+      if (opt.description) btn.append(el('span', 'decision-opt-desc', opt.description));
+      btn.onclick = () => {
+        picked = picked === opt.label ? '' : opt.label;
+        if (picked) draftDecisionChoices.set(item.id, picked);
+        else draftDecisionChoices.delete(item.id);
+        for (const other of optBtns) other.classList.toggle('is-picked', other === btn && Boolean(picked));
+        syncConfirm();
+      };
+      optBtns.push(btn);
+      optWrap.append(btn);
+    }
+    card.append(optWrap);
+    card.append(noteInput);
+    noteInput.addEventListener('input', syncConfirm);
+
+    const rejectBtn = el('button', 'act-btn reject', '✕ 驳回 / 暂缓');
+    const ignoreBtn = el('button', 'act-btn', '忽略');
+    rejectBtn.type = 'button';
+    ignoreBtn.type = 'button';
+    ignoreBtn.title = '仅关闭卡片，不向总经理派发消息';
+    const allBtns = [confirmBtn, rejectBtn, ignoreBtn];
+    confirmBtn.onclick = () => {
+      const note = noteInput.value.trim();
+      const choice = picked || (note ? '自定义指示' : '');
+      if (!choice) return;
+      submitDecisionAction(item.id, { choice, note }, allBtns);
+    };
+    rejectBtn.onclick = () => submitDecisionAction(item.id, { choice: '驳回 / 暂缓执行', note: noteInput.value.trim() }, allBtns);
+    ignoreBtn.onclick = () => cancelDecisionAction(item.id, allBtns);
+    syncConfirm();
+
+    const actions = el('div', 'act-actions');
+    actions.append(confirmBtn, rejectBtn, ignoreBtn);
+    card.append(actions);
+  } else {
+    card.append(noteInput);
+    const approveBtn = el('button', 'act-btn approve', '✓ 同意执行');
+    const rejectBtn = el('button', 'act-btn reject', '✕ 驳回');
+    const ignoreBtn = el('button', 'act-btn', '忽略');
+    for (const b of [approveBtn, rejectBtn, ignoreBtn]) b.type = 'button';
+    ignoreBtn.title = '仅关闭卡片，不向总经理派发消息';
+    const allBtns = [approveBtn, rejectBtn, ignoreBtn];
+    approveBtn.onclick = () => submitDecisionAction(item.id, { choice: '同意', note: noteInput.value.trim() }, allBtns);
+    rejectBtn.onclick = () => submitDecisionAction(item.id, { choice: '驳回', note: noteInput.value.trim() }, allBtns);
+    ignoreBtn.onclick = () => cancelDecisionAction(item.id, allBtns);
+    const actions = el('div', 'act-actions');
+    actions.append(approveBtn, rejectBtn, ignoreBtn);
+    card.append(actions);
+  }
+
+  return card;
+}
+
+function buildDecisionHistoryRow(item) {
+  const row = el('div', 'decision-history-row');
+  const head = el('div', 'decision-history-head');
+  const statusTag = el('span', 'decision-history-status is-' + item.status, item.status === 'decided' ? '已拍板' : '已关闭');
+  head.append(statusTag, el('span', 'decision-history-title', item.title), el('span', 'decision-time', formatChatTimestamp(item.decided_at || item.updated_at)));
+  row.append(head);
+  const detailParts = [];
+  if (item.decision_choice) detailParts.push('决定：' + item.decision_choice);
+  if (item.decision_note) detailParts.push('说明：' + item.decision_note);
+  if (detailParts.length) row.append(el('div', 'decision-history-meta', detailParts.join(' · ')));
+  return row;
+}
+
 function renderActivityDrawer() {
   const list = $('activity-list');
   const focusState = captureFocusState(list);
   const scrollPos = list.scrollTop;
   const wasInternalOpen = list.querySelector('.internal-approvals-fold')?.open;
+  const wasDecisionHistoryOpen = list.querySelector('.decision-history-fold')?.open;
   $('tab-all').classList.toggle('is-active', activityTab === 'all');
   $('tab-all').setAttribute('aria-selected', String(activityTab === 'all'));
   $('tab-approvals').classList.toggle('is-active', activityTab === 'approvals');
@@ -2993,34 +3163,44 @@ function renderActivityDrawer() {
   }
 
   if (activityTab === 'approvals') {
-    if (!activityLoadedTabs.has('approvals') && !approvalItems.length && !interactionItems.length) {
+    if (!activityLoadedTabs.has('approvals') && !approvalItems.length && !interactionItems.length && !decisionItems.length) {
       list.replaceChildren(el('div', 'drawer-empty', '正在加载待审批事项…'));
       return;
     }
+    const pendingDecisions = decisionItems.filter(item => item.status === 'pending');
+    const historyDecisions = decisionItems.filter(item => item.status !== 'pending').slice(0, 15);
     const humanInteractions = interactionItems.filter(item => item.assignee_type !== 'agent');
     const internalInteractions = interactionItems.filter(item => item.assignee_type === 'agent');
     const humanApprovals = approvalItems.filter(item => !item.approval_assignee_id);
     const internalApprovals = approvalItems.filter(item => Boolean(item.approval_assignee_id));
 
-    if (!humanInteractions.length && !humanApprovals.length && !internalInteractions.length && !internalApprovals.length) {
-      list.replaceChildren(el('div', 'drawer-empty', '当前没有待审批任务或交互请求'));
+    if (!pendingDecisions.length && !humanInteractions.length && !humanApprovals.length &&
+        !internalInteractions.length && !internalApprovals.length && !historyDecisions.length) {
+      list.replaceChildren(el('div', 'drawer-empty', '当前没有待拍板事项、审批任务或交互请求'));
       return;
     }
 
     const nodes = [];
+    if (pendingDecisions.length > 0) {
+      nodes.push(el('div', 'drawer-section-label', `待我拍板（${pendingDecisions.length}）`));
+      for (const item of pendingDecisions) nodes.push(buildDecisionCard(item));
+    }
+
     const humanCount = humanInteractions.length + humanApprovals.length;
     if (humanCount > 0) {
-      nodes.push(el('div', 'drawer-section-label', `待我审批（${humanCount}）`));
+      nodes.push(el('div', 'drawer-section-label', `运行与派发审批（${humanCount}）`));
       for (const item of humanInteractions) nodes.push(buildInteractionCard(item, { showAgent: true }));
       for (const item of humanApprovals) nodes.push(buildActivityCard(item));
-    } else {
-      nodes.push(el('div', 'drawer-empty', '当前没有需要你亲自审批的事项，下级请求正由各级主管处理'));
+    } else if (!pendingDecisions.length) {
+      nodes.push(el('div', 'drawer-empty', internalInteractions.length + internalApprovals.length > 0
+        ? '当前没有需要你亲自拍板或审批的事项，下级请求正由各级主管处理'
+        : '当前没有待拍板或待审批事项'));
     }
 
     const internalCount = internalInteractions.length + internalApprovals.length;
     if (internalCount > 0) {
       const fold = el('details', 'internal-approvals-fold');
-      fold.open = wasInternalOpen !== undefined ? wasInternalOpen : humanCount === 0;
+      fold.open = wasInternalOpen !== undefined ? wasInternalOpen : (pendingDecisions.length + humanCount === 0);
       const summary = el('summary');
       summary.append(
         el('span', '', `内部逐级审批中（${internalCount} 项）`),
@@ -3029,6 +3209,20 @@ function renderActivityDrawer() {
       const body = el('div', 'internal-approvals-body');
       for (const item of internalInteractions) body.append(buildInteractionCard(item, { showAgent: true }));
       for (const item of internalApprovals) body.append(buildActivityCard(item));
+      fold.append(summary, body);
+      nodes.push(fold);
+    }
+
+    if (historyDecisions.length > 0) {
+      const fold = el('details', 'decision-history-fold');
+      fold.open = wasDecisionHistoryOpen === true;
+      const summary = el('summary');
+      summary.append(
+        el('span', '', `最近已处理拍板（${historyDecisions.length} 条）`),
+        el('span', 'field-hint', '点击展开')
+      );
+      const body = el('div', 'decision-history-body');
+      for (const item of historyDecisions) body.append(buildDecisionHistoryRow(item));
       fold.append(summary, body);
       nodes.push(fold);
     }
@@ -3115,10 +3309,15 @@ async function loadActivityPanel({ tab = activityTab, refresh = false } = {}) {
       scheduleItems = sched ?? [];
       activityLoadedTabs.add('schedules');
     } else if (tab === 'approvals') {
-      const [appr, inter] = await Promise.all([api('/approvals'), api('/interactions')]);
+      const [appr, inter, decs] = await Promise.all([
+        api('/approvals'),
+        api('/interactions'),
+        api('/decisions?status=all&limit=50'),
+      ]);
       if (version !== activityVersion) return;
       approvalItems = appr ?? [];
       interactionItems = inter ?? [];
+      decisionItems = Array.isArray(decs) ? decs : [];
       activityLoadedTabs.add('approvals');
     } else {
       const rows = await api(`/activity?limit=${activityPageSize + 1}&offset=0&compact=1`);
@@ -3180,7 +3379,7 @@ $('activity-list').addEventListener('scroll', () => {
 $('toggle-activity').onclick = () => {
   const drawer = $('activity-drawer');
   if (drawer.classList.contains('is-open') && activityTab !== 'schedules') closeActivityDrawer();
-  else openActivityDrawer(allAgents.some(a => (a.pending_approvals ?? 0) + (a.pending_interactions ?? 0) > 0) ? 'approvals' : 'all');
+  else openActivityDrawer(allAgents.some(a => (a.pending_approvals ?? 0) + (a.pending_interactions ?? 0) + (a.pending_decisions ?? 0) > 0) ? 'approvals' : 'all');
 };
 $('toggle-schedules').onclick = () => {
   const drawer = $('activity-drawer');
@@ -3354,7 +3553,7 @@ function filterAgents(query) {
   return pool.filter(a => {
     const haystack = [
       a.name, a.engine, a.model, a.cwd, roleNames[a.role], agentStates[a.status],
-      a.pending_approvals > 0 ? '待审 待审批 approval' : '',
+      (a.pending_approvals ?? 0) + (a.pending_decisions ?? 0) > 0 ? '待审 待审批 待拍板 approval decision' : '',
       a.extra_config_json,
     ].filter(Boolean).join(' ').toLowerCase();
     return q.split(/\s+/).every(term => haystack.includes(term));
@@ -3393,7 +3592,8 @@ function renderSearchResults() {
     const engTag = el('span', 'pill pill-engine', agent.engine);
     engTag.dataset.engine = agent.engine;
     title.append(dot, el('span', 'search-row-name', agent.name), roleTag, engTag);
-    if (agent.pending_approvals > 0) title.append(el('span', 'pill pill-approval', '待审 ' + agent.pending_approvals));
+    const totalSearchPending = (agent.pending_approvals ?? 0) + (agent.pending_decisions ?? 0);
+    if (totalSearchPending > 0) title.append(el('span', 'pill pill-approval', '待审 ' + totalSearchPending));
     if (agent.total_tokens > 0) title.append(el('span', 'node-tokens', formatTokens(agent.total_tokens) + ' tok'));
 
     const sub = [agent.model || '默认模型', agent.cwd].join(' · ');
@@ -4175,7 +4375,7 @@ function renderMobileTeamList() {
   }
 
   const cards = ordered.map(({ agent, depth }) => {
-    const pendingCount = (agent.pending_approvals ?? 0) + (agent.pending_interactions ?? 0);
+    const pendingCount = (agent.pending_approvals ?? 0) + (agent.pending_interactions ?? 0) + (agent.pending_decisions ?? 0);
     const busy = agent.status === 'running' || agent.status === 'stopping';
     const card = el('div', 'm-agent-card' + (busy ? ' is-running' : '') + (pendingCount ? ' has-approval' : '') + (agent.status === 'error' ? ' is-error' : ''));
     card.dataset.depth = String(depth);
@@ -4256,7 +4456,8 @@ $('mnav-activity')?.addEventListener('click', () => {
     drawer.classList.remove('is-open');
     setMobileMode(mobileMode);
   } else {
-    openActivityDrawer(approvalItems.length + interactionItems.length > 0 ? 'approvals' : 'all');
+    const hasPending = allAgents.some(a => (a.pending_approvals ?? 0) + (a.pending_interactions ?? 0) + (a.pending_decisions ?? 0) > 0);
+    openActivityDrawer(hasPending ? 'approvals' : 'all');
     $('mnav-team')?.classList.remove('is-active');
     $('mnav-canvas')?.classList.remove('is-active');
     $('mnav-activity')?.classList.add('is-active');

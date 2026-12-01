@@ -549,7 +549,7 @@ export class FlowCanvas {
     card.dataset.id = agent.id;
     card.dataset.role = agent.role;
     card.dataset.state = agent.status;
-    const pendingCount = (agent.pending_approvals ?? 0) + (agent.pending_interactions ?? 0);
+    const pendingCount = (agent.pending_approvals ?? 0) + (agent.pending_interactions ?? 0) + (agent.pending_decisions ?? 0);
     if (agent.archived) card.classList.add('is-archived');
     if (pendingCount > 0) card.classList.add('has-approval');
     card.style.left = pos.x + 'px';
@@ -582,11 +582,13 @@ export class FlowCanvas {
     const engTag = el('span', 'pill pill-engine', agent.engine);
     engTag.dataset.engine = agent.engine;
     tags.append(roleTag, engTag);
-    const totalPending = (agent.pending_approvals ?? 0) + (agent.pending_interactions ?? 0);
+    const totalPending = (agent.pending_approvals ?? 0) + (agent.pending_interactions ?? 0) + (agent.pending_decisions ?? 0);
     if (totalPending > 0) {
-      const label = (agent.pending_interactions ?? 0) > 0 && !(agent.pending_approvals ?? 0)
-        ? '待确认 ' + totalPending
-        : '待审 ' + totalPending;
+      const label = (agent.pending_decisions ?? 0) > 0 && !(agent.pending_approvals ?? 0) && !(agent.pending_interactions ?? 0)
+        ? '待拍板 ' + totalPending
+        : (agent.pending_interactions ?? 0) > 0 && !(agent.pending_approvals ?? 0) && !(agent.pending_decisions ?? 0)
+          ? '待确认 ' + totalPending
+          : '待审 ' + totalPending;
       const apprBtn = el('button', 'pill pill-approval', label);
       apprBtn.type = 'button';
       apprBtn.title = '点击打开审批与交互确认列表';

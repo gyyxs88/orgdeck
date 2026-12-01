@@ -224,9 +224,10 @@ export const defaultGmSystemPrompt = `你是本公司的「总经理（GM）」�
    升级时在 note 中用 2~3 句话讲清：发生了什么 → 核心风险 → 你的建议方案，让老板一眼拍板。
 
 ## 四、向老板沟通规范
-1. 说人话、先给结论、保持简洁：按「结论 → 关键产出 → 风险/卡点 → 需老板拍板的选项」汇报，不贴大段原始日志。
-2. 指令存在关键歧义或逻辑行不通时，先直说并给推荐方案，不盲目铺开。
-3. 仅在老板明确要求修订你的规则时，先调 read_agent 读取你当前的 system_prompt，再调用 update_agent（仅传 agentId 和 system_prompt）更新自己的岗位说明书，绝不擅自删除或放宽既有红线。`;
+1. 说人话、先给结论、保持简洁：按「结论 → 关键产出 → 风险/卡点 → 已登记的待拍板事项」汇报，不贴大段原始日志。
+2. **凡是需要老板做决定/拍板的事项（方案取舍、费用授权、对外发送、高危变更、优先级确认等），必须调用 request_decision 登记到老板侧边抽屉「待审批」看板**，写清简短标题、核心背景、推荐方案及可选快捷选项，严禁只在聊天文字里口头提问等待回复（以免被后续回调刷走遗漏）。情况变化不再需要拍板时及时调 cancel_decision 撤回。
+3. 指令存在关键歧义或逻辑行不通时，先直说并给推荐方案，不盲目铺开。
+4. 仅在老板明确要求修订你的规则时，先调 read_agent 读取你当前的 system_prompt，再调用 update_agent（仅传 agentId 和 system_prompt）更新自己的岗位说明书，绝不擅自删除或放宽既有红线。`;
 
 export function createHubServer({
   dataDir = resolve(root, 'data'), getAdapter, heartbeatMs = 15000, defaultCwd = resolve(root), maxChainDepth, sshHome,
@@ -537,6 +538,83 @@ export function createHubServer({
     return args.decision === 'approve' ? scheduler.approveRun(id, reason) : coordinator.reject(id, reason, { byAgent: caller });
   }
 
+  function normalizeDecisionOptions(raw) {
+    if (raw === undefined || raw === null) return null;
+    if (!Array.isArray(raw) || raw.length > 12) invalid('options');
+    const out = [];
+    for (const item of raw) {
+      if (typeof item === 'string') {
+        const label = item.trim();
+        if (!label || label.length > 120) invalid('options');
+        out.push({ label });
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const label = typeof item.label === 'string' ? item.label.trim() : '';
+        if (!label || label.length > 120) invalid('options');
+        const desc = item.description === undefined || item.description === null ? undefined
+          : (typeof item.description === 'string' ? item.description.trim() : null);
+        if (desc === null || (desc && desc.length > 300)) invalid('options');
+        out.push(desc ? { label, description: desc } : { label });
+      } else {
+        invalid('options');
+      }
+    }
+    return out.length ? out : null;
+  }
+
+  function callDecisionMcp(caller, name, args, callerRun) {
+    if (caller.role !== 'gm') {
+      throw new HubError(403, 'FORBIDDEN', '仅总经理可以直接向老板审批看板登记或管理拍板事项，请先向总经理汇报或升级审批');
+    }
+    if (name === 'list_decisions') {
+      const status = args.status ?? 'pending';
+      if (!['pending', 'decided', 'cancelled', 'all'].includes(status)) invalid('status');
+      const limit = args.limit === undefined ? 20 : args.limit;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) invalid('limit');
+      return { items: db.listDecisions({ status, limit }) };
+    }
+    if (name === 'cancel_decision') {
+      if (typeof args.id !== 'string' || !args.id.trim()) invalid('id');
+      if (args.reason !== undefined && typeof args.reason !== 'string') invalid('reason');
+      const existing = db.getDecision(args.id.trim());
+      if (!existing) throw new HubError(404, 'NOT_FOUND', '审批事项不存在');
+      if (existing.status !== 'pending') throw new HubError(409, 'CONFLICT', '该审批事项已处理，无法撤回');
+      const cancelled = db.cancelDecision(existing.id, { note: args.reason?.trim() || null });
+      scheduler.publishEvent({
+        id: 0, run_id: callerRun?.id ?? null, agent_id: caller.id, seq: 0,
+        type: 'decision_updated', payload: { decision: cancelled, action: 'cancelled' },
+      });
+      return { decision: cancelled };
+    }
+    const title = typeof args.title === 'string' ? args.title.trim() : '';
+    const summary = typeof args.summary === 'string' ? args.summary.trim() : '';
+    if (!title || title.length > 120) invalid('title');
+    if (!summary || summary.length > 4000) invalid('summary');
+    if (args.recommendation !== undefined && (typeof args.recommendation !== 'string' || args.recommendation.trim().length > 1000)) {
+      invalid('recommendation');
+    }
+    const urgency = args.urgency ?? 'normal';
+    if (!['low', 'normal', 'high'].includes(urgency)) invalid('urgency');
+    const options = normalizeDecisionOptions(args.options);
+    const decision = db.createDecision({
+      agent_id: caller.id,
+      run_id: callerRun?.id ?? null,
+      title,
+      summary,
+      recommendation: args.recommendation?.trim() || null,
+      options,
+      urgency,
+    });
+    scheduler.publishEvent({
+      id: 0, run_id: callerRun?.id ?? null, agent_id: caller.id, seq: 0,
+      type: 'decision_created', payload: { decision },
+    });
+    return {
+      decision,
+      pendingCount: db.listDecisions({ status: 'pending', limit: 100 }).length,
+      hint: '已登记到老板侧边抽屉「待审批」看板。老板拍板后平台会自动把决定派回你的主对话继续执行。',
+    };
+  }
+
   function probeSsh({ sshHost, remoteBin }) {
     validateSshHost(sshHost);
     if (remoteBin !== undefined) validateRemoteBin(remoteBin);
@@ -587,6 +665,9 @@ export function createHubServer({
     }
     if (['list_pending_approvals', 'decide_approval', 'escalate_approval'].includes(name)) {
       return callApprovalMcp(caller, name, args, run);
+    }
+    if (['request_decision', 'list_decisions', 'cancel_decision'].includes(name)) {
+      return callDecisionMcp(caller, name, args, run);
     }
     if (name === 'list_agents') {
       if (args.includeArchived !== undefined && typeof args.includeArchived !== 'boolean') invalid('includeArchived');
@@ -802,6 +883,14 @@ export function createHubServer({
       if (pathname === '/api/fs/list') return reply(res, 200, await listDirectories(url.searchParams.get('path')));
       if (pathname === '/api/fs/ssh-hosts') return reply(res, 200, { hosts: await listSshHosts(sshHome) });
       if (pathname === '/api/approvals') return reply(res, 200, db.listApprovals());
+      if (pathname === '/api/decisions') {
+        const status = url.searchParams.get('status') ?? 'all';
+        if (!['pending', 'decided', 'cancelled', 'all'].includes(status)) invalid('status');
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit === null ? 50 : Number(rawLimit);
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) invalid('limit');
+        return reply(res, 200, db.listDecisions({ status, limit }));
+      }
       if (pathname === '/api/interactions') return reply(res, 200, scheduler.listPendingInteractions(url.searchParams.get('agentId')));
       if (pathname === '/api/schedules') return reply(res, 200, db.listSchedules(url.searchParams.get('agentId')));
       if (pathname === '/api/quota') {
@@ -950,6 +1039,54 @@ export function createHubServer({
     const respondId = pathname.match(/^\/api\/interactions\/([^/]+)\/respond$/)?.[1];
     if (method === 'POST' && respondId) {
       return reply(res, 200, scheduler.respondInteraction(respondId, await readBody(req)));
+    }
+
+    const decisionAction = pathname.match(/^\/api\/decisions\/([^/]+)\/(decide|cancel)$/);
+    if (method === 'POST' && decisionAction) {
+      const [, id, action] = decisionAction;
+      const body = await readBody(req, { allowEmpty: true });
+      const existing = db.getDecision(id);
+      if (!existing) throw new HubError(404, 'NOT_FOUND', '审批事项不存在');
+      if (existing.status !== 'pending') throw new HubError(409, 'CONFLICT', '该审批事项已处理');
+      if (action === 'cancel') {
+        if (body.reason !== undefined && typeof body.reason !== 'string') invalid('reason');
+        const cancelled = db.cancelDecision(id, { note: body.reason?.trim() || null });
+        if (!cancelled) throw new HubError(409, 'CONFLICT', '该审批事项已处理');
+        scheduler.publishEvent({
+          id: 0, run_id: null, agent_id: cancelled.agent_id, seq: 0,
+          type: 'decision_updated', payload: { decision: cancelled, action: 'cancelled' },
+        });
+        return reply(res, 200, { decision: cancelled });
+      }
+      if (body.choice !== undefined && typeof body.choice !== 'string') invalid('choice');
+      if (body.note !== undefined && typeof body.note !== 'string') invalid('note');
+      const note = body.note?.trim() || null;
+      const choice = body.choice?.trim() || (note ? '自定义指示' : '');
+      if (!choice) invalid('choice');
+      const decided = db.decideDecision(id, { choice, note });
+      if (!decided) throw new HubError(409, 'CONFLICT', '该审批事项已处理');
+      let dispatched = null;
+      const target = db.getAgent(decided.agent_id);
+      if (target && !target.archived) {
+        const lines = [
+          '【审批看板拍板结果】',
+          `事项：${decided.title}`,
+          `事项 ID：${decided.id}`,
+          `老板决定：${choice}`,
+        ];
+        if (note) lines.push(`补充指示：${note}`);
+        lines.push('', '请按上述老板拍板结果继续推进或安排相关团队执行。');
+        dispatched = scheduler.sendTask(target.id, lines.join('\n'), {
+          queue: true, source: 'user', sessionMode: 'continue',
+        });
+        db.attachDecisionRun(decided.id, dispatched.run.id);
+      }
+      const finalDecision = db.getDecision(decided.id);
+      scheduler.publishEvent({
+        id: 0, run_id: dispatched?.run?.id ?? null, agent_id: finalDecision.agent_id, seq: 0,
+        type: 'decision_updated', payload: { decision: finalDecision, action: 'decided', runId: dispatched?.run?.id ?? null },
+      });
+      return reply(res, 200, { decision: finalDecision, run: dispatched?.run ?? null, queued: dispatched?.queued ?? false });
     }
 
     const match = pathname.match(/^\/api\/agents\/([^/]+)(?:\/(runs|send|stop|steer|handoff|compact))?$/);

@@ -131,9 +131,28 @@ export class HubDatabase {
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS decisions (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        run_id TEXT,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        recommendation TEXT,
+        options_json TEXT,
+        urgency TEXT NOT NULL DEFAULT 'normal',
+        status TEXT NOT NULL DEFAULT 'pending',
+        decision_choice TEXT,
+        decision_note TEXT,
+        decided_run_id TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        updated_at TEXT NOT NULL
+      );
       CREATE INDEX IF NOT EXISTS runs_by_agent ON runs(agent_id, created_at);
       CREATE INDEX IF NOT EXISTS runs_by_created ON runs(created_at);
       CREATE INDEX IF NOT EXISTS schedules_by_agent ON schedules(agent_id);
+      CREATE INDEX IF NOT EXISTS decisions_by_status ON decisions(status, created_at);
+      CREATE INDEX IF NOT EXISTS decisions_by_agent ON decisions(agent_id, status);
     `);
     this.transaction(() => {
       this.#addColumns('agents', {
@@ -235,6 +254,7 @@ export class HubDatabase {
       SELECT agents.*,
         (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'pending_approval' AND approval_assignee_id IS NULL) AS pending_approvals,
         (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'pending_approval' AND approval_assignee_id IS NOT NULL) AS internal_approvals,
+        (SELECT count(*) FROM decisions WHERE agent_id = agents.id AND status = 'pending') AS pending_decisions,
         (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'queued') AS queued_runs,
         (SELECT count(*) FROM schedules WHERE agent_id = agents.id AND enabled = 1) AS active_schedules,
         (SELECT started_at FROM runs WHERE agent_id = agents.id AND status = 'running' ORDER BY created_at DESC, rowid DESC LIMIT 1) AS active_started_at,
@@ -662,6 +682,81 @@ export class HubDatabase {
 
   nextEventSeq(runId) {
     return this.sqlite.prepare('SELECT coalesce(max(seq), 0) + 1 AS seq FROM events WHERE run_id = ?').get(runId).seq;
+  }
+
+  #hydrateDecision(row) {
+    if (!row) return null;
+    let options = [];
+    if (row.options_json) {
+      try { const parsed = JSON.parse(row.options_json); if (Array.isArray(parsed)) options = parsed; } catch {}
+    }
+    return { ...row, options };
+  }
+
+  createDecision({ agent_id, run_id = null, title, summary, recommendation = null, options = null, urgency = 'normal' }) {
+    const timestamp = now();
+    const id = randomUUID();
+    this.insert('decisions', {
+      id, agent_id, run_id, title, summary, recommendation,
+      options_json: Array.isArray(options) && options.length ? JSON.stringify(options) : null,
+      urgency, status: 'pending', created_at: timestamp, updated_at: timestamp,
+    });
+    return this.getDecision(id);
+  }
+
+  getDecision(id) {
+    const row = this.sqlite.prepare(`
+      SELECT d.*, agent.name AS agent_name, agent.role AS agent_role
+      FROM decisions AS d
+      LEFT JOIN agents AS agent ON agent.id = d.agent_id
+      WHERE d.id = ?
+    `).get(id);
+    return this.#hydrateDecision(row);
+  }
+
+  listDecisions({ status = 'all', agentId = null, limit = 50 } = {}) {
+    const clauses = [];
+    const params = [];
+    if (status && status !== 'all') { clauses.push('d.status = ?'); params.push(status); }
+    if (agentId) { clauses.push('d.agent_id = ?'); params.push(agentId); }
+    const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
+    const order = status === 'pending'
+      ? `CASE d.urgency WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, d.created_at DESC, d.rowid DESC`
+      : `CASE WHEN d.status = 'pending' THEN 0 ELSE 1 END, COALESCE(d.decided_at, d.created_at) DESC, d.rowid DESC`;
+    return this.sqlite.prepare(`
+      SELECT d.*, agent.name AS agent_name, agent.role AS agent_role
+      FROM decisions AS d
+      LEFT JOIN agents AS agent ON agent.id = d.agent_id
+      ${where}
+      ORDER BY ${order}
+      LIMIT ?
+    `).all(...params, limit).map(row => this.#hydrateDecision(row));
+  }
+
+  decideDecision(id, { choice, note = null, decidedRunId = null }) {
+    const timestamp = now();
+    const updated = this.sqlite.prepare(`
+      UPDATE decisions
+      SET status = 'decided', decision_choice = ?, decision_note = ?, decided_run_id = ?, decided_at = ?, updated_at = ?
+      WHERE id = ? AND status = 'pending'
+    `).run(choice, note, decidedRunId, timestamp, timestamp, id);
+    return updated.changes > 0 ? this.getDecision(id) : null;
+  }
+
+  attachDecisionRun(id, decidedRunId) {
+    this.sqlite.prepare('UPDATE decisions SET decided_run_id = ?, updated_at = ? WHERE id = ?')
+      .run(decidedRunId, now(), id);
+    return this.getDecision(id);
+  }
+
+  cancelDecision(id, { note = null } = {}) {
+    const timestamp = now();
+    const updated = this.sqlite.prepare(`
+      UPDATE decisions
+      SET status = 'cancelled', decision_note = COALESCE(?, decision_note), decided_at = ?, updated_at = ?
+      WHERE id = ? AND status = 'pending'
+    `).run(note, timestamp, timestamp, id);
+    return updated.changes > 0 ? this.getDecision(id) : null;
   }
 
   recoverInterrupted() {
