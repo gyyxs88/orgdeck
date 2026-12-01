@@ -110,22 +110,33 @@ const tools = [
   tool('escalate_approval', '当你无法自行决断（涉及高风险操作、生产改动、外部费用或需要更高层拍板）时，附上你的分析与建议，将审批请求升级给直属上级（逐级向上升级，最终由总经理升级给人工老板）。', {
     targetType: approvalTargetType, id: string, note: string,
   }, ['targetType', 'id', 'note']),
-  tool('request_decision', '【总经理专用】把需要老板拍板的决策事项登记到老板侧边抽屉「待审批」看板，避免在聊天流里被刷走。老板在看板拍板后，平台会自动把决定派回你的主对话继续执行。', {
+  tool('request_decision', '【总经理专用】把需要老板拍板的决策事项登记到老板侧边抽屉「待审批」看板，避免在聊天流里被刷走。必须由总经理结合实际场景设计 2~10 个具体可落地的拍板选项（不要偷懒只给同意/否决），老板选定或补充指示后平台会自动派回你的主对话继续执行。', {
     title: { type: 'string', description: '简短明确的事项标题（建议 8~30 字，让老板一眼看懂要拍板什么）' },
     summary: { type: 'string', description: '精简背景、关键影响与核心风险（2~5 句话说清来龙去脉，不贴大段日志）' },
-    recommendation: { type: 'string', description: '可选：你的推荐方案及核心理由（会在卡片中高亮展示）' },
     options: {
       type: 'array',
-      description: '可选：供老板点选的快捷选项列表（支持字符串数组，或 { label, description } 对象数组）；不传时看板默认提供「同意 / 驳回」按钮',
+      minItems: 2,
+      maxItems: 10,
+      description: '必填：由总经理结合业务场景设计的 2~10 个具体拍板选项（如方案 A/B/C、分阶段执行、暂缓等）。支持字符串数组，或 { label, description?, recommended? } 对象数组；推荐方案请标 recommended: true。',
       items: {
         oneOf: [
           { type: 'string' },
-          { type: 'object', properties: { label: string, description: string }, required: ['label'] },
+          {
+            type: 'object',
+            properties: {
+              label: string,
+              description: string,
+              recommended: { type: 'boolean', description: '是否为总经理推荐选项' },
+            },
+            required: ['label'],
+          },
         ],
       },
     },
+    multiSelect: { type: 'boolean', default: false, description: '可选：是否允许老板同时勾选多个选项（如多选要开启的功能/项目），默认 false（单选）' },
+    recommendation: { type: 'string', description: '可选：补充说明你的推荐理由或核心权衡（会在卡片中高亮展示）' },
     urgency: { enum: ['low', 'normal', 'high'], default: 'normal', description: '紧急程度：high（紧急红标）/ normal（默认）/ low' },
-  }, ['title', 'summary']),
+  }, ['title', 'summary', 'options']),
   tool('list_decisions', '【总经理专用】查询老板审批看板上的拍板事项列表，可用于去重或核对老板历史拍板结论。', {
     status: { enum: ['pending', 'decided', 'cancelled', 'all'], default: 'pending' },
     limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
@@ -140,7 +151,7 @@ const activeTools = isWorkerRole ? tools.filter(item => item.name === 'search_hi
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const workerInstructions = '你是 OrgDeck 平台内的执行员工。当需要核对本角色此前的执行记录、历史结论或跨引擎切换前的工具输出时，可调用 search_history 检索全量历史，再用 read_run 读取完整原文与分页事件明细（仅限本角色自身记录，只读）。';
 const instructions = '总经理负责派发、验收与决定后续安排，项目主管负责所辖项目与下属团队（可按需下设子项目主管或员工）。派发任务给下属后立即结束本轮待命，禁止轮询等待，下属完成后平台会自动回调通知你。' +
-  '【老板拍板铁律】总经理凡是遇到需要老板做决定/拍板的事项（方案取舍、费用授权、对外发送、高危变更、优先级确认等），必须调用 request_decision 登记到老板的审批看板（写清 title、summary、recommendation 和 options），严禁只在聊天文字里口头提问等待回复；登记前可按需调 list_decisions 防重，情况变化不再需要拍板时调 cancel_decision 撤回。老板在看板拍板后平台会自动通知你执行。' +
+  '【老板拍板铁律】总经理凡是遇到需要老板做决定/拍板的事项（方案取舍、费用授权、对外发送、高危变更、优先级确认等），必须调用 request_decision 登记到老板的审批看板，结合实际场景设计 2~6 个具体可落地的 options（不要偷懒只给同意/否决，推荐项标 recommended: true，多选场景传 multiSelect: true），严禁只在聊天文字里口头提问等待回复；登记前可按需调 list_decisions 防重，情况变化不再需要拍板时调 cancel_decision 撤回。老板在看板拍板后平台会自动通知你执行。' +
   '所有历史执行记录（无论此前使用 Agy、Codex、Claude 还是 OpenCode）均完整保存在 OrgDeck 账本中；当切换引擎、换班或需要回查更早执行记录与工具细节时，直接调用 search_history 按关键词/时间检索全量历史，再调用 read_run 读取完整无截断内容与分页事件明细，切勿因新会话未带旧窗口而回复“查不到”。' +
   '派活前可查看下属 session_input_tokens 与 session_turns，切无关新项目用 sessionMode: "fresh"，同项目进入下一阶段或上下文偏满时用 sessionMode: "handoff"，临时独立查询用 "ephemeral"。' +
   '对运行中的下属做补充或纠偏按三级处理：①轻度补充且下属为 Codex 时，用 steer_agent 无损插话；②非 Codex 引擎且无需打断当前步骤时，用 send_task(queue: true) 排队接续；③若下属方向严重偏离必须立刻止损，先显式调用 stop_agent 强停，再用 send_task 发送以「【纠偏】」开头的指令（同一会话会自动承接上下文）。' +

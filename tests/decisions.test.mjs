@@ -23,7 +23,7 @@ test('GM decision approval board supports MCP request/list/cancel, manager 403 i
 
   // 1. Non-GM cannot register, list, or cancel boss decisions.
   const mgrBlocked = await mgrMcp.tool('request_decision', {
-    title: '越权请示', summary: '主管不应绕过总经理直接发给老板',
+    title: '越权请示', summary: '主管不应绕过总经理直接发给老板', options: ['方案A', '方案B'],
   });
   assert.equal(mgrBlocked.isError, true);
   assert.equal(mgrBlocked.value.status, 403);
@@ -32,14 +32,28 @@ test('GM decision approval board supports MCP request/list/cancel, manager 403 i
   assert.equal(mgrListBlocked.isError, true);
   assert.equal(mgrListBlocked.value.status, 403);
 
-  // 2. GM registers two decision items (one urgent with options, one simple).
+  // 1b. GM must supply at least 2 concrete options (no lazy empty options).
+  const missingOpts = await gmMcp.tool('request_decision', {
+    title: '缺少选项', summary: '测试必须传 options',
+  });
+  assert.equal(missingOpts.isError, true);
+  assert.equal(missingOpts.value.status, 400);
+
+  const singleOpt = await gmMcp.tool('request_decision', {
+    title: '只有一个选项', summary: '测试至少 2 个选项', options: ['唯一方案'],
+  });
+  assert.equal(singleOpt.isError, true);
+  assert.equal(singleOpt.value.status, 400);
+
+  // 2. GM registers two decision items (one urgent with recommended option, one multi-select).
   const created1 = await gmMcp.tool('request_decision', {
     title: '确认 212 服务器扩容方案',
     summary: '当前 SSD 占用 88%，需决定是否优先迁出冷数据到机械盘。',
-    recommendation: '推荐方案 A，零停机且成本最低。',
+    recommendation: '方案 A 零停机且成本最低。',
     options: [
-      { label: '方案 A：迁冷数据至机械盘', description: '约 20 分钟，无服务中断' },
+      { label: '方案 A：迁冷数据至机械盘', description: '约 20 分钟，无服务中断', recommended: true },
       '方案 B：直接采购新 SSD',
+      '方案 C：暂缓观察一周',
     ],
     urgency: 'high',
   });
@@ -47,18 +61,23 @@ test('GM decision approval board supports MCP request/list/cancel, manager 403 i
   const d1 = created1.value.decision;
   assert.equal(d1.status, 'pending');
   assert.equal(d1.urgency, 'high');
+  assert.equal(d1.multi_select, false);
   assert.deepEqual(d1.options, [
-    { label: '方案 A：迁冷数据至机械盘', description: '约 20 分钟，无服务中断' },
+    { label: '方案 A：迁冷数据至机械盘', description: '约 20 分钟，无服务中断', recommended: true },
     { label: '方案 B：直接采购新 SSD' },
+    { label: '方案 C：暂缓观察一周' },
   ]);
   assert.equal(created1.value.pendingCount, 1);
 
   const created2 = await gmMcp.tool('request_decision', {
-    title: '确认周报发送时间',
-    summary: '是否调整为每周五 17:00 自动发送？',
+    title: '确认首批上线站点范围',
+    summary: '请选择本周优先灰度放量的站点（可多选）。',
+    options: ['站点 A', '站点 B', '站点 C'],
+    multiSelect: true,
   });
   assert.equal(created2.isError, false);
   const d2 = created2.value.decision;
+  assert.equal(d2.multi_select, true);
 
   // 3. Agents API reflects pending_decisions count on GM.
   const agentsRes = await fetch(hub.url + '/api/agents');
@@ -111,10 +130,13 @@ test('GM decision approval board supports MCP request/list/cancel, manager 403 i
   });
   assert.equal(dupRes.status, 409);
 
-  // 7. Boss can also ignore/cancel a pending decision via REST without waking GM.
+  // 7. Boss can also submit multi-select choices or ignore/cancel a pending decision via REST without waking GM.
   const gmMcp2 = client(t, gmNextTurn.context);
   const created3 = await gmMcp2.tool('request_decision', {
-    title: '临时测试事项', summary: '测试忽略关闭',
+    title: '临时测试事项', summary: '测试忽略关闭', options: ['继续', '取消'],
+  });
+  const createdMulti = await gmMcp2.tool('request_decision', {
+    title: '挑选要开启的模块', summary: '可多选', options: ['模块甲', '模块乙', '模块丙'], multiSelect: true,
   });
   hub.finish(gm.id, { text: '按方案 A 执行' });
   await until(() => hub.db.getAgent(gm.id).status === 'idle');
@@ -128,11 +150,22 @@ test('GM decision approval board supports MCP request/list/cancel, manager 403 i
   assert.equal((await ignoreRes.json()).decision.status, 'cancelled');
   assert.equal(hub.turns.get(gm.id), undefined); // GM was NOT woken up
 
+  const multiRes = await fetch(hub.url + `/api/decisions/${createdMulti.value.decision.id}/decide`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ choices: ['模块甲', '模块丙'] }),
+  });
+  assert.equal(multiRes.status, 200);
+  assert.equal((await multiRes.json()).decision.decision_choice, '模块甲；模块丙');
+  await until(() => hub.turns.get(gm.id));
+  hub.finish(gm.id, { text: '已开启模块甲和模块丙' });
+  await until(() => hub.db.getAgent(gm.id).status === 'idle');
+
   // 8. Verify GET /api/decisions and SSE events.
   const allRes = await fetch(hub.url + '/api/decisions?status=all');
   assert.equal(allRes.status, 200);
   const allItems = await allRes.json();
-  assert.equal(allItems.length, 3);
+  assert.equal(allItems.length, 4);
   assert.ok(sseEvents.some(e => e.type === 'decision_created' && e.payload.decision.id === d1.id));
   assert.ok(sseEvents.some(e => e.type === 'decision_updated' && e.payload.decision.id === d1.id && e.payload.action === 'decided'));
 });

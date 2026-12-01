@@ -2990,10 +2990,10 @@ async function loadQuotaData({ refresh = false } = {}) {
   }
 }
 
-async function submitDecisionAction(id, { choice, note }, buttons) {
+async function submitDecisionAction(id, { choice, choices, note }, buttons) {
   for (const b of buttons) b.disabled = true;
   try {
-    const res = await api('/decisions/' + id + '/decide', 'POST', { choice, note });
+    const res = await api('/decisions/' + id + '/decide', 'POST', { choice, choices, note });
     draftDecisionNotes.delete(id);
     draftDecisionChoices.delete(id);
     notifyGlobal(res.queued ? '已拍板，指令已排入总经理队列' : '已拍板，总经理正在按决定执行', 'info');
@@ -3031,6 +3031,7 @@ function buildDecisionCard(item) {
   const tags = el('div', 'decision-tags');
   tags.append(el('span', 'decision-badge', (item.agent_name || '总经理') + ' · 请示拍板'));
   if (isHigh) tags.append(el('span', 'decision-urgency-badge', '紧急'));
+  if (item.multi_select) tags.append(el('span', 'decision-multi-badge', '可多选'));
   const headRight = el('div', 'decision-head-right');
   headRight.append(el('span', 'decision-time', formatChatTimestamp(item.created_at)));
   const chatBtn = el('button', 'act-btn decision-chat-btn', '去对话');
@@ -3045,75 +3046,89 @@ function buildDecisionCard(item) {
 
   if (item.recommendation) {
     const rec = el('div', 'decision-rec');
-    rec.append(el('span', 'decision-rec-label', '建议方案'), el('span', 'decision-rec-text', item.recommendation));
+    rec.append(el('span', 'decision-rec-label', '推荐理由'), el('span', 'decision-rec-text', item.recommendation));
     card.append(rec);
   }
 
   const options = Array.isArray(item.options) ? item.options : [];
+  const isMulti = Boolean(item.multi_select);
   const noteInput = el('input', 'approval-reason-input');
-  noteInput.placeholder = options.length ? '补充指示，或直接输入自定义决定（可选）' : '补充意见 / 指示（可选）';
+  noteInput.placeholder = '补充指示，或直接输入其他决定（可选）';
   bindDraftInput(noteInput, draftDecisionNotes, item.id);
 
   if (options.length) {
     const optWrap = el('div', 'decision-options');
-    let picked = draftDecisionChoices.get(item.id) ?? '';
+    const saved = draftDecisionChoices.get(item.id);
+    const pickedSet = new Set(Array.isArray(saved) ? saved : (saved ? [saved] : []));
     const optBtns = [];
     const confirmBtn = el('button', 'act-btn approve', '✓ 确认拍板');
     confirmBtn.type = 'button';
     const syncConfirm = () => {
-      confirmBtn.disabled = !picked && !noteInput.value.trim();
+      confirmBtn.disabled = pickedSet.size === 0 && !noteInput.value.trim();
+      confirmBtn.textContent = pickedSet.size === 0 && noteInput.value.trim()
+        ? '✓ 按我的指示执行'
+        : (isMulti && pickedSet.size > 0 ? `✓ 确认拍板（已选 ${pickedSet.size} 项）` : '✓ 确认拍板');
     };
     for (const opt of options) {
-      const btn = el('button', 'decision-opt-btn' + (picked === opt.label ? ' is-picked' : ''));
+      const btn = el('button', 'decision-opt-btn' + (pickedSet.has(opt.label) ? ' is-picked' : ''));
       btn.type = 'button';
-      btn.append(el('span', 'decision-opt-label', opt.label));
+      const labelRow = el('span', 'decision-opt-head');
+      labelRow.append(el('span', 'decision-opt-label', opt.label));
+      if (opt.recommended) labelRow.append(el('span', 'decision-opt-rec', '推荐'));
+      btn.append(labelRow);
       if (opt.description) btn.append(el('span', 'decision-opt-desc', opt.description));
       btn.onclick = () => {
-        picked = picked === opt.label ? '' : opt.label;
-        if (picked) draftDecisionChoices.set(item.id, picked);
+        if (isMulti) {
+          if (pickedSet.has(opt.label)) pickedSet.delete(opt.label);
+          else pickedSet.add(opt.label);
+        } else {
+          const already = pickedSet.has(opt.label);
+          pickedSet.clear();
+          if (!already) pickedSet.add(opt.label);
+        }
+        if (pickedSet.size) draftDecisionChoices.set(item.id, [...pickedSet]);
         else draftDecisionChoices.delete(item.id);
-        for (const other of optBtns) other.classList.toggle('is-picked', other === btn && Boolean(picked));
+        for (const [entryBtn, entryLabel] of optBtns) entryBtn.classList.toggle('is-picked', pickedSet.has(entryLabel));
         syncConfirm();
       };
-      optBtns.push(btn);
+      optBtns.push([btn, opt.label]);
       optWrap.append(btn);
     }
     card.append(optWrap);
     card.append(noteInput);
     noteInput.addEventListener('input', syncConfirm);
 
-    const rejectBtn = el('button', 'act-btn reject', '✕ 驳回 / 暂缓');
     const ignoreBtn = el('button', 'act-btn', '忽略');
-    rejectBtn.type = 'button';
     ignoreBtn.type = 'button';
     ignoreBtn.title = '仅关闭卡片，不向总经理派发消息';
-    const allBtns = [confirmBtn, rejectBtn, ignoreBtn];
+    const allBtns = [confirmBtn, ignoreBtn];
     confirmBtn.onclick = () => {
       const note = noteInput.value.trim();
-      const choice = picked || (note ? '自定义指示' : '');
-      if (!choice) return;
-      submitDecisionAction(item.id, { choice, note }, allBtns);
+      const choices = [...pickedSet];
+      if (!choices.length && !note) return;
+      submitDecisionAction(item.id, {
+        choices: choices.length ? choices : undefined,
+        choice: choices.length ? choices.join('；') : '自定义指示',
+        note,
+      }, allBtns);
     };
-    rejectBtn.onclick = () => submitDecisionAction(item.id, { choice: '驳回 / 暂缓执行', note: noteInput.value.trim() }, allBtns);
     ignoreBtn.onclick = () => cancelDecisionAction(item.id, allBtns);
     syncConfirm();
 
     const actions = el('div', 'act-actions');
-    actions.append(confirmBtn, rejectBtn, ignoreBtn);
+    actions.append(confirmBtn, ignoreBtn);
     card.append(actions);
   } else {
     card.append(noteInput);
-    const approveBtn = el('button', 'act-btn approve', '✓ 同意执行');
-    const rejectBtn = el('button', 'act-btn reject', '✕ 驳回');
+    const approveBtn = el('button', 'act-btn approve', '✓ 确认执行');
     const ignoreBtn = el('button', 'act-btn', '忽略');
-    for (const b of [approveBtn, rejectBtn, ignoreBtn]) b.type = 'button';
+    for (const b of [approveBtn, ignoreBtn]) b.type = 'button';
     ignoreBtn.title = '仅关闭卡片，不向总经理派发消息';
-    const allBtns = [approveBtn, rejectBtn, ignoreBtn];
-    approveBtn.onclick = () => submitDecisionAction(item.id, { choice: '同意', note: noteInput.value.trim() }, allBtns);
-    rejectBtn.onclick = () => submitDecisionAction(item.id, { choice: '驳回', note: noteInput.value.trim() }, allBtns);
+    const allBtns = [approveBtn, ignoreBtn];
+    approveBtn.onclick = () => submitDecisionAction(item.id, { choice: noteInput.value.trim() ? '自定义指示' : '同意', note: noteInput.value.trim() }, allBtns);
     ignoreBtn.onclick = () => cancelDecisionAction(item.id, allBtns);
     const actions = el('div', 'act-actions');
-    actions.append(approveBtn, rejectBtn, ignoreBtn);
+    actions.append(approveBtn, ignoreBtn);
     card.append(actions);
   }
 

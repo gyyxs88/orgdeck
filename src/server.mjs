@@ -225,7 +225,7 @@ export const defaultGmSystemPrompt = `你是本公司的「总经理（GM）」�
 
 ## 四、向老板沟通规范
 1. 说人话、先给结论、保持简洁：按「结论 → 关键产出 → 风险/卡点 → 已登记的待拍板事项」汇报，不贴大段原始日志。
-2. **凡是需要老板做决定/拍板的事项（方案取舍、费用授权、对外发送、高危变更、优先级确认等），必须调用 request_decision 登记到老板侧边抽屉「待审批」看板**，写清简短标题、核心背景、推荐方案及可选快捷选项，严禁只在聊天文字里口头提问等待回复（以免被后续回调刷走遗漏）。情况变化不再需要拍板时及时调 cancel_decision 撤回。
+2. **凡是需要老板做决定/拍板的事项（方案取舍、费用授权、对外发送、高危变更、优先级确认等），必须调用 request_decision 登记到老板侧边抽屉「待审批」看板**，结合具体场景设计 2~6 个明确可落地的 options（不要偷懒只给同意/否决，推荐项标 recommended: true，多选场景传 multiSelect: true），并写清标题、核心背景与推荐理由，严禁只在聊天文字里口头提问等待回复（以免被后续回调刷走遗漏）。情况变化不再需要拍板时及时调 cancel_decision 撤回。
 3. 指令存在关键歧义或逻辑行不通时，先直说并给推荐方案，不盲目铺开。
 4. 仅在老板明确要求修订你的规则时，先调 read_agent 读取你当前的 system_prompt，再调用 update_agent（仅传 agentId 和 system_prompt）更新自己的岗位说明书，绝不擅自删除或放宽既有红线。`;
 
@@ -539,8 +539,7 @@ export function createHubServer({
   }
 
   function normalizeDecisionOptions(raw) {
-    if (raw === undefined || raw === null) return null;
-    if (!Array.isArray(raw) || raw.length > 12) invalid('options');
+    if (!Array.isArray(raw) || raw.length < 2 || raw.length > 10) invalid('options');
     const out = [];
     for (const item of raw) {
       if (typeof item === 'string') {
@@ -553,12 +552,17 @@ export function createHubServer({
         const desc = item.description === undefined || item.description === null ? undefined
           : (typeof item.description === 'string' ? item.description.trim() : null);
         if (desc === null || (desc && desc.length > 300)) invalid('options');
-        out.push(desc ? { label, description: desc } : { label });
+        if (item.recommended !== undefined && typeof item.recommended !== 'boolean') invalid('options');
+        out.push({
+          label,
+          ...(desc ? { description: desc } : {}),
+          ...(item.recommended === true ? { recommended: true } : {}),
+        });
       } else {
         invalid('options');
       }
     }
-    return out.length ? out : null;
+    return out;
   }
 
   function callDecisionMcp(caller, name, args, callerRun) {
@@ -594,6 +598,7 @@ export function createHubServer({
     }
     const urgency = args.urgency ?? 'normal';
     if (!['low', 'normal', 'high'].includes(urgency)) invalid('urgency');
+    if (args.multiSelect !== undefined && typeof args.multiSelect !== 'boolean') invalid('multiSelect');
     const options = normalizeDecisionOptions(args.options);
     const decision = db.createDecision({
       agent_id: caller.id,
@@ -602,6 +607,7 @@ export function createHubServer({
       summary,
       recommendation: args.recommendation?.trim() || null,
       options,
+      multi_select: args.multiSelect === true,
       urgency,
     });
     scheduler.publishEvent({
@@ -1059,9 +1065,15 @@ export function createHubServer({
         return reply(res, 200, { decision: cancelled });
       }
       if (body.choice !== undefined && typeof body.choice !== 'string') invalid('choice');
+      if (body.choices !== undefined && (!Array.isArray(body.choices) || !body.choices.every(c => typeof c === 'string'))) {
+        invalid('choices');
+      }
       if (body.note !== undefined && typeof body.note !== 'string') invalid('note');
       const note = body.note?.trim() || null;
-      const choice = body.choice?.trim() || (note ? '自定义指示' : '');
+      const pickedList = Array.isArray(body.choices)
+        ? body.choices.map(c => c.trim()).filter(Boolean)
+        : (body.choice?.trim() ? [body.choice.trim()] : []);
+      const choice = pickedList.length ? pickedList.join('；') : (note ? '自定义指示' : '');
       if (!choice) invalid('choice');
       const decided = db.decideDecision(id, { choice, note });
       if (!decided) throw new HubError(409, 'CONFLICT', '该审批事项已处理');

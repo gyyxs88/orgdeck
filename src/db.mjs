@@ -139,6 +139,7 @@ export class HubDatabase {
         summary TEXT NOT NULL,
         recommendation TEXT,
         options_json TEXT,
+        multi_select INTEGER NOT NULL DEFAULT 0,
         urgency TEXT NOT NULL DEFAULT 'normal',
         status TEXT NOT NULL DEFAULT 'pending',
         decision_choice TEXT,
@@ -171,6 +172,9 @@ export class HubDatabase {
       this.#addColumns('schedules', {
         session_mode: "TEXT NOT NULL DEFAULT 'ephemeral'",
         one_shot: 'INTEGER NOT NULL DEFAULT 0',
+      });
+      this.#addColumns('decisions', {
+        multi_select: 'INTEGER NOT NULL DEFAULT 0',
       });
     });
   }
@@ -690,15 +694,16 @@ export class HubDatabase {
     if (row.options_json) {
       try { const parsed = JSON.parse(row.options_json); if (Array.isArray(parsed)) options = parsed; } catch {}
     }
-    return { ...row, options };
+    return { ...row, multi_select: Boolean(row.multi_select), options };
   }
 
-  createDecision({ agent_id, run_id = null, title, summary, recommendation = null, options = null, urgency = 'normal' }) {
+  createDecision({ agent_id, run_id = null, title, summary, recommendation = null, options = null, multi_select = false, urgency = 'normal' }) {
     const timestamp = now();
     const id = randomUUID();
     this.insert('decisions', {
       id, agent_id, run_id, title, summary, recommendation,
       options_json: Array.isArray(options) && options.length ? JSON.stringify(options) : null,
+      multi_select: multi_select ? 1 : 0,
       urgency, status: 'pending', created_at: timestamp, updated_at: timestamp,
     });
     return this.getDecision(id);
