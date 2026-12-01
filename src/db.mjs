@@ -308,11 +308,32 @@ export class HubDatabase {
     return this.sqlite.prepare('SELECT * FROM runs WHERE idempotency_key = ?').get(key);
   }
 
-  listRuns(agentId, limit = null) {
-    if (limit == null) {
-      return this.sqlite.prepare(`SELECT * FROM runs WHERE agent_id = ? ORDER BY ${runOrderAsc}`).all(agentId);
+  listRuns(agentId, limit = null, { before = null } = {}) {
+    const selectCols = `runs.*, EXISTS(SELECT 1 FROM events WHERE events.run_id = runs.id AND events.type IN ('thought', 'tool_call', 'tool_result', 'steer')) AS has_trace`;
+    if (before != null) {
+      const anchor = this.sqlite.prepare(`
+        SELECT rowid,
+          CASE WHEN status = 'queued' AND started_at IS NULL THEN 1 ELSE 0 END AS q_rank,
+          COALESCE(started_at, created_at) AS sort_at,
+          created_at
+        FROM runs WHERE id = ? AND agent_id = ?
+      `).get(before, agentId);
+      if (!anchor) return [];
+      const limitClause = limit == null ? '' : ' LIMIT ?';
+      const params = [agentId, anchor.q_rank, anchor.sort_at, anchor.created_at, anchor.rowid];
+      if (limit != null) params.push(limit);
+      return this.sqlite.prepare(`
+        SELECT ${selectCols} FROM runs
+        WHERE agent_id = ?
+          AND (CASE WHEN status = 'queued' AND started_at IS NULL THEN 1 ELSE 0 END,
+               COALESCE(started_at, created_at), created_at, rowid) < (?, ?, ?, ?)
+        ORDER BY ${runOrderDesc}${limitClause}
+      `).all(...params).reverse();
     }
-    return this.sqlite.prepare(`SELECT * FROM runs WHERE agent_id = ? ORDER BY ${runOrderDesc} LIMIT ?`)
+    if (limit == null) {
+      return this.sqlite.prepare(`SELECT ${selectCols} FROM runs WHERE agent_id = ? ORDER BY ${runOrderAsc}`).all(agentId);
+    }
+    return this.sqlite.prepare(`SELECT ${selectCols} FROM runs WHERE agent_id = ? ORDER BY ${runOrderDesc} LIMIT ?`)
       .all(agentId, limit).reverse();
   }
 

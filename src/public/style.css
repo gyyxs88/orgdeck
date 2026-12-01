@@ -1140,6 +1140,57 @@ dialog::backdrop {
   background: rgba(255, 255, 255, 0.08);
 }
 
+.history-load-bar {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 2px 0 8px;
+}
+.history-load-btn {
+  appearance: none;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-secondary);
+  font-size: 12px;
+  padding: 5px 14px;
+  border-radius: 99px;
+  cursor: pointer;
+  transition: background var(--transition), border-color var(--transition), color var(--transition);
+}
+.history-load-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+.history-load-status {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  user-select: none;
+}
+.lazy-trace-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px 3px 2px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color var(--transition), background var(--transition);
+}
+.lazy-trace-btn:hover:not(:disabled) {
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+}
+.lazy-trace-btn:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
 details.trace-group {
   background: transparent;
   border: 0;
@@ -3461,6 +3512,14 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
   color: #047857;
   background: rgba(5, 150, 105, 0.1);
   border-color: rgba(5, 150, 105, 0.25);
+}
+:root[data-theme="light"] .history-load-btn {
+  background: rgba(15, 23, 42, 0.03);
+  border-color: rgba(15, 23, 42, 0.12);
+}
+:root[data-theme="light"] .history-load-btn:hover {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.2);
 }
 :root[data-theme="light"] .turn-ephemeral-fold {
   background: rgba(15, 23, 42, 0.02);

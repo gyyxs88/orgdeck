@@ -24,8 +24,16 @@ let activeChatId = null;
 let listing = 0;
 let historyVersion = 0;
 let historyFrame;
+const CHAT_PAGE_SIZE = 15;
+const AUTO_TRACE_RECENT_COUNT = 4;
 let runs = new Map();
 let events = new Map();
+let historyHasMore = false;
+let historyLoadingMore = false;
+let historyScrollPreserve = null;
+let loadedEventsRuns = new Set();
+let loadingEventsRuns = new Set();
+let autoOpenTraceRuns = new Set();
 let editing;
 let sending = false;
 let pendingMessage;
@@ -469,6 +477,12 @@ function openChatModal(agentId) {
     removeDraftImages(draftImages);
     runs = new Map();
     events = new Map();
+    historyHasMore = false;
+    historyLoadingMore = false;
+    historyScrollPreserve = null;
+    loadedEventsRuns = new Set();
+    loadingEventsRuns = new Set();
+    autoOpenTraceRuns = new Set();
   }
   activeChatId = agentId;
   report();
@@ -600,20 +614,29 @@ function remember(event) {
   events.get(event.run_id).set(event.id, event);
 }
 
-async function loadHistory() {
-  const agentId = activeChatId;
-  if (!agentId) return;
-  const version = ++historyVersion;
-  const rows = await api('/agents/' + agentId + '/runs?limit=80');
-  if (activeChatId !== agentId || version !== historyVersion) return;
-  const snapshot = new Map(rows.map(run => [run.id, run]));
-  for (const [id, run] of runs) if (!snapshot.has(id) && run.status === 'running') snapshot.set(id, run);
-  runs = snapshot;
-  scheduleHistory();
-  const history = await Promise.all(rows.map(run => api('/runs/' + run.id + '/events')));
-  if (activeChatId !== agentId || version !== historyVersion) return;
-  for (const event of history.flat()) remember(event);
-  // Derive live session from merged events (preserves SSE session events that arrived while HTTP was in flight).
+function isFoldableRun(run, status = run.status) {
+  return (run.session_mode === 'ephemeral' || run.source === 'approval') &&
+    !['running', 'queued', 'pending_approval', 'failed'].includes(status);
+}
+
+function selectInitialEventRunIds(pageRows) {
+  const ids = new Set();
+  for (const run of pageRows) {
+    if (run.status === 'running') ids.add(run.id);
+  }
+  let recentCount = 0;
+  for (let i = pageRows.length - 1; i >= 0 && recentCount < AUTO_TRACE_RECENT_COUNT; i--) {
+    const run = pageRows[i];
+    if (isFoldableRun(run)) continue;
+    recentCount++;
+    if (!loadedEventsRuns.has(run.id) && (run.has_trace || run.status !== 'completed')) {
+      ids.add(run.id);
+    }
+  }
+  return [...ids];
+}
+
+function deriveLiveSessionForChat(agentId) {
   let derived = null;
   for (const run of runs.values()) {
     if (run.status !== 'running' || run.session_mode === 'ephemeral') continue;
@@ -627,8 +650,133 @@ async function loadHistory() {
   }
   if (derived) liveSessionIds.set(agentId, derived);
   else if (!runs.size || ![...runs.values()].some(r => r.status === 'running')) liveSessionIds.delete(agentId);
+}
+
+async function fetchRunsEvents(agentId, runIds, version = null) {
+  if (!runIds.length) return;
+  const results = await Promise.all(runIds.map(async id => ({ id, list: await api('/runs/' + id + '/events') })));
+  if (activeChatId !== agentId || (version !== null && version !== historyVersion)) return;
+  for (const { id, list } of results) {
+    for (const event of list) remember(event);
+    const run = runs.get(id);
+    if (run && run.status !== 'running') loadedEventsRuns.add(id);
+  }
+}
+
+async function loadHistory() {
+  const agentId = activeChatId;
+  if (!agentId) return;
+  const version = ++historyVersion;
+  const rows = await api('/agents/' + agentId + '/runs?limit=' + (CHAT_PAGE_SIZE + 1));
+  if (activeChatId !== agentId || version !== historyVersion) return;
+  const hasMoreLatest = rows.length > CHAT_PAGE_SIZE;
+  const latestPage = hasMoreLatest ? rows.slice(rows.length - CHAT_PAGE_SIZE) : rows;
+  const wasEmpty = runs.size === 0;
+  if (wasEmpty) {
+    historyHasMore = hasMoreLatest;
+    runs = new Map(latestPage.map(run => [run.id, run]));
+  } else {
+    if (runs.size <= CHAT_PAGE_SIZE) historyHasMore = hasMoreLatest;
+    const latestMap = new Map(latestPage.map(run => [run.id, run]));
+    const merged = new Map();
+    for (const [id, oldRun] of runs) {
+      if (latestMap.has(id)) {
+        merged.set(id, latestMap.get(id));
+        latestMap.delete(id);
+      } else {
+        merged.set(id, oldRun);
+      }
+    }
+    for (const [id, newRun] of latestMap) merged.set(id, newRun);
+    runs = merged;
+  }
+  scheduleHistory();
+
+  const eventRunIds = selectInitialEventRunIds(latestPage);
+  await fetchRunsEvents(agentId, eventRunIds, version);
+  if (activeChatId !== agentId || version !== historyVersion) return;
+  deriveLiveSessionForChat(agentId);
   renderChatHeader(false);
   scheduleHistory();
+}
+
+async function loadOlderHistory() {
+  const agentId = activeChatId;
+  if (!agentId || !historyHasMore || historyLoadingMore || !runs.size) return;
+  const oldestRunId = runs.keys().next().value;
+  if (!oldestRunId) return;
+  historyLoadingMore = true;
+  updateHistoryLoadBar();
+  try {
+    const rows = await api('/agents/' + agentId + '/runs?before=' + encodeURIComponent(oldestRunId) + '&limit=' + (CHAT_PAGE_SIZE + 1));
+    if (activeChatId !== agentId) return;
+    historyHasMore = rows.length > CHAT_PAGE_SIZE;
+    const olderPage = historyHasMore ? rows.slice(rows.length - CHAT_PAGE_SIZE) : rows;
+    if (olderPage.length) {
+      const merged = new Map();
+      for (const run of olderPage) merged.set(run.id, run);
+      for (const [id, run] of runs) if (!merged.has(id)) merged.set(id, run);
+      runs = merged;
+      const historyEl = $('history');
+      historyScrollPreserve = { prevScrollHeight: historyEl.scrollHeight, prevScrollTop: historyEl.scrollTop };
+      historyLoadingMore = false;
+      renderHistory();
+      const runningIds = olderPage.filter(r => r.status === 'running').map(r => r.id);
+      if (runningIds.length) {
+        await fetchRunsEvents(agentId, runningIds);
+        if (activeChatId === agentId) scheduleHistory();
+      }
+    }
+  } catch (error) {
+    report(error);
+  } finally {
+    if (historyLoadingMore) {
+      historyLoadingMore = false;
+      updateHistoryLoadBar();
+    }
+  }
+}
+
+async function loadRunEventsOnDemand(runId, { autoOpen = true } = {}) {
+  const agentId = activeChatId;
+  if (!agentId || !runId || loadedEventsRuns.has(runId) || loadingEventsRuns.has(runId)) return;
+  loadingEventsRuns.add(runId);
+  scheduleHistory();
+  try {
+    const list = await api('/runs/' + runId + '/events');
+    if (activeChatId !== agentId) return;
+    for (const event of list) remember(event);
+    loadedEventsRuns.add(runId);
+    if (autoOpen) autoOpenTraceRuns.add(runId);
+  } catch (error) {
+    report(error);
+  } finally {
+    loadingEventsRuns.delete(runId);
+    if (activeChatId === agentId) scheduleHistory();
+  }
+}
+
+function updateHistoryLoadBar() {
+  const bar = $('history')?.querySelector('.history-load-bar');
+  if (!bar) return;
+  if (historyLoadingMore) {
+    bar.replaceChildren(el('span', 'history-load-status', '正在加载更早对话…'));
+  } else if (historyHasMore) {
+    const btn = el('button', 'history-load-btn', '↑ 加载更早对话');
+    btn.type = 'button';
+    btn.onclick = () => loadOlderHistory();
+    bar.replaceChildren(btn);
+  } else {
+    bar.replaceChildren(el('span', 'history-load-status', '已加载全部历史对话'));
+  }
+}
+
+function maybeLoadOlderHistory() {
+  const historyEl = $('history');
+  if (!historyEl || !$('chat-dialog')?.open) return;
+  if (historyEl.scrollTop < 120 && historyHasMore && !historyLoadingMore && runs.size > 0) {
+    loadOlderHistory();
+  }
 }
 
 function scheduleHistory() {
@@ -702,7 +850,10 @@ function buildPromptBubble(run) {
   return wrap;
 }
 
-$('history').addEventListener('scroll', updateScrollBottomBtn, { passive: true });
+$('history').addEventListener('scroll', () => {
+  updateScrollBottomBtn();
+  maybeLoadOlderHistory();
+}, { passive: true });
 $('scroll-bottom-btn').onclick = () => {
   const history = $('history');
   history.scrollTo({ top: history.scrollHeight, behavior: 'smooth' });
@@ -856,6 +1007,21 @@ function renderHistory() {
     article.append(userBlock);
 
     const assistantBlock = el('div', 'turn-assistant-block');
+    const shouldShowLazyTrace = Boolean(
+      run.has_trace &&
+      !loadedEventsRuns.has(run.id) &&
+      !['running', 'queued', 'pending_approval'].includes(status) &&
+      !records.some(e => e.type === 'thought' || e.type === 'tool_call' || e.type === 'tool_result' || e.type === 'steer')
+    );
+    if (shouldShowLazyTrace) {
+      const loading = loadingEventsRuns.has(run.id);
+      const lazyBtn = el('button', 'lazy-trace-btn', loading ? '正在加载思考与工具过程…' : '▸ 查看思考与工具过程');
+      lazyBtn.type = 'button';
+      lazyBtn.disabled = loading;
+      lazyBtn.onclick = () => loadRunEventsOnDemand(run.id, { autoOpen: true });
+      assistantBlock.append(lazyBtn);
+    }
+    const autoOpenThisRun = autoOpenTraceRuns.has(run.id);
     for (const block of timeline) {
       if (block.kind === 'text') {
         const md = renderMarkdown(block.text);
@@ -876,7 +1042,7 @@ function renderHistory() {
         const group = el('details', 'trace-group');
         group.dataset.key = groupKey;
         group.dataset.active = isTraceActive ? '1' : '0';
-        if (!prevGroup) group.open = isTraceActive;
+        if (!prevGroup) group.open = isTraceActive || autoOpenThisRun;
         else if (prevGroup.wasActive && !isTraceActive) group.open = false;
         else group.open = prevGroup.open;
 
@@ -1007,13 +1173,17 @@ function renderHistory() {
 
     if (assistantBlock.childNodes.length) article.append(assistantBlock);
 
-    const isEphemeralFoldable = (run.session_mode === 'ephemeral' || run.source === 'approval') &&
-      !['running', 'queued', 'pending_approval', 'failed'].includes(status);
+    const isEphemeralFoldable = isFoldableRun(run, status);
     if (isEphemeralFoldable) {
       const fold = el('details', 'turn turn-ephemeral-fold');
       const foldKey = 'ephemeral:' + run.id;
       fold.dataset.key = foldKey;
       fold.open = openEphemeralKeys.has(foldKey);
+      fold.addEventListener('toggle', () => {
+        if (fold.open && run.has_trace && !loadedEventsRuns.has(run.id)) {
+          loadRunEventsOnDemand(run.id, { autoOpen: false });
+        }
+      });
       const summary = el('summary', 'ephemeral-fold-summary');
       const tag = el('span', 'ephemeral-fold-tag', runSources[run.source] ?? run.source);
       tag.dataset.source = run.source;
@@ -1033,14 +1203,39 @@ function renderHistory() {
     } else {
       turns.push(article);
     }
+    if (autoOpenThisRun) autoOpenTraceRuns.delete(run.id);
   }
 
-  history.replaceChildren(...(turns.length ? turns : [renderEmptyState()]));
+  const children = [];
+  if (turns.length && (historyHasMore || historyLoadingMore || runs.size >= CHAT_PAGE_SIZE)) {
+    const bar = el('div', 'history-load-bar');
+    if (historyLoadingMore) {
+      bar.append(el('span', 'history-load-status', '正在加载更早对话…'));
+    } else if (historyHasMore) {
+      const btn = el('button', 'history-load-btn', '↑ 加载更早对话');
+      btn.type = 'button';
+      btn.onclick = () => loadOlderHistory();
+      bar.append(btn);
+    } else {
+      bar.append(el('span', 'history-load-status', '已加载全部历史对话'));
+    }
+    children.push(bar);
+  }
+  if (turns.length) children.push(...turns);
+  else children.push(renderEmptyState());
+
+  history.replaceChildren(...children);
   for (const { list, prevGroup, isTraceActive } of traceListsToRestore) {
     if (isTraceActive && (!prevGroup || prevGroup.atBottom)) list.scrollTop = list.scrollHeight;
     else if (prevGroup) list.scrollTop = prevGroup.scrollTop;
   }
-  history.scrollTop = follow ? history.scrollHeight : scrollPos;
+  if (historyScrollPreserve) {
+    const { prevScrollHeight, prevScrollTop } = historyScrollPreserve;
+    historyScrollPreserve = null;
+    history.scrollTop = prevScrollTop + (history.scrollHeight - prevScrollHeight);
+  } else {
+    history.scrollTop = follow ? history.scrollHeight : scrollPos;
+  }
   restoreFocusState(history, focusState);
   updateScrollBottomBtn();
 }

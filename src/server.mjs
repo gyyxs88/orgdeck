@@ -914,7 +914,13 @@ export function createHubServer({
           if (!Number.isSafeInteger(limit) || limit < 1) invalid('limit');
           limit = Math.min(limit, 500);
         }
-        return reply(res, 200, db.listRuns(id, limit));
+        const rawBefore = url.searchParams.get('before');
+        let before = null;
+        if (rawBefore !== null) {
+          before = rawBefore.trim();
+          if (!before) invalid('before');
+        }
+        return reply(res, 200, db.listRuns(id, limit, { before }));
       }
       if (method === 'POST' && action === 'send') {
         const body = await readBody(req);

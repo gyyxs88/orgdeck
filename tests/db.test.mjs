@@ -114,3 +114,32 @@ test('listRuns and recentRuns sort by execution order so prepended handoff runs 
   assert.deepEqual(db.listRuns(agent.id, 10).map(r => r.id), [handoffRun.id, taskRun.id]);
   assert.deepEqual(db.recentRuns(agent.id, 10).map(r => r.id), [taskRun.id, handoffRun.id]);
 });
+
+test('listRuns supports before cursor pagination without duplicates and reports has_trace accurately', t => {
+  const db = database(t)();
+  const agent = db.createAgent({ name: '总经理', role: 'gm', cwd, engine: 'agy' });
+  const created = [];
+  for (let i = 1; i <= 5; i++) {
+    const run = db.createRun({ agent_id: agent.id, source: 'user', prompt: '轮次 ' + i, status: 'completed' });
+    db.updateRun(run.id, { started_at: `2026-12-01T00:0${i}:00.000Z`, finished_at: `2026-12-01T00:0${i}:10.000Z` });
+    if (i === 2) db.appendEvent(run, 1, 'tool_call', { name: 'read_file' });
+    if (i === 4) db.appendEvent(run, 1, 'thought', { text: 'thinking' });
+    if (i === 5) db.appendEvent(run, 1, 'final', { text: 'done' });
+    created.push(run);
+  }
+
+  const page1 = db.listRuns(agent.id, 2);
+  assert.deepEqual(page1.map(r => r.id), [created[3].id, created[4].id]);
+  assert.deepEqual(page1.map(r => r.has_trace), [1, 0]);
+
+  const page2 = db.listRuns(agent.id, 2, { before: page1[0].id });
+  assert.deepEqual(page2.map(r => r.id), [created[1].id, created[2].id]);
+  assert.deepEqual(page2.map(r => r.has_trace), [1, 0]);
+
+  const page3 = db.listRuns(agent.id, 2, { before: page2[0].id });
+  assert.deepEqual(page3.map(r => r.id), [created[0].id]);
+
+  const page4 = db.listRuns(agent.id, 2, { before: page3[0].id });
+  assert.deepEqual(page4, []);
+  assert.deepEqual(db.listRuns(agent.id, 2, { before: 'nonexistent' }), []);
+});
