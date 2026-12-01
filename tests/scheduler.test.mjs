@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { createAdapterFactory } from '../src/adapters/index.mjs';
+import { OpenCodeAdapter } from '../src/adapters/opencode.mjs';
 import { spawnWithPrompt } from '../src/adapters/process-utils.mjs';
 import { createHubServer } from '../src/server.mjs';
 
@@ -262,4 +263,54 @@ test('mid-turn usage events update run and agent token totals live without persi
   await finished;
   assert.equal(db.getRun(run.id).total_tokens, 2300);
   assert.equal(db.listAgents().find(a => a.id === agent.id).total_tokens, 2300);
+});
+
+test('OpenCode background_wait settles as completed after timeout when idle, but cancels timer when new progress arrives', async t => {
+  const openCode = new OpenCodeAdapter();
+  const script = String.raw`
+    const mode = require('node:fs').readFileSync(0, 'utf8').trim();
+    const emit = obj => console.log(JSON.stringify(obj));
+    emit({ type: 'text', sessionID: 'ses_bg', part: { id: 'p1', text: '第一段交付报告' } });
+    emit({ type: 'step_finish', sessionID: 'ses_bg', part: { reason: 'stop', tokens: { input: 100, output: 50, total: 150 } } });
+    emit({ type: 'background_wait', sessionID: 'ses_bg', jobs: [{ id: 'sh_1', kind: 'shell', title: 'python run_candidate.py' }] });
+    if (mode === 'daemon') {
+      setInterval(() => {}, 10000);
+    } else {
+      setTimeout(() => {
+        emit({ type: 'text', sessionID: 'ses_bg', part: { id: 'p2', text: '后台测试已完成并汇总' } });
+        emit({ type: 'step_finish', sessionID: 'ses_bg', part: { reason: 'stop', tokens: { input: 20, output: 30, total: 50 } } });
+        process.exit(0);
+      }, 120);
+    }
+  `;
+  const mockOpenCodeAdapter = {
+    start: (_agent, prompt) => spawnWithPrompt(process.execPath, ['-e', script], { input: prompt }),
+    createParser: () => openCode.createParser(),
+  };
+
+  const { db, scheduler } = fixture(t, { opencode: mockOpenCodeAdapter });
+  scheduler.backgroundWaitTimeoutMs = 300;
+  const worker = db.createAgent({ name: '远端员工', role: 'worker', engine: 'opencode', cwd });
+
+  // Case 1: daemon stays alive forever -> settles cleanly as completed after backgroundWaitTimeoutMs
+  const done1 = new Promise(resolve => {
+    const off = scheduler.onRunFinished(run => { off(); resolve(run); });
+  });
+  const { run: run1 } = scheduler.sendTask(worker.id, 'daemon');
+  const finished1 = await done1;
+  assert.equal(finished1.id, run1.id);
+  assert.equal(finished1.status, 'completed');
+  assert.equal(finished1.final_text, '第一段交付报告');
+  assert.equal(db.getAgent(worker.id).status, 'idle');
+  assert.ok(db.listEvents(run1.id).some(e => e.type === 'thought' && e.payload_json.includes('python run_candidate.py')));
+
+  // Case 2: real background job finishes before timeout -> cancels timer and captures later text
+  const done2 = new Promise(resolve => {
+    const off = scheduler.onRunFinished(run => { off(); resolve(run); });
+  });
+  const { run: run2 } = scheduler.sendTask(worker.id, 'normal-job');
+  const finished2 = await done2;
+  assert.equal(finished2.id, run2.id);
+  assert.equal(finished2.status, 'completed');
+  assert.match(finished2.final_text, /后台测试已完成并汇总/);
 });

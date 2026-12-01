@@ -57,6 +57,10 @@ export class OpenCodeAdapter {
         // The CLI reports tool_use once, after completing the tool.
         output.push({ type: 'tool_call', payload: { tool: part.tool, callID: part.callID, input: part.state?.input } });
         output.push({ type: 'tool_result', payload: part });
+      } else if (type === 'background_wait') {
+        const jobs = Array.isArray(event.jobs) ? event.jobs : [];
+        const summary = jobs.map(job => job?.title || job?.id).filter(Boolean).join('；');
+        output.push({ type: 'background_wait', payload: { jobs, summary } });
       } else if (type === 'error' || (type === 'step_finish' && part?.reason === 'error')) {
         const error = event.error ?? part?.error;
         const message = error?.data?.message ?? error?.message ?? event.message ??

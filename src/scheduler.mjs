@@ -58,9 +58,13 @@ export class AgentScheduler {
   #autoHandoffTurns = 0;
   #handoffAttempted = new Set();
 
-  constructor(db, { logDir, uploadDir = resolve(logDir, '../uploads'), getAdapter = createAdapterFactory(), getHubContext }) {
+  constructor(db, {
+    logDir, uploadDir = resolve(logDir, '../uploads'), getAdapter = createAdapterFactory(), getHubContext,
+    backgroundWaitTimeoutMs = 90_000,
+  }) {
     this.db = db;
     this.logDir = resolve(logDir);
+    this.backgroundWaitTimeoutMs = backgroundWaitTimeoutMs;
     this.getAdapter = engine => {
       const adapter = getAdapter(engine);
       if (adapter.interactive === true && typeof adapter.runTurn === 'function' && !this.#interactiveAdapters.has(adapter)) {
@@ -812,7 +816,18 @@ export class AgentScheduler {
           const child = active.child = adapter.start(agent, effectivePrompt, { hubContext, attachments, runId: active.run.id });
           let spawnError;
           child.on('error', error => { spawnError = error; });
-          const closed = new Promise(resolve => child.once('close', resolve));
+          let forceClose;
+          const closed = new Promise(resolve => {
+            forceClose = resolve;
+            child.once('close', resolve);
+          });
+          let backgroundWaitTimer;
+          let settledByBackgroundWait = false;
+          const clearBackgroundWait = () => {
+            if (!backgroundWaitTimer) return;
+            clearTimeout(backgroundWaitTimer);
+            backgroundWaitTimer = undefined;
+          };
           const stdout = async () => {
             for await (const { line, value } of readNdjson(child.stdout)) {
               logWrite(line);
@@ -821,6 +836,35 @@ export class AgentScheduler {
                   this.#recordUsage(agent, active, payload?.usage ?? payload);
                   continue;
                 }
+                if (type === 'background_wait') {
+                  const detail = payload?.summary ? `：${payload.summary}` : '';
+                  const secs = Math.max(1, Math.round(this.backgroundWaitTimeoutMs / 1000));
+                  this.#record(active, 'thought', {
+                    text: `等待后台进程退出${detail}（若为常驻服务，${secs} 秒无新进展将按当前最终回复自动完成本轮）`,
+                  });
+                  if (final && this.backgroundWaitTimeoutMs > 0 && !active.stopping) {
+                    clearBackgroundWait();
+                    backgroundWaitTimer = setTimeout(() => {
+                      backgroundWaitTimer = undefined;
+                      if (active.stopping || active.abandoned || !final) return;
+                      settledByBackgroundWait = true;
+                      try { child.stdin?.end(); } catch { /* ignore */ }
+                      if (child.pid) {
+                        void killProcessTree(child.pid).catch(console.error);
+                      }
+                      void settlesWithin(closed, 2000).then(exited => {
+                        if (exited) return;
+                        try { child.stdout?.destroy(); } catch { /* ignore */ }
+                        try { child.stderr?.destroy(); } catch { /* ignore */ }
+                        try { child.unref?.(); } catch { /* ignore */ }
+                        forceClose(0);
+                      });
+                    }, this.backgroundWaitTimeoutMs);
+                    backgroundWaitTimer.unref?.();
+                  }
+                  continue;
+                }
+                if (['text', 'thought', 'tool_call', 'tool_result', 'error'].includes(type)) clearBackgroundWait();
                 if (type === 'session') sessionId = payload.sessionId;
                 if (type === 'error') {
                   lastDiagnostic = payload.message || lastDiagnostic;
@@ -839,15 +883,24 @@ export class AgentScheduler {
           };
           const readOutput = async read => {
             try { await read(); } catch (error) {
-              failure = error.message;
+              if (!settledByBackgroundWait) failure = error.message;
               if (child.pid) await killProcessTree(child.pid).catch(console.error);
             }
           };
-          [exitCode] = await Promise.all([closed, readOutput(stdout), readOutput(stderr)]);
-          if (spawnError) failure = spawnError.message;
-          if ((!final || exitCode !== 0) && !failure) {
-            failure = lastDiagnostic || lastStderr || child.inputError?.message ||
-              (exitCode === 0 ? 'CLI exited without a final event' : 'CLI exit code: ' + exitCode);
+          try {
+            [exitCode] = await Promise.all([closed, readOutput(stdout), readOutput(stderr)]);
+          } finally {
+            clearBackgroundWait();
+          }
+          if (settledByBackgroundWait && final && !active.stopping) {
+            exitCode = 0;
+            failure = undefined;
+          } else {
+            if (spawnError) failure = spawnError.message;
+            if ((!final || exitCode !== 0) && !failure) {
+              failure = lastDiagnostic || lastStderr || child.inputError?.message ||
+                (exitCode === 0 ? 'CLI exited without a final event' : 'CLI exit code: ' + exitCode);
+            }
           }
         }
       }
