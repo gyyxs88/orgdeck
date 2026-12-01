@@ -1,7 +1,16 @@
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { killProcessTree, readNdjson, spawnPiped } from './adapters/process-utils.mjs';
 
+const execFileAsync = promisify(execFile);
 const defaultTimeoutMs = 8000;
 const defaultCacheTtlMs = 60 * 1000;
+export const defaultUsageMonitorScript = () =>
+  process.env.ORGDECK_USAGE_MONITOR_SCRIPT ||
+  join(homedir(), '.gemini', 'config', 'plugins', 'usage-monitor', 'sidecars', 'panel', 'cli-statusline.mjs');
 
 export function formatWindowLabel(minutes) {
   if (!Number.isFinite(minutes) || minutes <= 0) return '周期额度';
@@ -134,38 +143,142 @@ export async function probeCodexRateLimits({ command = 'codex', env = process.en
 }
 
 const unsupportedEngines = [
-  { engine: 'agy', supported: false, note: '官方 CLI / ACP 暂未开放云端剩余配额接口，下方按本地消耗统计' },
   { engine: 'claude', supported: false, note: '官方无头 CLI 暂未开放云端剩余配额接口，下方按本地消耗统计' },
   { engine: 'opencode', supported: false, note: '按外部 API 计费，无固定订阅窗口，下方按本地消耗统计' },
 ];
 
+function agyWindowFromRemaining(key, label, remainingPct, resetsAt, windowDurationMins) {
+  if (!Number.isFinite(remainingPct)) return null;
+  const clampedRem = Math.max(0, Math.min(100, remainingPct));
+  const usedPercent = Math.max(0, Math.min(100, Math.round(100 - clampedRem)));
+  const parsedReset = typeof resetsAt === 'string' && !Number.isNaN(Date.parse(resetsAt))
+    ? new Date(resetsAt).toISOString()
+    : null;
+  return { key, label, usedPercent, windowDurationMins, resetsAt: parsedReset };
+}
+
+export function normalizeAgyUsageMonitorQuota(raw) {
+  const pools = Array.isArray(raw?.quotas?.pools) ? raw.quotas.pools.filter(p => p && typeof p === 'object') : [];
+  if (!pools.length) {
+    return {
+      engine: 'agy',
+      supported: true,
+      ok: false,
+      planType: null,
+      ordinaryUsageAllowed: null,
+      spendControlReached: false,
+      rateLimitReachedType: null,
+      windows: [],
+      extraBuckets: [],
+      credits: null,
+      resetCreditsAvailable: 0,
+      error: 'usage-monitor 未返回实时配额池数据（请确认 Antigravity 已登录运行）',
+    };
+  }
+  const primaryIdx = pools.findIndex(p => /^gemini$/i.test(String(p.poolKey ?? '').trim()));
+  const mainPool = pools[primaryIdx >= 0 ? primaryIdx : 0];
+  const mainPrefix = mainPool.poolKey ? `${mainPool.poolKey} · ` : '';
+  const toWindows = (pool, prefix = '') => [
+    agyWindowFromRemaining('primary', `${prefix}5 小时窗口`, pool.remaining5hPct, pool.reset5h, 300),
+    agyWindowFromRemaining('secondary', `${prefix}7 天窗口`, pool.remainingWeeklyPct, pool.resetWeekly, 10080),
+  ].filter(Boolean);
+
+  const windows = toWindows(mainPool, mainPrefix);
+  const extraBuckets = [];
+  for (const pool of pools) {
+    if (pool === mainPool) continue;
+    const itemWindows = toWindows(pool);
+    if (itemWindows.length) {
+      extraBuckets.push({ id: String(pool.poolKey || 'pool'), name: String(pool.poolKey || '附加池'), windows: itemWindows });
+    }
+  }
+  const limited = windows.some(w => w.usedPercent >= 100);
+  return {
+    engine: 'agy',
+    supported: true,
+    ok: true,
+    planType: null,
+    ordinaryUsageAllowed: !limited,
+    spendControlReached: false,
+    rateLimitReachedType: limited ? 'quota_exhausted' : null,
+    windows,
+    extraBuckets,
+    credits: null,
+    resetCreditsAvailable: 0,
+    error: null,
+  };
+}
+
+export async function probeAgyQuota({
+  scriptPath = defaultUsageMonitorScript(),
+  execPath = process.execPath,
+  env = process.env,
+  timeoutMs = defaultTimeoutMs,
+} = {}) {
+  if (!scriptPath || !existsSync(scriptPath)) {
+    return { engine: 'agy', supported: false, note: '未检测到 usage-monitor 插件，下方按本地消耗统计' };
+  }
+  try {
+    const { stdout } = await execFileAsync(execPath, [scriptPath, '--json'], {
+      timeout: timeoutMs, env, windowsHide: true, maxBuffer: 2 * 1024 * 1024,
+    });
+    const lines = String(stdout ?? '').trim().split(/\r?\n/).filter(Boolean);
+    let parsed = null;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try { parsed = JSON.parse(lines[i]); break; } catch { /* ignore non-json diagnostic line */ }
+    }
+    if (!parsed || typeof parsed !== 'object') throw new Error('usage-monitor 未返回有效 JSON 快照');
+    return normalizeAgyUsageMonitorQuota(parsed);
+  } catch (error) {
+    return {
+      engine: 'agy',
+      supported: true,
+      ok: false,
+      planType: null,
+      ordinaryUsageAllowed: null,
+      spendControlReached: false,
+      rateLimitReachedType: null,
+      windows: [],
+      extraBuckets: [],
+      credits: null,
+      resetCreditsAvailable: 0,
+      error: error.message || '查询 Agy 配额失败',
+    };
+  }
+}
+
 export function createQuotaService({
   readCodexRateLimits = probeCodexRateLimits,
+  readAgyQuota = probeAgyQuota,
   cacheTtlMs = defaultCacheTtlMs,
 } = {}) {
-  let cached = null;
-  let expiresAt = 0;
-  let pending = null;
-
-  async function getCodexQuota(refresh = false) {
-    if (!refresh && cached && Date.now() < expiresAt) return cached;
-    pending ??= Promise.resolve().then(() => readCodexRateLimits()).then(result => {
-      const entry = { ...result, fetchedAt: new Date().toISOString() };
-      if (entry.ok) {
-        cached = entry;
-        expiresAt = Date.now() + cacheTtlMs;
-      }
-      return entry;
-    }).catch(error => ({
-      engine: 'codex', supported: true, ok: false, windows: [], extraBuckets: [],
-      credits: null, resetCreditsAvailable: 0, error: error.message, fetchedAt: new Date().toISOString(),
-    })).finally(() => { pending = null; });
-    return pending;
+  function cachedProbe(engine, reader) {
+    let cached = null;
+    let expiresAt = 0;
+    let pending = null;
+    return async (refresh = false) => {
+      if (!refresh && cached && Date.now() < expiresAt) return cached;
+      pending ??= Promise.resolve().then(() => reader()).then(result => {
+        const entry = { ...result, fetchedAt: new Date().toISOString() };
+        if (entry.ok || entry.supported === false) {
+          cached = entry;
+          expiresAt = Date.now() + cacheTtlMs;
+        }
+        return entry;
+      }).catch(error => ({
+        engine, supported: true, ok: false, windows: [], extraBuckets: [],
+        credits: null, resetCreditsAvailable: 0, error: error.message, fetchedAt: new Date().toISOString(),
+      })).finally(() => { pending = null; });
+      return pending;
+    };
   }
 
+  const getCodexQuota = cachedProbe('codex', readCodexRateLimits);
+  const getAgyQuota = cachedProbe('agy', readAgyQuota);
+
   async function getEnginesQuota({ refresh = false } = {}) {
-    const codex = await getCodexQuota(refresh);
-    return [codex, ...unsupportedEngines];
+    const [codex, agy] = await Promise.all([getCodexQuota(refresh), getAgyQuota(refresh)]);
+    return [codex, agy, ...unsupportedEngines];
   }
 
   return { getEnginesQuota };

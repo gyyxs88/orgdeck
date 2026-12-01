@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { createQuotaService, formatWindowLabel, normalizeCodexRateLimits } from '../src/quota.mjs';
+import {
+  createQuotaService, formatWindowLabel, normalizeAgyUsageMonitorQuota, normalizeCodexRateLimits, probeAgyQuota,
+} from '../src/quota.mjs';
 import { testHub } from './fixtures/hub.mjs';
 
 test('normalizeCodexRateLimits parses primary, secondary, extra buckets, credits and reset credits', () => {
@@ -40,6 +45,14 @@ test('GET /api/quota caches live probe, supports refresh and aggregates usage by
   let probes = 0;
   const quotaService = createQuotaService({
     cacheTtlMs: 60_000,
+    readAgyQuota: async () => normalizeAgyUsageMonitorQuota({
+      quotas: {
+        pools: [
+          { poolKey: 'Gemini', remaining5hPct: 85.7, remainingWeeklyPct: 95.7, reset5h: '2026-12-01T11:21:34Z', resetWeekly: '2026-12-08T06:21:34Z' },
+          { poolKey: 'Claude & GPT', remaining5hPct: 100, remainingWeeklyPct: 80, reset5h: null, resetWeekly: '2026-12-03T04:18:47Z' },
+        ],
+      },
+    }),
     readCodexRateLimits: async () => {
       probes++;
       return normalizeCodexRateLimits({
@@ -97,6 +110,14 @@ test('transient quota probe failure is not cached and historical usage keeps eng
   let attempts = 0;
   const quotaService = createQuotaService({
     cacheTtlMs: 60_000,
+    readAgyQuota: async () => normalizeAgyUsageMonitorQuota({
+      quotas: {
+        pools: [
+          { poolKey: 'Gemini', remaining5hPct: 85.7, remainingWeeklyPct: 95.7, reset5h: '2026-12-01T11:21:34Z', resetWeekly: '2026-12-08T06:21:34Z' },
+          { poolKey: 'Claude & GPT', remaining5hPct: 100, remainingWeeklyPct: 80, reset5h: null, resetWeekly: '2026-12-03T04:18:47Z' },
+        ],
+      },
+    }),
     readCodexRateLimits: async () => {
       attempts++;
       if (attempts === 1) return { engine: 'codex', supported: true, ok: false, windows: [], extraBuckets: [], error: 'timeout' };
@@ -140,4 +161,39 @@ test('transient quota probe failure is not cached and historical usage keeps eng
   assert.equal((await staleStop.json()).error, 'TURN_CHANGED');
   assert.equal(hub.db.getRun(activeRun.id).status, 'running');
   hub.finish(worker.id);
+});
+
+test('normalizeAgyUsageMonitorQuota and probeAgyQuota parse pools and degrade gracefully when missing', async t => {
+  const parsed = normalizeAgyUsageMonitorQuota({
+    quotas: {
+      pools: [
+        { poolKey: 'Gemini', remaining5hPct: 85.7, remainingWeeklyPct: 95.7, reset5h: '2026-12-01T11:21:34Z', resetWeekly: '2026-12-08T06:21:34Z' },
+        { poolKey: 'Claude & GPT', remaining5hPct: 100, remainingWeeklyPct: 75, reset5h: null, resetWeekly: '2026-12-03T04:18:47Z' },
+      ],
+    },
+  });
+  assert.equal(parsed.engine, 'agy');
+  assert.equal(parsed.supported, true);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.ordinaryUsageAllowed, true);
+  assert.deepEqual(parsed.windows.map(w => [w.label, w.usedPercent]), [['Gemini · 5 小时窗口', 14], ['Gemini · 7 天窗口', 4]]);
+  assert.equal(parsed.extraBuckets.length, 1);
+  assert.deepEqual(parsed.extraBuckets[0].windows.map(w => [w.label, w.usedPercent]), [['5 小时窗口', 0], ['7 天窗口', 25]]);
+
+  const exhausted = normalizeAgyUsageMonitorQuota({
+    quotas: { pools: [{ poolKey: 'Gemini', remaining5hPct: 0, remainingWeeklyPct: 50 }] },
+  });
+  assert.equal(exhausted.ordinaryUsageAllowed, false);
+  assert.equal(exhausted.rateLimitReachedType, 'quota_exhausted');
+
+  const dir = mkdtempSync(join(tmpdir(), 'hub-agy-quota-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const missing = await probeAgyQuota({ scriptPath: join(dir, 'nope.mjs') });
+  assert.equal(missing.supported, false);
+
+  const mockScript = join(dir, 'mock-statusline.mjs');
+  writeFileSync(mockScript, `console.log(JSON.stringify({ quotas: { pools: [{ poolKey: 'Gemini', remaining5hPct: 60, remainingWeeklyPct: 90 }] } }));`);
+  const live = await probeAgyQuota({ scriptPath: mockScript });
+  assert.equal(live.ok, true);
+  assert.deepEqual(live.windows.map(w => w.usedPercent), [40, 10]);
 });
