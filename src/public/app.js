@@ -2096,7 +2096,11 @@ function renderScheduleDrawer(list) {
     const mode = item.session_mode || 'ephemeral';
     const modeTag = el('span', 'mode-tag', sessionModeLabels[mode] ?? mode);
     modeTag.dataset.mode = mode;
-    sub.append(rolePill, el('code', 'cron-expr-badge', item.cron_expr), modeTag);
+    const isOneShot = Boolean(item.one_shot || item.cron_expr === '@once');
+    const exprLabel = isOneShot
+      ? (item.cron_expr && item.cron_expr !== '@once' ? '单次 · ' + item.cron_expr : '一次性')
+      : item.cron_expr;
+    sub.append(rolePill, el('code', 'cron-expr-badge', exprLabel), modeTag);
     if (item.agent_archived) sub.append(el('span', 'pill pill-status', '角色已归档'));
     card.append(sub);
 
@@ -2104,8 +2108,11 @@ function renderScheduleDrawer(list) {
     if (item.last_error) card.append(el('div', 'act-err', '上次失败：' + item.last_error));
 
     const meta = el('div', 'act-meta');
+    const nextLabel = item.enabled
+      ? '下次：' + formatScheduleTime(item.next_run_at)
+      : (isOneShot && item.last_run_at ? '已执行（一次性）' : '已暂停');
     meta.append(
-      el('span', '', item.enabled ? '下次：' + formatScheduleTime(item.next_run_at) : '已暂停'),
+      el('span', '', nextLabel),
       el('span', '', item.last_run_at ? '上次：' + formatScheduleTime(item.last_run_at) : '尚未触发')
     );
     card.append(meta);
@@ -3032,20 +3039,42 @@ function openScheduleDialog(schedule = null) {
     select.add(new Option(`${a.name} · ${roleNames[a.role] ?? a.role} (${a.engine})${a.archived ? ' · 已归档' : ''}`, a.id));
   }
 
+  const toLocalDatetimeInput = iso => {
+    const d = iso ? new Date(iso) : new Date(Date.now() + 10 * 60 * 1000);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  const syncScheduleKindUI = () => {
+    const isOnce = form.elements.schedule_kind.value === 'once';
+    $('schedule-cron-fields').hidden = isOnce;
+    $('schedule-once-field').hidden = !isOnce;
+    form.elements.cron_expr.required = !isOnce;
+    form.elements.run_at.required = isOnce;
+    if (isOnce && !form.elements.run_at.value) form.elements.run_at.value = toLocalDatetimeInput(null);
+  };
+  form.elements.schedule_kind.onchange = syncScheduleKindUI;
+
   if (schedule) {
+    const isOnce = Boolean(schedule.one_shot && schedule.cron_expr === '@once');
     form.elements.name.value = schedule.name;
     form.elements.agent_id.value = schedule.agent_id;
-    form.elements.cron_expr.value = schedule.cron_expr;
+    form.elements.schedule_kind.value = isOnce ? 'once' : 'cron';
+    form.elements.cron_expr.value = isOnce ? '0 9 * * 1-5' : schedule.cron_expr;
+    form.elements.run_at.value = isOnce && schedule.next_run_at ? toLocalDatetimeInput(schedule.next_run_at) : '';
     form.elements.session_mode.value = schedule.session_mode || 'ephemeral';
     form.elements.prompt.value = schedule.prompt;
     form.elements.enabled.checked = Boolean(schedule.enabled);
   } else {
+    form.elements.schedule_kind.value = 'cron';
     form.elements.cron_expr.value = '0 9 * * 1-5';
+    form.elements.run_at.value = '';
     form.elements.session_mode.value = 'ephemeral';
     form.elements.enabled.checked = true;
     const gm = candidates.find(a => a.role === 'gm') ?? candidates[0];
     if (gm) form.elements.agent_id.value = gm.id;
   }
+  syncScheduleKindUI();
 
   $('schedule-dialog-title').textContent = schedule ? '编辑定时任务' : '新建定时任务';
   $('delete-schedule').hidden = !schedule;
@@ -3067,13 +3096,16 @@ $('schedule-form').onsubmit = async event => {
   const submitBtn = form.querySelector('button[type="submit"]');
   savingSchedule = true;
   if (submitBtn) submitBtn.disabled = true;
+  const isOnce = form.elements.schedule_kind.value === 'once';
   const body = {
     name: form.elements.name.value.trim(),
     agent_id: form.elements.agent_id.value,
-    cron_expr: form.elements.cron_expr.value.trim(),
     session_mode: form.elements.session_mode.value,
     prompt: form.elements.prompt.value,
     enabled: form.elements.enabled.checked,
+    ...(isOnce
+      ? { run_at: form.elements.run_at.value ? new Date(form.elements.run_at.value).toISOString() : '', one_shot: true }
+      : { cron_expr: form.elements.cron_expr.value.trim(), one_shot: false }),
   };
   try {
     const saved = await api(editingScheduleId ? '/schedules/' + editingScheduleId : '/schedules', editingScheduleId ? 'PATCH' : 'POST', body);

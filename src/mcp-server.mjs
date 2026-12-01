@@ -20,7 +20,12 @@ const configFields = {
   },
 };
 const scheduleFields = {
-  agentId: string, name: string, cron_expr: string, prompt: string, enabled: boolean,
+  agentId: string, name: string,
+  cron_expr: { type: 'string', description: '循环任务 5 段 Cron 表达式（本机时间，如 15 8 * * *）。与 run_at / delay_seconds 三选一。' },
+  run_at: { type: 'string', description: '一次性任务触发时间（ISO-8601，建议带时区如 2026-12-01T08:02:00+08:00），触发一次后自动停用。与 cron_expr / delay_seconds 三选一。' },
+  delay_seconds: { type: 'integer', minimum: 1, maximum: 31536000, description: '一次性延迟任务倒计时秒数（如 600 表示 10 分钟后触发一次并自动停用）。与 cron_expr / run_at 三选一。' },
+  one_shot: { type: 'boolean', description: '是否仅触发一次后自动停用（指定 run_at 或 delay_seconds 时自动为 true）。' },
+  prompt: string, enabled: boolean,
   session_mode: {
     enum: ['ephemeral', 'fresh', 'continue'],
     description: '定时任务会话模式：ephemeral 独立临时不污染主会话（默认）、fresh 清空主会话重开、continue 沿用主会话。',
@@ -71,7 +76,7 @@ const tools = [
     sshHost: string, method: { enum: ['auto', 'installer'] },
   }, ['sshHost']),
   tool('list_schedules', '列出有权管理的定时任务，可按角色筛选。', { agentId: string }),
-  tool('create_schedule', '为指定角色创建定时任务。', scheduleFields, ['agentId', 'name', 'cron_expr', 'prompt']),
+  tool('create_schedule', '为指定角色创建循环或一次性定时任务（cron_expr、run_at、delay_seconds 三选一）。', scheduleFields, ['agentId', 'name', 'prompt']),
   tool('update_schedule', '更新定时任务。可通过 agentId 更改执行角色。', {
     scheduleId: string, ...scheduleFields,
   }, ['scheduleId']),
@@ -98,6 +103,7 @@ const instructions = '总经理负责派发、验收与决定后续安排，项�
   '对运行中的下属做补充或纠偏按三级处理：①轻度补充且下属为 Codex 时，用 steer_agent 无损插话；②非 Codex 引擎且无需打断当前步骤时，用 send_task(queue: true) 排队接续；③若下属方向严重偏离必须立刻止损，先显式调用 stop_agent 强停，再用 send_task 发送以「【纠偏】」开头的指令（同一会话会自动承接上下文）。' +
   '创建 opencode-ssh 远端员工前，先调用 probe_remote_opencode 检查远端是否已安装 OpenCode 及可执行路径；未安装可调用 bootstrap_remote_opencode 一键安装；创建或更新时在 extra_config_json 中一并配置 sshHost、remoteBin、useKeyProxy: true 和 standaloneCli: true（沿用既有 opencode-orgdeck 包装脚本的旧任务除外）。' +
   '当你名下仍有并行子任务未结束时，系统会暂缓常规自动汇报以防刷屏；若某项紧急任务已先完成、或中途发现需立刻同步/拍板的事项，请主动调用 report_to_superior 立即上报上级（紧急传 urgent: true），报完仍可继续推进其余工作。' +
+  '设置循环巡检或一次性延迟提醒一律使用 create_schedule（循环传 cron_expr，一次性传 run_at 或 delay_seconds），严禁调用 CLI 自带的 schedule 定时器工具（会阻塞当前会话且重启丢失）。' +
   '收到逐级审批（独立临时会话）时，常规安全操作可直接拍板，需要核对项目前因后果时再按提示里的 runId/agentId 调用 read_run 或 read_agent 按需查阅。' +
   '收到逐级审批任务时，能自行决断的直接调用 decide_approval 放行或驳回；涉及高风险或拿不准的，附清晰建议调用 escalate_approval 升级给上级，处理完立即结束本轮。';
 const respond = (id, payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\n');

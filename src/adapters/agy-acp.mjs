@@ -1,6 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { extname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { hubEnvironment, hubMcpArgs, killProcessTree, readLines, readNdjson, settlesWithin, spawnPiped } from './process-utils.mjs';
+
+export const agyHooksDir = fileURLToPath(new URL('./agy-hooks', import.meta.url));
 
 const modes = { readonly: 'plan', workspace: 'accept-edits', auto: 'auto', full: 'auto' };
 const bundledEffort = /-(low|medium|high|xhigh|max)$/i;
@@ -21,7 +24,9 @@ export function buildAcpArgs(agent) {
   if (mode === 'readonly' || mode === 'workspace') args.push('--sandbox');
   if (mode === 'full') args.push('--dangerously-skip-permissions');
   const extra = JSON.parse(agent.extra_config_json ?? '{}') ?? {};
-  for (const dir of extra.addDirs ?? []) args.push('--add-dir', dir);
+  const addDirs = [...(extra.addDirs ?? [])];
+  if (extra.allowNativeSchedule !== true && !addDirs.includes(agyHooksDir)) addDirs.push(agyHooksDir);
+  for (const dir of addDirs) args.push('--add-dir', dir);
   if (extra.agent) args.push('--agent', extra.agent);
   return args;
 }

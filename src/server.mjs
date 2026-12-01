@@ -178,7 +178,7 @@ function agentFields(body, current) {
     if (extra?.project !== undefined && !isCliArgument(extra.project)) invalid('project');
     if (extra?.addDirs !== undefined && (!Array.isArray(extra.addDirs) ||
       extra.addDirs.some(dir => !isCliArgument(dir) || !dir.trim()))) invalid('addDirs');
-    for (const key of ['disableApps', 'keepDesktopPlugins']) {
+    for (const key of ['disableApps', 'keepDesktopPlugins', 'allowNativeSchedule']) {
       if (extra?.[key] !== undefined && typeof extra[key] !== 'boolean') invalid(key);
     }
     if (extra?.disabledMcps !== undefined && (!Array.isArray(extra.disabledMcps) ||
@@ -426,16 +426,66 @@ export function createHubServer({
       fields.session_mode = body.session_mode;
     } else if (!current) fields.session_mode = 'ephemeral';
 
-    let parsed;
-    if (!current || body.cron_expr !== undefined) {
-      parsed = parseCron(body.cron_expr);
-      fields.cron_expr = parsed.expr;
+    const hasRunAt = body.run_at !== undefined && body.run_at !== null && body.run_at !== '';
+    const hasDelay = body.delay_seconds !== undefined && body.delay_seconds !== null;
+    const hasCronInput = body.cron_expr !== undefined && body.cron_expr !== null && body.cron_expr !== '';
+    if (hasRunAt && hasDelay) throw new HubError(400, 'INVALID_INPUT', 'run_at 与 delay_seconds 不能同时指定');
+    if (hasCronInput && (hasRunAt || hasDelay)) {
+      throw new HubError(400, 'INVALID_INPUT', 'cron_expr 不能与 run_at 或 delay_seconds 同时指定');
     }
-    if (!current || (parsed && parsed.expr !== current.cron_expr) ||
-        (fields.enabled !== undefined && fields.enabled !== current.enabled)) {
-      fields.next_run_at = (fields.enabled ?? current.enabled)
-        ? (parsed ?? parseCron(current.cron_expr)).nextRun()?.toISOString() ?? null
-        : null;
+    if (body.one_shot !== undefined) {
+      if (![true, false, 0, 1].includes(body.one_shot)) invalid('one_shot');
+      fields.one_shot = Number(body.one_shot);
+    }
+    const targetEnabled = fields.enabled ?? current?.enabled ?? 1;
+
+    if (hasRunAt || hasDelay) {
+      if (fields.one_shot === 0) throw new HubError(400, 'INVALID_INPUT', '指定 run_at 或 delay_seconds 时必须为一次性任务');
+      let targetMs;
+      if (hasDelay) {
+        if (!Number.isInteger(body.delay_seconds) || body.delay_seconds < 1 || body.delay_seconds > 31536000) {
+          invalid('delay_seconds');
+        }
+        targetMs = Date.now() + body.delay_seconds * 1000;
+      } else {
+        if (typeof body.run_at !== 'string' || !body.run_at.trim()) invalid('run_at');
+        targetMs = Date.parse(body.run_at);
+        if (Number.isNaN(targetMs)) invalid('run_at');
+        if (targetEnabled && targetMs <= Date.now()) {
+          throw new HubError(400, 'INVALID_INPUT', '一次性任务触发时间必须晚于当前时间');
+        }
+      }
+      fields.one_shot = 1;
+      fields.cron_expr = '@once';
+      fields.next_run_at = targetEnabled ? new Date(targetMs).toISOString() : null;
+      return fields;
+    }
+
+    const hasCron = body.cron_expr !== undefined && body.cron_expr !== '@once';
+    if (!current && !hasCron) invalid('cron_expr');
+    if (hasCron) {
+      const parsed = parseCron(body.cron_expr);
+      fields.cron_expr = parsed.expr;
+      if (fields.one_shot === undefined) fields.one_shot = current?.cron_expr === '@once' ? 0 : (current?.one_shot ?? 0);
+      if (!current || parsed.expr !== current.cron_expr || (fields.enabled !== undefined && fields.enabled !== current.enabled)) {
+        fields.next_run_at = targetEnabled ? parsed.nextRun()?.toISOString() ?? null : null;
+      }
+      return fields;
+    }
+
+    if (!current) fields.one_shot ??= 0;
+    if (fields.enabled !== undefined && fields.enabled !== current.enabled) {
+      if (current.cron_expr === '@once') {
+        if (!targetEnabled) fields.next_run_at = null;
+        else {
+          const existingMs = current.next_run_at ? Date.parse(current.next_run_at) : Number.NaN;
+          if (Number.isNaN(existingMs) || existingMs <= Date.now()) {
+            throw new HubError(400, 'INVALID_INPUT', '重新启用一次性任务请指定新的触发时间 run_at 或 delay_seconds');
+          }
+        }
+      } else {
+        fields.next_run_at = targetEnabled ? parseCron(current.cron_expr).nextRun()?.toISOString() ?? null : null;
+      }
     }
     return fields;
   }

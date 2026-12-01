@@ -17,7 +17,7 @@ const runFields = [
 ];
 const scheduleFields = [
   'agent_id', 'name', 'cron_expr', 'prompt', 'enabled', 'next_run_at', 'last_run_at', 'last_run_id', 'last_error',
-  'session_mode',
+  'session_mode', 'one_shot',
 ];
 const runSources = `
   JOIN agents AS agent ON agent.id = run.agent_id
@@ -115,6 +115,7 @@ export class HubDatabase {
         cron_expr TEXT NOT NULL,
         prompt TEXT NOT NULL,
         session_mode TEXT NOT NULL DEFAULT 'ephemeral',
+        one_shot INTEGER NOT NULL DEFAULT 0,
         enabled INTEGER NOT NULL DEFAULT 1,
         next_run_at TEXT,
         last_run_at TEXT,
@@ -145,7 +146,10 @@ export class HubDatabase {
         priority: 'INTEGER NOT NULL DEFAULT 0', approval_assignee_id: 'TEXT', escalation_trail_json: 'TEXT',
         session_mode: "TEXT NOT NULL DEFAULT 'continue'",
       });
-      this.#addColumns('schedules', { session_mode: "TEXT NOT NULL DEFAULT 'ephemeral'" });
+      this.#addColumns('schedules', {
+        session_mode: "TEXT NOT NULL DEFAULT 'ephemeral'",
+        one_shot: 'INTEGER NOT NULL DEFAULT 0',
+      });
     });
   }
 

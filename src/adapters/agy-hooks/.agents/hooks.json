@@ -1,0 +1,16 @@
+{
+  "orgdeck-block-native-schedule": {
+    "PreToolUse": [
+      {
+        "matcher": "schedule",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node block-schedule.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

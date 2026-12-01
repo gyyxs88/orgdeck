@@ -110,25 +110,45 @@ export class CronService {
       const referenceTime = referenceDate.getTime();
       for (const schedule of this.db.listEnabledSchedules()) {
         let fields = {};
+        const isOneShot = Boolean(schedule.one_shot || schedule.cron_expr === '@once');
         try {
           const dueTime = schedule.next_run_at === null ? null : Date.parse(schedule.next_run_at);
           if (Number.isNaN(dueTime)) throw new Error('无效的定时任务下次运行时间');
-          const cron = parseCron(schedule.cron_expr);
-          if (dueTime !== null && dueTime > referenceTime) continue;
-          const next_run_at = cron.nextRun(referenceDate)?.toISOString() ?? null;
-          if (dueTime === null) {
-            if (next_run_at === null) continue;
-            fields = { next_run_at, last_error: null };
+          if (isOneShot) {
+            if (dueTime === null) {
+              fields = { enabled: 0, next_run_at: null };
+            } else if (dueTime > referenceTime) {
+              continue;
+            } else {
+              fields = { enabled: 0, last_run_at, next_run_at: null, last_error: null };
+              const idempotencyKey = 'once:' + schedule.id + ':' + Math.floor(dueTime / 1000);
+              const { run } = this.scheduler.sendTask(schedule.agent_id, schedule.prompt, {
+                source: 'cron', queue: true, idempotencyKey, sessionMode: schedule.session_mode ?? 'ephemeral',
+              });
+              fields.last_run_id = run.id;
+            }
           } else {
-            fields = { last_run_at, next_run_at, last_error: null };
-            const idempotencyKey = 'cron:' + schedule.id + ':' + Math.floor(dueTime / minuteMs);
-            const { run } = this.scheduler.sendTask(schedule.agent_id, schedule.prompt, {
-              source: 'cron', queue: true, idempotencyKey, sessionMode: schedule.session_mode ?? 'ephemeral',
-            });
-            fields.last_run_id = run.id;
+            const cron = parseCron(schedule.cron_expr);
+            if (dueTime !== null && dueTime > referenceTime) continue;
+            const next_run_at = cron.nextRun(referenceDate)?.toISOString() ?? null;
+            if (dueTime === null) {
+              if (next_run_at === null) continue;
+              fields = { next_run_at, last_error: null };
+            } else {
+              fields = { last_run_at, next_run_at, last_error: null };
+              const idempotencyKey = 'cron:' + schedule.id + ':' + Math.floor(dueTime / minuteMs);
+              const { run } = this.scheduler.sendTask(schedule.agent_id, schedule.prompt, {
+                source: 'cron', queue: true, idempotencyKey, sessionMode: schedule.session_mode ?? 'ephemeral',
+              });
+              fields.last_run_id = run.id;
+            }
           }
         } catch (error) {
           fields.last_error = error instanceof Error ? error.message : String(error);
+          if (isOneShot) {
+            fields.enabled = 0;
+            fields.next_run_at = null;
+          }
         }
 
         this.db.updateSchedule(schedule.id, fields);

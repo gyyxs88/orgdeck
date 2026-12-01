@@ -524,20 +524,34 @@
           </label>
         </div>
         <div class="form-section">
-          <div class="field">
-            <span>快捷周期模板</span>
-            <div class="cron-presets" id="cron-presets">
-              <button class="cron-preset-btn" type="button" data-cron="*/15 * * * *">每 15 分钟</button>
-              <button class="cron-preset-btn" type="button" data-cron="0 * * * *">每小时</button>
-              <button class="cron-preset-btn" type="button" data-cron="0 9 * * *">每天 09:00</button>
-              <button class="cron-preset-btn" type="button" data-cron="30 9 * * 1-5">工作日 09:30</button>
-              <button class="cron-preset-btn" type="button" data-cron="0 10 * * 1">每周一 10:00</button>
-            </div>
-          </div>
           <label class="field">
-            <span>Cron 表达式（本机时间）</span>
-            <input name="cron_expr" class="mono-input" placeholder="0 9 * * 1-5" required>
-            <small class="field-hint">5 段格式：分(0-59) 时(0-23) 日(1-31) 月(1-12) 周(0-7)，支持 */n、a-b、@daily、@hourly</small>
+            <span>触发方式</span>
+            <select name="schedule_kind">
+              <option value="cron">循环调度（Cron）</option>
+              <option value="once">一次性提醒（到点执行一次后自动停用）</option>
+            </select>
+          </label>
+          <div id="schedule-cron-fields">
+            <div class="field">
+              <span>快捷周期模板</span>
+              <div class="cron-presets" id="cron-presets">
+                <button class="cron-preset-btn" type="button" data-cron="*/15 * * * *">每 15 分钟</button>
+                <button class="cron-preset-btn" type="button" data-cron="0 * * * *">每小时</button>
+                <button class="cron-preset-btn" type="button" data-cron="0 9 * * *">每天 09:00</button>
+                <button class="cron-preset-btn" type="button" data-cron="30 9 * * 1-5">工作日 09:30</button>
+                <button class="cron-preset-btn" type="button" data-cron="0 10 * * 1">每周一 10:00</button>
+              </div>
+            </div>
+            <label class="field">
+              <span>Cron 表达式（本机时间）</span>
+              <input name="cron_expr" class="mono-input" placeholder="0 9 * * 1-5" required>
+              <small class="field-hint">5 段格式：分(0-59) 时(0-23) 日(1-31) 月(1-12) 周(0-7)，支持 */n、a-b、@daily、@hourly</small>
+            </label>
+          </div>
+          <label class="field" id="schedule-once-field" hidden>
+            <span>触发时间（本机时间）</span>
+            <input name="run_at" type="datetime-local">
+            <small class="field-hint">到点自动派发一次，完成后自动停用（重启服务不丢失、不阻塞角色会话）</small>
           </label>
           <label class="field">
             <span>会话模式</span>

@@ -47,14 +47,15 @@ test('Phase 6 tools/list advertises the new tools and their input schemas', asyn
   }
 
   const scheduleFields = {
-    agentId: 'string', name: 'string', cron_expr: 'string', prompt: 'string', enabled: 'boolean', session_mode: undefined,
+    agentId: 'string', name: 'string', cron_expr: 'string', run_at: 'string',
+    delay_seconds: 'integer', one_shot: 'boolean', prompt: 'string', enabled: 'boolean', session_mode: undefined,
   };
   const expected = [
     ['delete_agent', { agentId: 'string' }, ['agentId']],
     ['list_engine_options', { refresh: 'boolean' }, []],
     ['list_ssh_hosts', {}, []],
     ['list_schedules', { agentId: 'string' }, []],
-    ['create_schedule', scheduleFields, ['agentId', 'name', 'cron_expr', 'prompt']],
+    ['create_schedule', scheduleFields, ['agentId', 'name', 'prompt']],
     ['update_schedule', { scheduleId: 'string', ...scheduleFields }, ['scheduleId']],
     ['delete_schedule', { scheduleId: 'string' }, ['scheduleId']],
     ['run_schedule', { scheduleId: 'string' }, ['scheduleId']],

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { AgyAcpAdapter, buildAcpArgs, buildAcpPermissionResponse } from '../src/adapters/agy-acp.mjs';
+import { AgyAcpAdapter, agyHooksDir, buildAcpArgs, buildAcpPermissionResponse } from '../src/adapters/agy-acp.mjs';
 import { createAdapterFactory } from '../src/adapters/index.mjs';
 import { hubMcpArgs } from '../src/adapters/process-utils.mjs';
 import { createHubServer } from '../src/server.mjs';
@@ -86,14 +86,17 @@ async function openEvents(t, hub, agent) {
 
 test('Phase 8 registers Agy ACP by default and builds its launch arguments', () => {
   assert.ok(createAdapterFactory()('agy') instanceof AgyAcpAdapter);
-  assert.deepEqual(buildAcpArgs({}), ['acp']);
+  assert.deepEqual(buildAcpArgs({}), ['acp', '--add-dir', agyHooksDir]);
   for (const permission_mode of ['readonly', 'workspace']) {
-    assert.deepEqual(buildAcpArgs({ permission_mode }), ['acp', '--sandbox']);
+    assert.deepEqual(buildAcpArgs({ permission_mode }), ['acp', '--sandbox', '--add-dir', agyHooksDir]);
   }
-  assert.deepEqual(buildAcpArgs({ permission_mode: 'auto' }), ['acp']);
+  assert.deepEqual(buildAcpArgs({ permission_mode: 'auto' }), ['acp', '--add-dir', agyHooksDir]);
   assert.deepEqual(buildAcpArgs({
     permission_mode: 'full', extra_config_json: JSON.stringify({ addDirs: ['space here', 'other'], agent: 'team' }),
-  }), ['acp', '--dangerously-skip-permissions', '--add-dir', 'space here', '--add-dir', 'other', '--agent', 'team']);
+  }), ['acp', '--dangerously-skip-permissions', '--add-dir', 'space here', '--add-dir', 'other', '--add-dir', agyHooksDir, '--agent', 'team']);
+  assert.deepEqual(buildAcpArgs({
+    permission_mode: 'full', extra_config_json: JSON.stringify({ allowNativeSchedule: true }),
+  }), ['acp', '--dangerously-skip-permissions']);
 });
 
 test('Phase 8 validates ACP permission choices and cancellation', () => {
