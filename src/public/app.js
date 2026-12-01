@@ -1,6 +1,6 @@
 import { FlowCanvas, formatElapsed, formatTokens } from './canvas.js';
 import { renderMarkdown } from './markdown.js';
-import { buildTurnTimeline, formatShortDuration, formatToolInput, formatToolOutput, isCommandTool, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
+import { buildTurnTimeline, extractRunDiagnostics, formatShortDuration, formatToolInput, formatToolOutput, isCommandTool, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
 
 const $ = id => document.getElementById(id);
 const fields = ['model', 'effort', 'service_tier', 'permission_mode'];
@@ -972,10 +972,7 @@ function renderHistory() {
     const records = [...(events.get(run.id)?.values() ?? [])].sort((a, b) => a.seq - b.seq);
     const status = records.filter(e => e.type === 'status').at(-1)?.payload.status ?? run.status;
     const final = records.find(e => e.type === 'final')?.payload.text ?? run.final_text;
-    const failures = new Set();
-    for (const event of records) {
-      if (event.type === 'error' && event.payload?.message) failures.add(event.payload.message);
-    }
+    const { failures, activeRetryNotice } = extractRunDiagnostics(records, status);
 
     const { blocks: timeline, totalToolCalls, latestStep } = buildTurnTimeline(records, { finalText: final, status });
 
@@ -1125,9 +1122,11 @@ function renderHistory() {
         ? '已暂停，等待你的确认或回复…'
         : (status === 'queued'
             ? '排队等待执行…'
-            : (latestStep
-                ? (totalToolCalls > 0 ? `正在处理中 · 第 ${totalToolCalls} 步：${latestStep}` : `正在处理中 · ${latestStep}`)
-                : '正在处理中…'));
+            : (activeRetryNotice
+                ? `网络波动重连中（${activeRetryNotice}）…`
+                : (latestStep
+                    ? (totalToolCalls > 0 ? `正在处理中 · 第 ${totalToolCalls} 步：${latestStep}` : `正在处理中 · ${latestStep}`)
+                    : '正在处理中…')));
       typing.append(dots, el('span', '', statusText));
       assistantBlock.append(typing);
     }

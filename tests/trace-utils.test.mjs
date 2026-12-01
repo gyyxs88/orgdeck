@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildTraceItems,
   buildTurnTimeline,
+  extractRunDiagnostics,
   formatToolInput,
   formatToolOutput,
   isCommandTool,
@@ -143,4 +144,33 @@ test('buildTurnTimeline splits Agy ACP text chunks sharing one itemId when tool 
   assert.equal(tl.blocks[0].text, '我先查一下日志。');
   assert.equal(tl.blocks[2].text, '查完了，没有异常。');
   assert.equal(tl.blocks[2].isFinal, true);
+});
+
+test('extractRunDiagnostics hides recovered non-fatal reconnects and surfaces only live retries or fatal errors', () => {
+  const reconnecting = [
+    { id: 1, type: 'text', payload: { text: '正在核对' } },
+    { id: 2, type: 'error', payload: { message: 'Reconnecting... 1/5', fatal: false } },
+  ];
+  const live = extractRunDiagnostics(reconnecting, 'running');
+  assert.equal(live.failures.size, 0);
+  assert.equal(live.activeRetryNotice, 'Reconnecting... 1/5');
+
+  const recovered = [
+    ...reconnecting,
+    { id: 3, type: 'text', payload: { text: '已恢复并完成' } },
+  ];
+  const liveRecovered = extractRunDiagnostics(recovered, 'running');
+  assert.equal(liveRecovered.failures.size, 0);
+  assert.equal(liveRecovered.activeRetryNotice, null);
+
+  const completed = extractRunDiagnostics(reconnecting, 'completed');
+  assert.equal(completed.failures.size, 0);
+  assert.equal(completed.activeRetryNotice, null);
+
+  const fatal = extractRunDiagnostics([
+    ...reconnecting,
+    { id: 3, type: 'error', payload: { message: 'stream disconnected before completion', fatal: true } },
+  ], 'failed');
+  assert.deepEqual([...fatal.failures], ['stream disconnected before completion']);
+  assert.equal(fatal.activeRetryNotice, null);
 });

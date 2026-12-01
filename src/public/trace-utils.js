@@ -372,3 +372,27 @@ export function buildTurnTimeline(records, { finalText = null, status = 'complet
 
   return { blocks: timeline, totalToolCalls, totalThoughts, latestStep };
 }
+
+const transientReconnectPattern = /^Reconnecting\.\.\.\s*\d+\/\d+/i;
+
+export function extractRunDiagnostics(records, status = 'completed') {
+  const failures = new Set();
+  let activeRetryNotice = null;
+  for (const event of records) {
+    if (event.type === 'error' && event.payload?.message) {
+      const msg = String(event.payload.message).trim();
+      if (!msg) continue;
+      const isTransient = event.payload.fatal === false || transientReconnectPattern.test(msg);
+      if (isTransient) {
+        activeRetryNotice = msg;
+      } else {
+        failures.add(msg);
+        activeRetryNotice = null;
+      }
+    } else if (['text', 'thought', 'tool_call', 'tool_result', 'final'].includes(event.type)) {
+      activeRetryNotice = null;
+    }
+  }
+  if (status !== 'running') activeRetryNotice = null;
+  return { failures, activeRetryNotice };
+}
