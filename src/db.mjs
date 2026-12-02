@@ -18,7 +18,7 @@ const runFields = [
 ];
 const scheduleFields = [
   'agent_id', 'name', 'cron_expr', 'prompt', 'enabled', 'next_run_at', 'last_run_at', 'last_run_id', 'last_error',
-  'session_mode', 'one_shot',
+  'session_mode', 'one_shot', 'check_command', 'check_cwd', 'check_timeout_sec', 'notify_on_output', 'last_check_status',
 ];
 const runSources = `
   JOIN agents AS agent ON agent.id = run.agent_id
@@ -118,6 +118,11 @@ export class HubDatabase {
         prompt TEXT NOT NULL,
         session_mode TEXT NOT NULL DEFAULT 'ephemeral',
         one_shot INTEGER NOT NULL DEFAULT 0,
+        check_command TEXT,
+        check_cwd TEXT,
+        check_timeout_sec INTEGER NOT NULL DEFAULT 60,
+        notify_on_output INTEGER NOT NULL DEFAULT 1,
+        last_check_status TEXT,
         enabled INTEGER NOT NULL DEFAULT 1,
         next_run_at TEXT,
         last_run_at TEXT,
@@ -172,6 +177,11 @@ export class HubDatabase {
       this.#addColumns('schedules', {
         session_mode: "TEXT NOT NULL DEFAULT 'ephemeral'",
         one_shot: 'INTEGER NOT NULL DEFAULT 0',
+        check_command: 'TEXT',
+        check_cwd: 'TEXT',
+        check_timeout_sec: 'INTEGER NOT NULL DEFAULT 60',
+        notify_on_output: 'INTEGER NOT NULL DEFAULT 1',
+        last_check_status: 'TEXT',
       });
       this.#addColumns('decisions', {
         multi_select: 'INTEGER NOT NULL DEFAULT 0',

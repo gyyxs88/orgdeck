@@ -560,13 +560,72 @@ export function createHubServer({
 
   function scheduleFields(body, current, checkAgent = getAgent) {
     const fields = {};
-    for (const key of ['agent_id', 'name', 'prompt']) {
+    for (const key of ['agent_id', 'name']) {
       const value = body[key];
       if (current && value === undefined) continue;
       if (typeof value !== 'string' || !value.trim()) invalid(key);
-      fields[key] = key === 'prompt' ? value : value.trim();
+      fields[key] = value.trim();
     }
-    if (fields.agent_id !== undefined) checkAgent(fields.agent_id);
+    const targetAgent = fields.agent_id !== undefined
+      ? checkAgent(fields.agent_id)
+      : (current ? getAgent(current.agent_id) : null);
+
+    if (body.check_command !== undefined) {
+      if (body.check_command === null) fields.check_command = null;
+      else if (typeof body.check_command !== 'string' || body.check_command.includes('\0') || body.check_command.length > 4000) {
+        invalid('check_command');
+      } else {
+        fields.check_command = body.check_command.trim() || null;
+      }
+    }
+    if (body.check_cwd !== undefined) {
+      if (body.check_cwd === null) fields.check_cwd = null;
+      else if (typeof body.check_cwd !== 'string' || body.check_cwd.includes('\0')) invalid('check_cwd');
+      else fields.check_cwd = body.check_cwd.trim() || null;
+    }
+    if (body.check_timeout_sec !== undefined) {
+      if (!Number.isInteger(body.check_timeout_sec) || body.check_timeout_sec < 5 || body.check_timeout_sec > 600) {
+        invalid('check_timeout_sec');
+      }
+      fields.check_timeout_sec = body.check_timeout_sec;
+    } else if (!current) {
+      fields.check_timeout_sec = 60;
+    }
+    if (body.notify_on_output !== undefined) {
+      if (![true, false, 0, 1].includes(body.notify_on_output)) invalid('notify_on_output');
+      fields.notify_on_output = Number(body.notify_on_output);
+    } else if (!current) {
+      fields.notify_on_output = 1;
+    }
+
+    const targetCheckCommand = fields.check_command !== undefined ? fields.check_command : (current?.check_command ?? null);
+    const targetNotify = fields.notify_on_output !== undefined ? fields.notify_on_output : (current?.notify_on_output ?? 1);
+    const pureScript = Boolean(targetCheckCommand) && targetNotify === 0;
+    if (body.prompt !== undefined) {
+      if (typeof body.prompt !== 'string') invalid('prompt');
+      if (!pureScript && !body.prompt.trim()) invalid('prompt');
+      fields.prompt = body.prompt;
+    } else if (!current) {
+      if (pureScript) fields.prompt = '';
+      else invalid('prompt');
+    } else if (!pureScript && !current.prompt?.trim()) {
+      invalid('prompt');
+    }
+
+    if (targetCheckCommand) {
+      const targetCheckCwd = fields.check_cwd !== undefined ? fields.check_cwd : (current?.check_cwd ?? null);
+      const effectiveCwd = targetCheckCwd || targetAgent?.cwd;
+      if (!effectiveCwd) invalid('check_cwd');
+      if (!targetCheckCwd && targetAgent?.engine === 'opencode-ssh') {
+        throw new HubError(400, 'INVALID_INPUT', '远端角色挂载本机巡检脚本时，请填写本机工作目录 check_cwd');
+      }
+      try {
+        if (!statSync(effectiveCwd).isDirectory()) throw new Error('not dir');
+      } catch {
+        throw new HubError(400, 'INVALID_INPUT', '巡检脚本工作目录不存在或不是有效目录：' + effectiveCwd);
+      }
+    }
+
     if (body.enabled !== undefined) {
       if (![true, false, 0, 1].includes(body.enabled)) invalid('enabled');
       fields.enabled = Number(body.enabled);
@@ -1163,7 +1222,7 @@ export function createHubServer({
     const scheduleMatch = pathname.match(/^\/api\/schedules\/([^/]+)(?:\/(run))?$/);
     if (scheduleMatch) {
       const [, id, action] = scheduleMatch;
-      if (method === 'POST' && action === 'run') return reply(res, 202, cron.triggerNow(id));
+      if (method === 'POST' && action === 'run') return reply(res, 202, await cron.triggerNow(id));
       if (!action && method === 'PATCH') {
         const body = await readBody(req);
         const schedule = getSchedule(id);

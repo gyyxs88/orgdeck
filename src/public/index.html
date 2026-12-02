@@ -519,9 +519,34 @@
             <input name="name" placeholder="例如：每日 9 点进度巡检" required>
           </label>
           <label class="field">
-            <span>执行角色</span>
+            <span>归属角色</span>
             <select name="agent_id" required></select>
           </label>
+          <label class="field">
+            <span>执行模式</span>
+            <select name="task_mode">
+              <option value="agent">直接唤醒角色（到点直接发消息）</option>
+              <option value="script_notify">脚本哨兵（先跑脚本，有输出再唤醒角色 · 0 Token）</option>
+              <option value="script_only">纯脚本自动任务（仅定时运行脚本，不唤醒角色）</option>
+            </select>
+          </label>
+          <div id="schedule-script-fields" hidden>
+            <label class="field">
+              <span>本机脚本命令</span>
+              <input name="check_command" class="mono-input" placeholder="例如：python scripts\check_status.py">
+              <small class="field-hint" id="schedule-script-hint">脚本退出码为 0 且 stdout 有输出时，自动把输出内容附给角色；无输出则静默跳过（0 Token）</small>
+            </label>
+            <div class="schedule-script-row">
+              <label class="field">
+                <span>脚本工作目录（可选）</span>
+                <input name="check_cwd" class="mono-input" placeholder="留空默认用角色目录">
+              </label>
+              <label class="field">
+                <span>超时（秒）</span>
+                <input name="check_timeout_sec" type="number" min="5" max="600" value="60">
+              </label>
+            </div>
+          </div>
         </div>
         <div class="form-section">
           <label class="field">
@@ -553,7 +578,7 @@
             <input name="run_at" type="datetime-local">
             <small class="field-hint">到点自动派发一次，完成后自动停用（重启服务不丢失、不阻塞角色会话）</small>
           </label>
-          <label class="field">
+          <label class="field" id="schedule-session-field">
             <span>会话模式</span>
             <select name="session_mode">
               <option value="ephemeral">独立临时会话（推荐 · 不滚雪球、不覆盖主会话）</option>
@@ -561,8 +586,8 @@
               <option value="continue">沿用当前主会话</option>
             </select>
           </label>
-          <label class="field">
-            <span>到点发送的指令</span>
+          <label class="field" id="schedule-prompt-field">
+            <span id="schedule-prompt-label">到点发送的指令</span>
             <textarea name="prompt" class="field-textarea" rows="4" placeholder="请巡检各项目最新进展，如有阻塞直接汇总并汇报。" required></textarea>
           </label>
           <div class="switch-row">

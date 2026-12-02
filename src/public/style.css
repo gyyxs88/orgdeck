@@ -2372,6 +2372,38 @@ dialog.search-modal[open] {
   border: 1px solid var(--border-subtle);
   color: #93c5fd;
 }
+.sched-kind-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+}
+.sched-kind-badge.is-pure {
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(148, 163, 184, 0.35);
+  color: #cbd5e1;
+}
+.sched-cmd {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.schedule-script-row {
+  display: grid;
+  grid-template-columns: 1fr 100px;
+  gap: 10px;
+}
 
 .cron-presets {
   display: flex;
@@ -4036,6 +4068,20 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
 :root[data-theme="light"] .cron-expr-badge {
   background: #f1f5f9;
   color: #1d4ed8;
+}
+:root[data-theme="light"] .sched-kind-badge {
+  background: rgba(5, 150, 105, 0.1);
+  border-color: rgba(5, 150, 105, 0.28);
+  color: #047857;
+}
+:root[data-theme="light"] .sched-kind-badge.is-pure {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #475569;
+}
+:root[data-theme="light"] .sched-cmd {
+  background: #f8fafc;
+  color: #334155;
 }
 :root[data-theme="light"] .cron-preset-btn:hover {
   background: rgba(79, 70, 229, 0.12);

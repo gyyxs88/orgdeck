@@ -1,3 +1,6 @@
+import { spawn } from 'node:child_process';
+import { existsSync, statSync } from 'node:fs';
+import { killProcessTree } from './adapters/process-utils.mjs';
 import { HubError } from './hub-error.mjs';
 
 const aliases = new Map([
@@ -5,6 +8,80 @@ const aliases = new Map([
   ['@weekly', '0 0 * * 0'], ['@monthly', '0 0 1 * *'],
 ]);
 const minuteMs = 60_000;
+const defaultCheckTimeoutSec = 60;
+const maxCheckOutputBytes = 32_768;
+
+export function runCheckCommand(command, { cwd, timeoutMs = defaultCheckTimeoutSec * 1000, maxOutputBytes = maxCheckOutputBytes } = {}) {
+  return new Promise((resolve, reject) => {
+    if (cwd && (!existsSync(cwd) || !statSync(cwd).isDirectory())) {
+      reject(new Error('巡检脚本工作目录不存在：' + cwd));
+      return;
+    }
+    const child = spawn(command, {
+      cwd: cwd || process.cwd(),
+      shell: true,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+    });
+    let stdout = '';
+    let stderr = '';
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
+    let timedOut = false;
+    let settled = false;
+
+    const appendLimited = (current, chunk, truncated) => {
+      if (truncated) return { text: current, truncated: true };
+      const next = current + chunk;
+      if (Buffer.byteLength(next, 'utf8') <= maxOutputBytes) return { text: next, truncated: false };
+      return { text: Buffer.from(next, 'utf8').subarray(0, maxOutputBytes).toString('utf8') + '\n...（输出已截断）', truncated: true };
+    };
+
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', chunk => {
+      ({ text: stdout, truncated: stdoutTruncated } = appendLimited(stdout, chunk, stdoutTruncated));
+    });
+    child.stderr?.on('data', chunk => {
+      ({ text: stderr, truncated: stderrTruncated } = appendLimited(stderr, chunk, stderrTruncated));
+    });
+
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      timedOut = true;
+      if (child.pid) void killProcessTree(child.pid).catch(console.error);
+    }, timeoutMs) : null;
+    timer?.unref?.();
+
+    const finish = (err, result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(result);
+    };
+
+    child.on('error', error => finish(new Error('巡检脚本启动失败：' + error.message)));
+    child.on('close', code => {
+      if (timedOut) {
+        return finish(new Error(`巡检脚本执行超时（超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒）`));
+      }
+      if (code !== 0) {
+        const rawDetail = (stderr.trim() || stdout.trim()).replace(/\s+/g, ' ');
+        const detail = rawDetail.length > 300 ? rawDetail.slice(-300) : rawDetail;
+        return finish(new Error(`巡检脚本退出码 ${code}${detail ? '：' + detail : ''}`));
+      }
+      finish(null, { stdout: stdout.trim(), stderr: stderr.trim() });
+    });
+  });
+}
+
+export function formatCheckPrompt(schedule, output) {
+  const base = (schedule.prompt ?? '').trim();
+  if (base.includes('{{output}}')) return base.replaceAll('{{output}}', output);
+  const header = `【定时巡检发现变化：${schedule.name}】`;
+  return base ? `${base}\n\n${header}\n${output}` : `${header}\n${output}`;
+}
 
 function invalidCron() {
   throw new HubError(400, 'INVALID_CRON', '无效的 Cron 表达式');
@@ -82,13 +159,15 @@ export function parseCron(expression) {
 export class CronService {
   #timer;
   #ticking = false;
+  #runningChecks = new Set();
 
-  constructor(db, scheduler, { intervalMs = 15000, now = () => new Date(), enabled = true } = {}) {
+  constructor(db, scheduler, { intervalMs = 15000, now = () => new Date(), enabled = true, runCheck = runCheckCommand } = {}) {
     this.db = db;
     this.scheduler = scheduler;
     this.intervalMs = intervalMs;
     this.now = now;
     this.enabled = enabled;
+    this.runCheck = runCheck;
   }
 
   start() {
@@ -102,6 +181,56 @@ export class CronService {
     this.#timer = undefined;
   }
 
+  #resolveCheckCwd(schedule) {
+    if (schedule.check_cwd?.trim()) return schedule.check_cwd.trim();
+    const agent = this.db.getAgent(schedule.agent_id);
+    return agent?.cwd || process.cwd();
+  }
+
+  async #runCheckSchedule(schedule, { idempotencyKey, extraFields = {} } = {}) {
+    if (this.#runningChecks.has(schedule.id)) {
+      throw new HubError(409, 'BUSY', '该巡检脚本正在运行中，请稍候');
+    }
+    this.#runningChecks.add(schedule.id);
+    const last_run_at = this.now().toISOString();
+    try {
+      const timeoutSec = Number(schedule.check_timeout_sec) > 0 ? Number(schedule.check_timeout_sec) : defaultCheckTimeoutSec;
+      const { stdout } = await this.runCheck(schedule.check_command, {
+        cwd: this.#resolveCheckCwd(schedule),
+        timeoutMs: timeoutSec * 1000,
+      });
+      const notify = schedule.notify_on_output !== 0;
+      if (notify && stdout) {
+        const prompt = formatCheckPrompt(schedule, stdout);
+        const { run } = this.scheduler.sendTask(schedule.agent_id, prompt, {
+          source: 'cron', queue: true,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          sessionMode: schedule.session_mode ?? 'ephemeral',
+        });
+        const updated = this.db.updateSchedule(schedule.id, {
+          ...extraFields,
+          last_run_at, last_run_id: run.id, last_check_status: 'notified', last_error: null,
+        });
+        return { schedule: updated, run, checkStatus: 'notified', output: stdout };
+      }
+      const checkStatus = notify ? 'skipped' : 'ok';
+      const updated = this.db.updateSchedule(schedule.id, {
+        ...extraFields,
+        last_run_at, last_check_status: checkStatus, last_error: null,
+      });
+      return { schedule: updated, run: null, checkStatus, output: stdout };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.db.updateSchedule(schedule.id, {
+        ...extraFields,
+        last_run_at, last_check_status: 'error', last_error: message,
+      });
+      throw error;
+    } finally {
+      this.#runningChecks.delete(schedule.id);
+    }
+  }
+
   async tick(referenceDate = this.now()) {
     if (this.#ticking) return;
     this.#ticking = true;
@@ -111,6 +240,7 @@ export class CronService {
       for (const schedule of this.db.listEnabledSchedules()) {
         let fields = {};
         const isOneShot = Boolean(schedule.one_shot || schedule.cron_expr === '@once');
+        const hasCheck = Boolean(schedule.check_command?.trim());
         try {
           const dueTime = schedule.next_run_at === null ? null : Date.parse(schedule.next_run_at);
           if (Number.isNaN(dueTime)) throw new Error('无效的定时任务下次运行时间');
@@ -120,8 +250,16 @@ export class CronService {
             } else if (dueTime > referenceTime) {
               continue;
             } else {
-              fields = { enabled: 0, last_run_at, next_run_at: null, last_error: null };
               const idempotencyKey = 'once:' + schedule.id + ':' + Math.floor(dueTime / 1000);
+              if (hasCheck) {
+                if (this.#runningChecks.has(schedule.id)) continue;
+                this.db.updateSchedule(schedule.id, { enabled: 0, next_run_at: null });
+                try {
+                  await this.#runCheckSchedule(schedule, { idempotencyKey });
+                } catch { /* error persisted to schedule.last_error */ }
+                continue;
+              }
+              fields = { enabled: 0, last_run_at, next_run_at: null, last_error: null };
               const { run } = this.scheduler.sendTask(schedule.agent_id, schedule.prompt, {
                 source: 'cron', queue: true, idempotencyKey, sessionMode: schedule.session_mode ?? 'ephemeral',
               });
@@ -135,8 +273,16 @@ export class CronService {
               if (next_run_at === null) continue;
               fields = { next_run_at, last_error: null };
             } else {
-              fields = { last_run_at, next_run_at, last_error: null };
               const idempotencyKey = 'cron:' + schedule.id + ':' + Math.floor(dueTime / minuteMs);
+              if (hasCheck) {
+                if (this.#runningChecks.has(schedule.id)) continue;
+                this.db.updateSchedule(schedule.id, { next_run_at });
+                try {
+                  await this.#runCheckSchedule(schedule, { idempotencyKey });
+                } catch { /* error persisted to schedule.last_error */ }
+                continue;
+              }
+              fields = { last_run_at, next_run_at, last_error: null };
               const { run } = this.scheduler.sendTask(schedule.agent_id, schedule.prompt, {
                 source: 'cron', queue: true, idempotencyKey, sessionMode: schedule.session_mode ?? 'ephemeral',
               });
@@ -161,6 +307,9 @@ export class CronService {
   triggerNow(scheduleId) {
     const schedule = this.db.getSchedule(scheduleId);
     if (!schedule) throw new HubError(404, 'NOT_FOUND', '定时任务不存在');
+    if (schedule.check_command?.trim()) {
+      return this.#runCheckSchedule(schedule);
+    }
     const { run } = this.scheduler.sendTask(schedule.agent_id, schedule.prompt, {
       source: 'cron', queue: true, sessionMode: schedule.session_mode ?? 'ephemeral',
     });

@@ -2329,6 +2329,8 @@ function renderScheduleDrawer(list) {
     top.append(title, toggle);
     card.append(top);
 
+    const hasCheck = Boolean(item.check_command?.trim());
+    const pureScript = hasCheck && item.notify_on_output === 0;
     const sub = el('div', 'sched-sub');
     const rolePill = el('span', 'pill pill-role', item.agent_name || '角色');
     rolePill.dataset.role = item.agent_role || 'manager';
@@ -2339,35 +2341,63 @@ function renderScheduleDrawer(list) {
     const exprLabel = isOneShot
       ? (item.cron_expr && item.cron_expr !== '@once' ? '单次 · ' + item.cron_expr : '一次性')
       : item.cron_expr;
-    sub.append(rolePill, el('code', 'cron-expr-badge', exprLabel), modeTag);
+    sub.append(rolePill, el('code', 'cron-expr-badge', exprLabel));
+    if (hasCheck) {
+      const kindBadge = el('span', 'sched-kind-badge' + (pureScript ? ' is-pure' : ''), pureScript ? '纯脚本' : '脚本哨兵');
+      sub.append(kindBadge);
+    }
+    if (!pureScript) sub.append(modeTag);
     if (item.agent_archived) sub.append(el('span', 'pill pill-status', '角色已归档'));
     card.append(sub);
 
-    card.append(el('div', 'act-text', item.prompt));
+    if (hasCheck) {
+      const cmdLine = el('div', 'sched-cmd', '$ ' + item.check_command);
+      cmdLine.title = item.check_command + (item.check_cwd ? `\n工作目录：${item.check_cwd}` : '');
+      card.append(cmdLine);
+    }
+    if (item.prompt?.trim()) card.append(el('div', 'act-text', item.prompt));
     if (item.last_error) card.append(el('div', 'act-err', '上次失败：' + item.last_error));
 
+    const checkStatusLabels = {
+      notified: '发现变化已唤醒',
+      skipped: '无变化跳过',
+      ok: '脚本已执行',
+      error: '脚本异常',
+    };
     const meta = el('div', 'act-meta');
     const nextLabel = item.enabled
       ? '下次：' + formatScheduleTime(item.next_run_at)
       : (isOneShot && item.last_run_at ? '已执行（一次性）' : '已暂停');
+    const lastSuffix = hasCheck && item.last_check_status && checkStatusLabels[item.last_check_status]
+      ? `（${checkStatusLabels[item.last_check_status]}）`
+      : '';
     meta.append(
       el('span', '', nextLabel),
-      el('span', '', item.last_run_at ? '上次：' + formatScheduleTime(item.last_run_at) : '尚未触发')
+      el('span', '', item.last_run_at ? '上次：' + formatScheduleTime(item.last_run_at) + lastSuffix : '尚未触发')
     );
     card.append(meta);
 
     const actions = el('div', 'act-actions');
-    const runBtn = el('button', 'act-btn approve', '▶ 立即执行');
+    const runBtn = el('button', 'act-btn approve', hasCheck ? '▶ 立即巡检' : '▶ 立即执行');
     runBtn.type = 'button';
     runBtn.disabled = Boolean(item.agent_archived);
     runBtn.onclick = async () => {
       runBtn.disabled = true;
       try {
-        await api('/schedules/' + item.id + '/run', 'POST');
-        notifyGlobal(`已触发定时任务「${item.name}」`, 'success');
+        const res = await api('/schedules/' + item.id + '/run', 'POST');
+        if (res?.checkStatus === 'skipped') {
+          notifyGlobal(`巡检完成「${item.name}」：无变化，未唤醒角色`, 'info');
+        } else if (res?.checkStatus === 'notified') {
+          notifyGlobal(`巡检发现变化「${item.name}」：已唤醒「${item.agent_name || '角色'}」处理`, 'success');
+        } else if (res?.checkStatus === 'ok') {
+          notifyGlobal(`脚本任务「${item.name}」执行成功`, 'success');
+        } else {
+          notifyGlobal(`已触发定时任务「${item.name}」`, 'success');
+        }
         await Promise.all([loadAgents(), loadActivityPanel()]);
       } catch (error) {
         notifyGlobal(error.message);
+        await loadActivityPanel().catch(() => {});
       } finally {
         runBtn.disabled = Boolean(item.agent_archived);
       }
@@ -3553,19 +3583,48 @@ function openScheduleDialog(schedule = null) {
     form.elements.run_at.required = isOnce;
     if (isOnce && !form.elements.run_at.value) form.elements.run_at.value = toLocalDatetimeInput(null);
   };
+  const syncTaskModeUI = () => {
+    const mode = form.elements.task_mode.value;
+    const isScript = mode !== 'agent';
+    const isPure = mode === 'script_only';
+    $('schedule-script-fields').hidden = !isScript;
+    form.elements.check_command.required = isScript;
+    $('schedule-session-field').hidden = isPure;
+    $('schedule-prompt-field').hidden = isPure;
+    form.elements.prompt.required = !isPure;
+    $('schedule-prompt-label').textContent = mode === 'script_notify'
+      ? '发现变化时发送给角色的指令'
+      : '到点发送的指令';
+    form.elements.prompt.placeholder = mode === 'script_notify'
+      ? '例如：检测到 Todoist 有新增任务，请查看下方清单并安排跟进处理。'
+      : '请巡检各项目最新进展，如有阻塞直接汇总并汇报。';
+    $('schedule-script-hint').textContent = isPure
+      ? '到点仅在后台运行脚本，不会唤醒任何角色（0 Token 消耗）'
+      : '脚本退出码为 0 且 stdout 有输出时，自动把输出内容附给角色；无输出则静默跳过（0 Token）';
+  };
   form.elements.schedule_kind.onchange = syncScheduleKindUI;
+  form.elements.task_mode.onchange = syncTaskModeUI;
 
   if (schedule) {
     const isOnce = Boolean(schedule.one_shot && schedule.cron_expr === '@once');
+    const hasCheck = Boolean(schedule.check_command?.trim());
     form.elements.name.value = schedule.name;
     form.elements.agent_id.value = schedule.agent_id;
+    form.elements.task_mode.value = hasCheck ? (schedule.notify_on_output === 0 ? 'script_only' : 'script_notify') : 'agent';
+    form.elements.check_command.value = schedule.check_command || '';
+    form.elements.check_cwd.value = schedule.check_cwd || '';
+    form.elements.check_timeout_sec.value = schedule.check_timeout_sec || 60;
     form.elements.schedule_kind.value = isOnce ? 'once' : 'cron';
     form.elements.cron_expr.value = isOnce ? '0 9 * * 1-5' : schedule.cron_expr;
     form.elements.run_at.value = isOnce && schedule.next_run_at ? toLocalDatetimeInput(schedule.next_run_at) : '';
     form.elements.session_mode.value = schedule.session_mode || 'ephemeral';
-    form.elements.prompt.value = schedule.prompt;
+    form.elements.prompt.value = schedule.prompt || '';
     form.elements.enabled.checked = Boolean(schedule.enabled);
   } else {
+    form.elements.task_mode.value = 'agent';
+    form.elements.check_command.value = '';
+    form.elements.check_cwd.value = '';
+    form.elements.check_timeout_sec.value = 60;
     form.elements.schedule_kind.value = 'cron';
     form.elements.cron_expr.value = '0 9 * * 1-5';
     form.elements.run_at.value = '';
@@ -3575,6 +3634,7 @@ function openScheduleDialog(schedule = null) {
     if (gm) form.elements.agent_id.value = gm.id;
   }
   syncScheduleKindUI();
+  syncTaskModeUI();
 
   $('schedule-dialog-title').textContent = schedule ? '编辑定时任务' : '新建定时任务';
   $('delete-schedule').hidden = !schedule;
@@ -3597,12 +3657,19 @@ $('schedule-form').onsubmit = async event => {
   savingSchedule = true;
   if (submitBtn) submitBtn.disabled = true;
   const isOnce = form.elements.schedule_kind.value === 'once';
+  const taskMode = form.elements.task_mode.value;
+  const isScript = taskMode !== 'agent';
+  const timeoutVal = Number.parseInt(form.elements.check_timeout_sec.value, 10);
   const body = {
     name: form.elements.name.value.trim(),
     agent_id: form.elements.agent_id.value,
     session_mode: form.elements.session_mode.value,
-    prompt: form.elements.prompt.value,
+    prompt: taskMode === 'script_only' ? '' : form.elements.prompt.value,
     enabled: form.elements.enabled.checked,
+    check_command: isScript ? form.elements.check_command.value.trim() : null,
+    check_cwd: isScript ? (form.elements.check_cwd.value.trim() || null) : null,
+    check_timeout_sec: Number.isInteger(timeoutVal) ? timeoutVal : 60,
+    notify_on_output: taskMode !== 'script_only',
     ...(isOnce
       ? { run_at: form.elements.run_at.value ? new Date(form.elements.run_at.value).toISOString() : '', one_shot: true }
       : { cron_expr: form.elements.cron_expr.value.trim(), one_shot: false }),
