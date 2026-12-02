@@ -396,3 +396,19 @@ export function extractRunDiagnostics(records, status = 'completed') {
   if (status !== 'running') activeRetryNotice = null;
   return { failures, activeRetryNotice };
 }
+
+const terminalRunStatuses = new Set(['completed', 'failed', 'stopped', 'rejected']);
+const activeStatusRank = { pending_approval: 0, queued: 1, running: 2 };
+
+export function isTerminalRunStatus(status) {
+  return terminalRunStatuses.has(status);
+}
+
+export function resolveRunStatus(run, records = []) {
+  const runStatus = run?.status ?? null;
+  if (isTerminalRunStatus(runStatus)) return runStatus;
+  const eventStatus = records.filter(e => e.type === 'status').at(-1)?.payload?.status ?? null;
+  if (!eventStatus) return runStatus;
+  if (isTerminalRunStatus(eventStatus)) return eventStatus;
+  return (activeStatusRank[eventStatus] ?? -1) >= (activeStatusRank[runStatus] ?? -1) ? eventStatus : runStatus;
+}

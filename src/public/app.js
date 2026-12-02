@@ -1,6 +1,6 @@
 import { FlowCanvas, formatElapsed, formatTokens } from './canvas.js';
 import { renderMarkdown } from './markdown.js';
-import { buildTurnTimeline, extractRunDiagnostics, formatShortDuration, formatToolInput, formatToolOutput, isCommandTool, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
+import { buildTurnTimeline, extractRunDiagnostics, formatShortDuration, formatToolInput, formatToolOutput, isCommandTool, isTerminalRunStatus, resolveRunStatus, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
 
 const $ = id => document.getElementById(id);
 const fields = ['model', 'effort', 'service_tier', 'permission_mode'];
@@ -682,7 +682,7 @@ async function fetchRunsEvents(agentId, runIds, version = null) {
   for (const { id, list } of results) {
     for (const event of list) remember(event);
     const run = runs.get(id);
-    if (run && run.status !== 'running') loadedEventsRuns.add(id);
+    if (run && isTerminalRunStatus(run.status)) loadedEventsRuns.add(id);
   }
 }
 
@@ -704,7 +704,9 @@ async function loadHistory() {
     const merged = new Map();
     for (const [id, oldRun] of runs) {
       if (latestMap.has(id)) {
-        merged.set(id, latestMap.get(id));
+        const nextRun = latestMap.get(id);
+        if (oldRun.status !== nextRun.status) loadedEventsRuns.delete(id);
+        merged.set(id, nextRun);
         latestMap.delete(id);
       } else {
         merged.set(id, oldRun);
@@ -987,7 +989,7 @@ function renderHistory() {
 
   for (const run of runs.values()) {
     const records = [...(events.get(run.id)?.values() ?? [])].sort((a, b) => a.seq - b.seq);
-    const status = records.filter(e => e.type === 'status').at(-1)?.payload.status ?? run.status;
+    const status = resolveRunStatus(run, records);
     const final = records.find(e => e.type === 'final')?.payload.text ?? run.final_text;
     const { failures, activeRetryNotice } = extractRunDiagnostics(records, status);
 

@@ -7,6 +7,8 @@ import {
   formatToolInput,
   formatToolOutput,
   isCommandTool,
+  isTerminalRunStatus,
+  resolveRunStatus,
   summarizeToolStatus,
   summarizeToolTitle,
 } from '../src/public/trace-utils.js';
@@ -173,4 +175,21 @@ test('extractRunDiagnostics hides recovered non-fatal reconnects and surfaces on
   ], 'failed');
   assert.deepEqual([...fatal.failures], ['stream disconnected before completion']);
   assert.equal(fatal.activeRetryNotice, null);
+});
+
+test('resolveRunStatus never regresses a completed or running run back to stale queued events', () => {
+  const staleQueued = [{ id: 1, seq: 1, type: 'status', payload: { status: 'queued' } }];
+  assert.equal(isTerminalRunStatus('completed'), true);
+  assert.equal(isTerminalRunStatus('queued'), false);
+  assert.equal(resolveRunStatus({ status: 'completed' }, staleQueued), 'completed');
+  assert.equal(resolveRunStatus({ status: 'failed' }, staleQueued), 'failed');
+  assert.equal(resolveRunStatus({ status: 'running' }, staleQueued), 'running');
+  assert.equal(resolveRunStatus({ status: 'queued' }, [
+    ...staleQueued,
+    { id: 2, seq: 2, type: 'status', payload: { status: 'running' } },
+  ]), 'running');
+  assert.equal(resolveRunStatus({ status: 'running' }, [
+    ...staleQueued,
+    { id: 3, seq: 3, type: 'status', payload: { status: 'completed' } },
+  ]), 'completed');
 });
