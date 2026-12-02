@@ -410,7 +410,9 @@ test('OpenCode SSH launches the default transport with env and preserves quoted 
   await once(child, 'close');
   assert.equal(launches[0].command, 'ssh');
   assert.deepEqual(launches[0].args, [
-    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '--', 'host',
+    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
+    '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
+    '--', 'host',
     "env OPENCODE_DISABLE_AUTOUPDATE=true 'opencode' 'run' '--format' 'json' '--dir' '/srv/one'\\''s dir' '--thinking'",
   ]);
   assert.equal(launches[0].input, 'prompt');

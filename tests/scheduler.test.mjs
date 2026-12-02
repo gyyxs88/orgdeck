@@ -314,3 +314,57 @@ test('OpenCode background_wait settles as completed after timeout when idle, but
   assert.equal(finished2.status, 'completed');
   assert.match(finished2.final_text, /后台测试已完成并汇总/);
 });
+
+test('non-interactive run fails with diagnostic after noOutputTimeoutMs and resets timer on output', async t => {
+  const openCode = new OpenCodeAdapter();
+  const script = `
+    const fs = require('node:fs');
+    const mode = fs.readFileSync(0, 'utf8').trim();
+    const emit = obj => process.stdout.write(JSON.stringify(obj) + '\\n');
+    emit({ type: 'step_start', sessionID: 'ses_hang' });
+    if (mode === 'hang') {
+      setInterval(() => {}, 60000);
+    } else {
+      let step = 0;
+      const timer = setInterval(() => {
+        step++;
+        emit({ type: 'reasoning', sessionID: 'ses_hang', part: { id: 'r' + step, text: 'tick ' + step } });
+        if (step >= 3) {
+          clearInterval(timer);
+          emit({ type: 'text', sessionID: 'ses_hang', part: { id: 'p1', text: '心跳保活正常完成' } });
+          emit({ type: 'step_finish', sessionID: 'ses_hang', part: { reason: 'stop', tokens: { input: 10, output: 10, total: 20 } } });
+          process.exit(0);
+        }
+      }, 120);
+    }
+  `;
+  const mockOpenCodeAdapter = {
+    start: (_agent, prompt) => spawnWithPrompt(process.execPath, ['-e', script], { input: prompt }),
+    createParser: () => openCode.createParser(),
+  };
+
+  const { db, scheduler } = fixture(t, { opencode: mockOpenCodeAdapter });
+  scheduler.noOutputTimeoutMs = 250;
+  const worker = db.createAgent({ name: '远端静默测试', role: 'worker', engine: 'opencode', cwd });
+
+  // Case 1: silent hang after step_start -> terminated with actionable diagnostic
+  const done1 = new Promise(resolve => {
+    const off = scheduler.onRunFinished(run => { off(); resolve(run); });
+  });
+  const { run: run1 } = scheduler.sendTask(worker.id, 'hang');
+  const finished1 = await done1;
+  assert.equal(finished1.id, run1.id);
+  assert.equal(finished1.status, 'failed');
+  assert.match(finished1.error_message, /长时间无输出超时/);
+  assert.equal(db.getAgent(worker.id).status, 'error');
+
+  // Case 2: periodic output keeps resetting timer even though total duration > noOutputTimeoutMs
+  const done2 = new Promise(resolve => {
+    const off = scheduler.onRunFinished(run => { off(); resolve(run); });
+  });
+  const { run: run2 } = scheduler.sendTask(worker.id, 'heartbeat');
+  const finished2 = await done2;
+  assert.equal(finished2.id, run2.id);
+  assert.equal(finished2.status, 'completed');
+  assert.equal(finished2.final_text, '心跳保活正常完成');
+});

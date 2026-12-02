@@ -14,6 +14,12 @@ const handoffPrompt = '请用 800 字以内输出结构化《工作交接单》�
   '②已修改的关键文件与结论；③踩过的坑与硬性约束；④明确未完成的下一步。不要贴大段历史日志。';
 const noActiveSession = '当前角色尚未建立会话，无需换班';
 
+function formatSilenceDuration(ms) {
+  if (ms >= 60_000) return `${Math.round(ms / 60_000)} 分钟`;
+  if (ms >= 1000) return `${Math.round(ms / 1000)} 秒`;
+  return `${ms} 毫秒`;
+}
+
 export function normalizeUsage(usage) {
   if (!usage || typeof usage !== 'object') {
     return { input_tokens: null, output_tokens: null, total_tokens: null };
@@ -60,11 +66,12 @@ export class AgentScheduler {
 
   constructor(db, {
     logDir, uploadDir = resolve(logDir, '../uploads'), getAdapter = createAdapterFactory(), getHubContext,
-    backgroundWaitTimeoutMs = 90_000,
+    backgroundWaitTimeoutMs = 90_000, noOutputTimeoutMs = 15 * 60_000,
   }) {
     this.db = db;
     this.logDir = resolve(logDir);
     this.backgroundWaitTimeoutMs = backgroundWaitTimeoutMs;
+    this.noOutputTimeoutMs = noOutputTimeoutMs;
     this.getAdapter = engine => {
       const adapter = getAdapter(engine);
       if (adapter.interactive === true && typeof adapter.runTurn === 'function' && !this.#interactiveAdapters.has(adapter)) {
@@ -843,14 +850,49 @@ export class AgentScheduler {
             child.once('close', resolve);
           });
           let backgroundWaitTimer;
+          let noOutputTimer;
           let settledByBackgroundWait = false;
+          let timedOutNoOutput = false;
           const clearBackgroundWait = () => {
             if (!backgroundWaitTimer) return;
             clearTimeout(backgroundWaitTimer);
             backgroundWaitTimer = undefined;
           };
+          const clearNoOutputTimer = () => {
+            if (!noOutputTimer) return;
+            clearTimeout(noOutputTimer);
+            noOutputTimer = undefined;
+          };
+          const terminateChild = fallbackCode => {
+            try { child.stdin?.end(); } catch { /* ignore */ }
+            if (child.pid) {
+              void killProcessTree(child.pid).catch(console.error);
+            }
+            void settlesWithin(closed, 2000).then(exited => {
+              if (exited) return;
+              try { child.stdout?.destroy(); } catch { /* ignore */ }
+              try { child.stderr?.destroy(); } catch { /* ignore */ }
+              try { child.unref?.(); } catch { /* ignore */ }
+              forceClose(fallbackCode);
+            });
+          };
+          const resetNoOutputTimer = () => {
+            clearNoOutputTimer();
+            if (!(this.noOutputTimeoutMs > 0) || active.stopping || active.abandoned || settledByBackgroundWait) return;
+            noOutputTimer = setTimeout(() => {
+              noOutputTimer = undefined;
+              if (active.stopping || active.abandoned || settledByBackgroundWait) return;
+              timedOutNoOutput = true;
+              failure = `长时间无输出超时（已静默 ${formatSilenceDuration(this.noOutputTimeoutMs)}，` +
+                '疑似远端命令卡死、等待交互输入或后台子进程占用 stdout/管道未关闭）';
+              terminateChild(null);
+            }, this.noOutputTimeoutMs);
+            noOutputTimer.unref?.();
+          };
+          resetNoOutputTimer();
           const stdout = async () => {
             for await (const { line, value } of readNdjson(child.stdout)) {
+              resetNoOutputTimer();
               logWrite(line);
               for (const { type, payload } of parse(value)) {
                 if (type === 'usage') {
@@ -869,23 +911,15 @@ export class AgentScheduler {
                       backgroundWaitTimer = undefined;
                       if (active.stopping || active.abandoned || !final) return;
                       settledByBackgroundWait = true;
-                      try { child.stdin?.end(); } catch { /* ignore */ }
-                      if (child.pid) {
-                        void killProcessTree(child.pid).catch(console.error);
-                      }
-                      void settlesWithin(closed, 2000).then(exited => {
-                        if (exited) return;
-                        try { child.stdout?.destroy(); } catch { /* ignore */ }
-                        try { child.stderr?.destroy(); } catch { /* ignore */ }
-                        try { child.unref?.(); } catch { /* ignore */ }
-                        forceClose(0);
-                      });
+                      clearNoOutputTimer();
+                      terminateChild(0);
                     }, this.backgroundWaitTimeoutMs);
                     backgroundWaitTimer.unref?.();
                   }
                   continue;
                 }
                 if (['text', 'thought', 'tool_call', 'tool_result', 'error'].includes(type)) clearBackgroundWait();
+                if (['text', 'thought', 'tool_call', 'tool_result'].includes(type)) active.hasModelActivity = true;
                 if (type === 'session') sessionId = payload.sessionId;
                 if (type === 'error') {
                   lastDiagnostic = payload.message || lastDiagnostic;
@@ -898,13 +932,14 @@ export class AgentScheduler {
           };
           const stderr = async () => {
             for await (const line of readLines(child.stderr)) {
+              resetNoOutputTimer();
               logWrite(JSON.stringify({ stream: 'stderr', line }));
               if (line.trim()) lastStderr = line;
             }
           };
           const readOutput = async read => {
             try { await read(); } catch (error) {
-              if (!settledByBackgroundWait) failure = error.message;
+              if (!settledByBackgroundWait && !timedOutNoOutput) failure = error.message;
               if (child.pid) await killProcessTree(child.pid).catch(console.error);
             }
           };
@@ -912,6 +947,7 @@ export class AgentScheduler {
             [exitCode] = await Promise.all([closed, readOutput(stdout), readOutput(stderr)]);
           } finally {
             clearBackgroundWait();
+            clearNoOutputTimer();
           }
           if (settledByBackgroundWait && final && !active.stopping) {
             exitCode = 0;

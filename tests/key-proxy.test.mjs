@@ -243,8 +243,10 @@ test('SSH adapter scopes port allocations to each host, injects inline config, a
   adapter.start(sshAgent({ useKeyProxy: true, keyProxyProvider: 'custom.go', sshHost: 'other' }), 'other host');
   assert.throws(() => adapter.start(agent, 'no port'), { code: 'SSH_TUNNEL_PORTS_EXHAUSTED' });
   assert.deepEqual(calls.map(({ args }) => tunnelArgs(args).remote), [18910, 18911, 18910]);
-  assert.deepEqual(calls[0].args.slice(0, 10), [
-    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ExitOnForwardFailure=yes',
+  assert.deepEqual(calls[0].args.slice(0, 14), [
+    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
+    '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
+    '-o', 'ExitOnForwardFailure=yes',
     '-R', `127.0.0.1:18910:127.0.0.1:${localPort}`, '--', 'compute',
   ]);
   assert.match(calls[0].args.at(-1), /^cd '\/srv\/中文 o'\\''clock' && .* '\/opt\/opencode' run --format json --standalone --session 'session-id' --model 'opencode-go\/model#high'$/);
@@ -268,7 +270,11 @@ test('SSH adapter scopes port allocations to each host, injects inline config, a
 
   adapter.start(sshAgent(), 'legacy');
   const legacy = calls.at(-1).args;
-  assert.deepEqual(legacy.slice(0, -1), ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '--', 'compute']);
+  assert.deepEqual(legacy.slice(0, -1), [
+    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
+    '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
+    '--', 'compute',
+  ]);
   assert.equal(legacy.at(-1), "env OPENCODE_DISABLE_AUTOUPDATE=true '/opt/opencode' 'run' '--format' 'json' '--dir' " +
     "'/srv/中文 o'\\''clock' '--thinking' '-s' 'session-id' '-m' 'opencode-go/model' '--variant' 'high'");
 });

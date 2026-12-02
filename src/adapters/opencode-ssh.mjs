@@ -62,7 +62,10 @@ export class OpenCodeSshAdapter extends OpenCodeAdapter {
     const { sshHost, remoteBin, standaloneCli } = remoteOpenCodeConfig(agent);
     const remote = standaloneCli ? standaloneArguments(agent, remoteBin)
       : [remoteBin, ...openCodeArguments(agent)].map(shellQuote).join(' ');
-    const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15'];
+    const args = [
+      '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
+      '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
+    ];
     let env = 'OPENCODE_DISABLE_AUTOUPDATE=true ';
     if (tunnel) {
       const { remotePort, port, provider, token } = tunnel;

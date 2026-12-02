@@ -160,7 +160,7 @@ const instructions = '总经理负责派发、验收与决定后续安排，项�
   '所有历史执行记录（无论此前使用 Agy、Codex、Claude 还是 OpenCode）均完整保存在 OrgDeck 账本中；当切换引擎、换班或需要回查更早执行记录与工具细节时，直接调用 search_history 按关键词/时间检索全量历史，再调用 read_run 读取完整无截断内容与分页事件明细，切勿因新会话未带旧窗口而回复“查不到”。' +
   '派活前可查看下属 session_input_tokens 与 session_turns，切无关新项目用 sessionMode: "fresh"，同项目进入下一阶段或上下文偏满时用 sessionMode: "handoff"，临时独立查询用 "ephemeral"。' +
   '对运行中的下属做补充或纠偏按三级处理：①轻度补充且下属为 Codex 时，用 steer_agent 无损插话；②非 Codex 引擎且无需打断当前步骤时，用 send_task(queue: true) 排队接续；③若下属方向严重偏离必须立刻止损，先显式调用 stop_agent 强停，再用 send_task 发送以「【纠偏】」开头的指令（同一会话会自动承接上下文）。' +
-  '创建 opencode-ssh 远端员工前，先调用 probe_remote_opencode 检查远端是否已安装 OpenCode 及可执行路径；未安装可调用 bootstrap_remote_opencode 一键安装；创建或更新时在 extra_config_json 中一并配置 sshHost、remoteBin、useKeyProxy: true 和 standaloneCli: true（沿用既有 opencode-orgdeck 包装脚本的旧任务除外）。若需远端员工在任务结束后保留预览或测试服务，要求其使用 nohup ... >/dev/null 2>&1 </dev/null & 或 setsid 脱离终端启动，避免留在托管后台导致等待超时。' +
+  '创建 opencode-ssh 远端员工前，先调用 probe_remote_opencode 检查远端是否已安装 OpenCode 及可执行路径；未安装可调用 bootstrap_remote_opencode 一键安装；创建或更新时在 extra_config_json 中一并配置 sshHost、remoteBin、useKeyProxy: true 和 standaloneCli: true（沿用既有 opencode-orgdeck 包装脚本的旧任务除外）。若需远端员工在任务结束后保留预览或测试服务，要求其使用 setsid 或 nohup ... </dev/null >/path/to/app.log 2>&1 & 彻底脱离终端与父脚本管道（脚本含 exec > >(tee ...) 或外层接 | tail 时，禁止在 ( cd ... && cmd & ) 子 shell 中遗留指向管道的句柄，以免脚本已跑完但 | tail 永久卡死）。' +
   '当你名下仍有并行子任务未结束时，系统会暂缓常规自动汇报以防刷屏；若某项紧急任务已先完成、或中途发现需立刻同步/拍板的事项，请主动调用 report_to_superior 立即上报上级（紧急传 urgent: true），报完仍可继续推进其余工作。' +
   '设置循环巡检或一次性延迟提醒一律使用 create_schedule（循环传 cron_expr，一次性传 run_at 或 delay_seconds），严禁调用 CLI 自带的 schedule 定时器工具（会阻塞当前会话且重启丢失）。' +
   '收到逐级审批（独立临时会话）时，常规安全操作可直接拍板，需要核对项目前因后果时再按提示里的 runId/agentId 调用 read_run 或 read_agent 按需查阅。' +

@@ -236,10 +236,13 @@ test('SSH quotes remote arguments, validates host/executable and preserves stdin
   const agent = { cwd: "/srv/中文 'x' \"y\"; $HOME", extra_config_json: extra('project-1', '/opt/bin/opencode'),
     model: "provider/a'b", effort: 'low', permission_mode: 'readonly', session_id: 'prior' };
   const result = await inspect(adapter.start(agent, prompt));
-  assert.deepEqual(result.args.slice(0, 7), ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '--', 'project-1',
+  assert.deepEqual(result.args.slice(0, 11), [
+    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
+    '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
+    '--', 'project-1',
     "OPENCODE_DISABLE_AUTOUPDATE=true exec '/opt/bin/opencode' 'run' '--format' 'json' '--dir' " +
     "'/srv/中文 '\\''x'\\'' \"y\"; $HOME' '--thinking' '-s' 'prior' '-m' 'provider/a'\\''b' '--variant' 'low' '--agent' 'plan'"]);
-  assert.equal(result.args.length, 7);
+  assert.equal(result.args.length, 11);
   assert.equal(result.input, prompt);
   for (const sshHost of [undefined, '', 'one two', 'one;id', 'one\n', 'a@b', '-oProxyCommand=bad']) {
     assert.throws(() => adapter.buildArgs({ ...agent, extra_config_json: extra(sshHost) }), /SSH 主机别名/);
