@@ -393,19 +393,31 @@ function renderOverview() {
   const outputTok = allAgents.reduce((sum, a) => sum + (a.output_tokens ?? 0), 0);
   const box = $('overview');
 
-  const totalPill = el('span', 'hud-stat');
+  const totalPill = el('button', 'hud-stat is-clickable');
+  totalPill.type = 'button';
+  totalPill.title = '查看全部节点列表并定位或打开对话';
   totalPill.append(el('span', '', '节点'), el('strong', '', String(total)));
+  totalPill.onclick = () => openSearchDialog('all');
 
-  const runPill = el('span', 'hud-stat' + (running ? ' is-running' : ''));
+  const runPill = el('button', 'hud-stat is-clickable' + (running ? ' is-running' : ''));
+  runPill.type = 'button';
+  runPill.title = '查看当前运行中的节点';
   runPill.append(el('span', '', '运行中'), el('strong', '', String(running)));
+  runPill.onclick = () => openSearchDialog('running');
 
-  const errPill = el('span', 'hud-stat' + (errors ? ' is-error' : ''));
+  const errPill = el('button', 'hud-stat is-clickable' + (errors ? ' is-error' : ''));
+  errPill.type = 'button';
+  errPill.title = '查看当前异常节点';
   errPill.append(el('span', '', '异常'), el('strong', '', String(errors)));
+  errPill.onclick = () => openSearchDialog('error');
 
   const items = [totalPill, runPill];
   if (queued > 0) {
-    const qPill = el('span', 'hud-stat is-queued');
+    const qPill = el('button', 'hud-stat is-clickable is-queued');
+    qPill.type = 'button';
+    qPill.title = '查看当前有排队任务的节点';
     qPill.append(el('span', '', '排队'), el('strong', '', String(queued)));
+    qPill.onclick = () => openSearchDialog('queued');
     items.push(qPill);
   }
   items.push(errPill);
@@ -451,6 +463,11 @@ function renderOverview() {
   const schedTabCount = $('drawer-schedule-count');
   schedTabCount.hidden = activeSchedules === 0;
   schedTabCount.textContent = String(activeSchedules);
+
+  if ($('search-dialog')?.open) {
+    renderSearchFilters();
+    renderSearchResults();
+  }
 }
 
 async function loadAgents() {
@@ -3622,6 +3639,11 @@ function syncTimerLoop(hasRunning) {
         const base = agentStates[agent.status] ?? agent.status;
         $('agent-status-pill').textContent = base + ' · ' + formatElapsed(agent.active_started_at);
       }
+      if ($('search-dialog')?.open) {
+        for (const node of $('search-results').querySelectorAll('[data-started-at]')) {
+          node.textContent = (node.dataset.statusLabel || '运行中') + ' · ' + formatElapsed(node.dataset.startedAt);
+        }
+      }
     }, 1000);
   } else if (!hasRunning && timerLoopId) {
     clearInterval(timerLoopId);
@@ -3632,14 +3654,54 @@ function syncTimerLoop(hasRunning) {
 /* ---------- Command Palette Node Search (Ctrl+K) ---------- */
 let searchMatches = [];
 let searchIndex = 0;
+let searchFilter = 'all';
+
+function agentsForSearchFilter(filter) {
+  if (filter === 'running') return allAgents.filter(a => ['running', 'stopping'].includes(a.status));
+  if (filter === 'queued') return allAgents.filter(a => (a.queued_runs ?? 0) > 0);
+  if (filter === 'error') return allAgents.filter(a => a.status === 'error' && !a.archived);
+  return $('show-archived').checked ? allAgents : agents;
+}
+
+function renderSearchFilters() {
+  const bar = $('search-filters');
+  if (!bar) return;
+  const allCount = agentsForSearchFilter('all').length;
+  const runningCount = agentsForSearchFilter('running').length;
+  const queuedCount = agentsForSearchFilter('queued').length;
+  const errorCount = agentsForSearchFilter('error').length;
+  const defs = [
+    { key: 'all', label: '全部节点', count: allCount, cls: '' },
+    { key: 'running', label: '运行中', count: runningCount, cls: 'is-running' },
+    ...(queuedCount > 0 || searchFilter === 'queued'
+      ? [{ key: 'queued', label: '排队中', count: queuedCount, cls: 'is-queued' }]
+      : []),
+    { key: 'error', label: '异常', count: errorCount, cls: 'is-error' },
+  ];
+  bar.replaceChildren(...defs.map(def => {
+    const btn = el('button', `search-filter-tab ${def.cls}` + (searchFilter === def.key ? ' is-active' : ''));
+    btn.type = 'button';
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', String(searchFilter === def.key));
+    btn.append(el('span', '', def.label), el('strong', '', String(def.count)));
+    btn.onclick = () => {
+      searchFilter = def.key;
+      searchIndex = 0;
+      renderSearchFilters();
+      renderSearchResults();
+      $('search-input').focus();
+    };
+    return btn;
+  }));
+}
 
 function filterAgents(query) {
   const q = query.trim().toLowerCase();
-  const pool = $('show-archived').checked ? allAgents : agents;
+  const pool = agentsForSearchFilter(searchFilter);
   if (!q) return pool;
   return pool.filter(a => {
     const haystack = [
-      a.name, a.engine, a.model, a.cwd, roleNames[a.role], agentStates[a.status],
+      a.name, a.engine, a.model, a.cwd, roleNames[a.role], agentStates[a.status], a.last_error,
       (a.pending_approvals ?? 0) + (a.pending_decisions ?? 0) > 0 ? '待审 待审批 待拍板 approval decision' : '',
       a.extra_config_json,
     ].filter(Boolean).join(' ').toLowerCase();
@@ -3649,11 +3711,17 @@ function filterAgents(query) {
 
 function renderSearchResults() {
   const list = $('search-results');
-  searchMatches = filterAgents($('search-input').value);
+  const query = $('search-input').value;
+  searchMatches = filterAgents(query);
   if (searchIndex >= searchMatches.length) searchIndex = Math.max(0, searchMatches.length - 1);
 
   if (!searchMatches.length) {
-    list.replaceChildren(el('div', 'drawer-empty', '没有匹配的节点'));
+    const emptyMsg = query.trim()
+      ? '没有匹配的节点'
+      : (searchFilter === 'running' ? '当前没有运行中的节点'
+        : (searchFilter === 'queued' ? '当前没有排队中的节点'
+          : (searchFilter === 'error' ? '当前没有异常节点' : '暂无节点')));
+    list.replaceChildren(el('div', 'drawer-empty', emptyMsg));
     return;
   }
 
@@ -3679,12 +3747,30 @@ function renderSearchResults() {
     const engTag = el('span', 'pill pill-engine', agent.engine);
     engTag.dataset.engine = agent.engine;
     title.append(dot, el('span', 'search-row-name', agent.name), roleTag, engTag);
+    if (agent.status === 'running' || agent.status === 'stopping') {
+      const label = agentStates[agent.status] ?? agent.status;
+      const stPill = el('span', 'pill pill-status', agent.active_started_at ? `${label} · ${formatElapsed(agent.active_started_at)}` : label);
+      stPill.dataset.state = agent.status;
+      if (agent.active_started_at) {
+        stPill.dataset.startedAt = agent.active_started_at;
+        stPill.dataset.statusLabel = label;
+      }
+      title.append(stPill);
+    } else if (agent.status === 'error') {
+      const errTag = el('span', 'pill pill-status', '异常');
+      errTag.dataset.state = 'error';
+      title.append(errTag);
+    }
+    if ((agent.queued_runs ?? 0) > 0) title.append(el('span', 'pill pill-queued', '排队 ' + agent.queued_runs));
     const totalSearchPending = (agent.pending_approvals ?? 0) + (agent.pending_decisions ?? 0);
     if (totalSearchPending > 0) title.append(el('span', 'pill pill-approval', '待审 ' + totalSearchPending));
     if (agent.total_tokens > 0) title.append(el('span', 'node-tokens', formatTokens(agent.total_tokens) + ' tok'));
 
     const sub = [agent.model || '默认模型', agent.cwd].join(' · ');
     main.append(title, el('div', 'search-row-sub', sub));
+    if (agent.status === 'error' && agent.last_error) {
+      main.append(el('div', 'search-row-error', agent.last_error));
+    }
 
     const actions = el('div', 'search-row-actions');
     const locBtn = el('button', 'act-btn', '定位');
@@ -3709,16 +3795,18 @@ function chooseSearchAgent(agent, openChat) {
   if (openChat) openChatModal(agent.id);
 }
 
-function openSearchDialog() {
+function openSearchDialog(filter = 'all') {
   const dlg = $('search-dialog');
+  searchFilter = ['all', 'running', 'queued', 'error'].includes(filter) ? filter : 'all';
   $('search-input').value = '';
   searchIndex = 0;
+  renderSearchFilters();
   renderSearchResults();
   if (!dlg.open) dlg.showModal();
   $('search-input').focus();
 }
 
-$('open-search').onclick = openSearchDialog;
+$('open-search').onclick = () => openSearchDialog('all');
 bindBackdropClose($('search-dialog'));
 $('search-input').oninput = () => {
   searchIndex = 0;
