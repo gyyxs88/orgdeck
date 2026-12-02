@@ -171,7 +171,7 @@ export function buildInteractionResponse(method, params, response) {
     case 'mcp_elicitation': {
       const action = cancelled ? 'cancel' : response.action;
       if (!['accept', 'decline', 'cancel'].includes(action)) throw new TypeError('action');
-      const requestedPersist = response._meta?.persist ?? response.persist;
+      const requestedPersist = cancelled ? null : (response._meta?.persist ?? response.persist);
       const allowedPersist = Array.isArray(params?._meta?.persist) ? params._meta.persist : [];
       const persist = action === 'accept' && typeof requestedPersist === 'string' && allowedPersist.includes(requestedPersist)
         ? requestedPersist : null;
@@ -254,7 +254,10 @@ export class CodexAppServerAdapter extends CodexAdapter {
           threadId: turn.threadId, expectedTurnId: turn.id, input: turnInput(text, paths),
         });
       },
-      interrupt: () => turn.interrupting ??= this.#interrupt(turn),
+      interrupt: () => (turn.interrupting ??= this.#interrupt(turn).catch(error => {
+        turn.interrupting = undefined;
+        throw error;
+      })),
     };
   }
 
@@ -523,8 +526,10 @@ export class CodexAppServerAdapter extends CodexAdapter {
     if (!request) return;
     turn.interactions.delete(id);
     if (reply) {
-      const result = buildInteractionResponse(request.method, request.params, null);
-      try { this.#write(turn.session, { id, result }); } catch { /* The pipe can already be closed. */ }
+      try {
+        const result = buildInteractionResponse(request.method, request.params, null);
+        this.#write(turn.session, { id, result });
+      } catch { /* The pipe can already be closed or request malformed. */ }
     }
     request.controller.abort();
   }

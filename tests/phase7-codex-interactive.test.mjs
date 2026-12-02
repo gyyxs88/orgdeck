@@ -281,6 +281,29 @@ test('mcp_elicitation response forwards allowed session persist metadata only wh
     ),
     { action: 'decline', content: null, _meta: null }
   );
+  // Cancelling a pending mcp_elicitation (response === null, e.g. during stop_agent) must return cancel without throwing.
+  assert.deepEqual(
+    buildInteractionResponse(
+      'mcpServer/elicitation/request',
+      { serverName: 'Cloudflare', mode: 'url', url: 'https://example.test/reauth' },
+      null
+    ),
+    { action: 'cancel', content: null, _meta: null }
+  );
+});
+
+test('stopping a Codex turn blocked on mcp_elicitation cancels cleanly instead of throwing 500', async t => {
+  const hub = await fixture(t);
+  const agent = await hub.add();
+  const event = await openEvents(t, hub, agent);
+  const run = await hub.send(agent, 'hold-elicitation');
+  const required = (await event('interaction_required')).payload;
+  assert.equal(required.kind, 'mcp_elicitation');
+
+  const stopped = await hub.api(202, `/api/agents/${agent.id}/stop`, 'POST', {});
+  assert.equal(stopped.status, 'stopped');
+  assert.equal((await hub.api(200, '/api/agents')).find(a => a.id === agent.id).status, 'idle');
+  assert.deepEqual(await hub.api(200, '/api/interactions'), []);
 });
 
 test('Phase 7 interrupt and stop-all dismiss pending requests and keep healthy Codex connections', async t => {

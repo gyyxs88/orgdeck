@@ -93,6 +93,8 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       } else if (['hold', 'stubborn', 'finish-with-pending'].includes(prompt)) {
         request('item/commandExecution/requestApproval', { command: 'echo held' });
         if (prompt === 'stubborn') setInterval(() => {}, 1000);
+      } else if (prompt === 'hold-elicitation') {
+        request('mcpServer/elicitation/request', { serverName: 'Cloudflare', mode: 'url', url: 'https://example.test/reauth' });
       } else if (prompt === 'fail') {
         notify('error', { error: { message: 'provider unavailable' }, willRetry: false });
         complete('failed', { message: 'provider unavailable' });
