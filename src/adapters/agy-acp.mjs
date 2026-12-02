@@ -101,8 +101,9 @@ export class AgyAcpAdapter {
   #closing = false;
 
   constructor({ command = 'agy', env = process.env, idleTimeoutMs = 10 * 60 * 1000,
-    rpcTimeoutMs = 30000, interruptTimeoutMs = 5000, shutdownTimeoutMs = 1000 } = {}) {
-    Object.assign(this, { command, env, idleTimeoutMs, rpcTimeoutMs, interruptTimeoutMs, shutdownTimeoutMs });
+    rpcTimeoutMs = 30000, sessionTimeoutMs = Math.max(rpcTimeoutMs * 3, rpcTimeoutMs),
+    interruptTimeoutMs = 5000, shutdownTimeoutMs = 1000 } = {}) {
+    Object.assign(this, { command, env, idleTimeoutMs, rpcTimeoutMs, sessionTimeoutMs, interruptTimeoutMs, shutdownTimeoutMs });
   }
 
   setIdleTimeoutMs(ms) {
@@ -169,11 +170,15 @@ export class AgyAcpAdapter {
         const capabilities = agentCapabilities?.sessionCapabilities;
         const restoreMethod = capabilities?.resume == null && agentCapabilities?.loadSession ? 'session/load' : 'session/resume';
         const method = sessionId ? restoreMethod : 'session/new';
-        const result = await this.#rpc(session, method, params);
+        const result = await this.#rpc(session, method, params, this.sessionTimeoutMs);
         const id = result?.sessionId ?? sessionId;
         if (typeof id !== 'string' || !id) throw new Error(method + ': Agy returned no session ID');
         if (sessionId && id !== sessionId) throw new Error(method + ': Agy returned a different session ID');
         session.id = id;
+        const offeredModes = result?.modes?.availableModes?.map(item => item?.id).filter(Boolean)
+          ?? result?.configOptions?.find(opt => opt?.id === 'mode')?.options?.map(opt => opt?.value).filter(Boolean)
+          ?? null;
+        session.availableModes = offeredModes?.length ? offeredModes : null;
         if (!sessionId) turn.onEvent?.({ type: 'session', payload: { sessionId: id } });
       }
 
@@ -213,10 +218,25 @@ export class AgyAcpAdapter {
       session.effort = effort;
     }
     if (turn.stopping) return;
-    const mode = modes[permissionMode];
+    let mode = modes[permissionMode];
+    if (mode === 'auto' && session.availableModes && !session.availableModes.includes('auto')) {
+      mode = session.availableModes.includes('accept-edits') ? 'accept-edits' : null;
+    }
     if (mode && mode !== session.mode) {
-      await this.#rpc(session, 'session/set_config_option', { sessionId, configId: 'mode', value: mode });
-      session.mode = mode;
+      try {
+        await this.#rpc(session, 'session/set_config_option', { sessionId, configId: 'mode', value: mode });
+        session.mode = mode;
+      } catch (error) {
+        if (mode === 'auto' && /auto mode is not available/i.test(error.message ?? '')) {
+          const fallback = !session.availableModes || session.availableModes.includes('accept-edits') ? 'accept-edits' : null;
+          if (fallback && fallback !== session.mode) {
+            await this.#rpc(session, 'session/set_config_option', { sessionId, configId: 'mode', value: fallback });
+            session.mode = fallback;
+          }
+        } else {
+          throw error;
+        }
+      }
     }
   }
 

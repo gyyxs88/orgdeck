@@ -67,16 +67,34 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       break;
     case 'session/new':
       sessionId = 'agy-' + process.pid;
-      send({ id, result: { sessionId } });
+      send({
+        id,
+        result: {
+          sessionId,
+          ...(process.env.AGY_MOCK_NO_AUTO_MODE === '1'
+            ? { modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }] } }
+            : {}),
+        },
+      });
       break;
     case 'session/resume':
       sessionId = params.sessionId;
-      send({ id, result: { sessionId } });
+      send({
+        id,
+        result: {
+          sessionId,
+          ...(process.env.AGY_MOCK_NO_AUTO_MODE === '1'
+            ? { modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }] } }
+            : {}),
+        },
+      });
       break;
     case 'session/set_model':
     case 'session/set_config_option':
       if (params.configId === 'thought_level' && params.value === 'max') {
         send({ id, error: { code: -32602, message: 'Thinking level max is not offered by this model' } });
+      } else if (process.env.AGY_MOCK_NO_AUTO_MODE === '1' && params.configId === 'mode' && params.value === 'auto') {
+        send({ id, error: { code: -32602, message: 'Auto mode is not available: it needs the OS terminal sandbox' } });
       } else send({ id, result: {} });
       break;
     case 'session/prompt': {

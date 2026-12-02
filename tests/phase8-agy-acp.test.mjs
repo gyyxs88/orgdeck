@@ -21,7 +21,7 @@ async function fixture(t, adapterOptions) {
   writeFileSync(join(cwd, 'acp'), 'void import(' + JSON.stringify(mockScript.href) + ');\n');
   writeFileSync(wirePath, '');
   const adapter = new AgyAcpAdapter({
-    command: process.execPath, env: { ...process.env, MOCK_AGY_WIRE: wirePath }, ...adapterOptions,
+    command: process.execPath, ...adapterOptions, env: { ...process.env, MOCK_AGY_WIRE: wirePath, ...adapterOptions?.env },
   });
   const hub = createHubServer({
     dataDir: cwd, defaultCwd: cwd, getAdapter: createAdapterFactory({ agy: adapter }), enableCron: false,
@@ -321,4 +321,14 @@ test('Phase 8 resumes the same session after idle eviction, launch changes and e
   await hub.close();
   assert.equal(hub.adapter.sessions.size, 0);
   assert.throws(() => process.kill(final.pid, 0), { code: 'ESRCH' });
+});
+
+test('Phase 8 falls back from mode=auto to accept-edits when Agy ACP omits auto from availableModes', async t => {
+  const hub = await fixture(t, { env: { AGY_MOCK_NO_AUTO_MODE: '1' } });
+  const agent = await hub.add({ permission_mode: 'auto' });
+  const run = await hub.finished(await hub.send(agent, 'check fallback'));
+  assert.equal(run.status, 'completed');
+  const modeCalls = hub.calls('session/set_config_option').filter(c => c.message.params.configId === 'mode');
+  assert.equal(modeCalls.length, 1);
+  assert.equal(modeCalls[0].message.params.value, 'accept-edits');
 });
