@@ -145,6 +145,11 @@ const tools = [
     id: string,
     reason: { type: 'string', description: '可选：撤回原因说明' },
   }, ['id']),
+  tool('get_quota_status', '【总经理专用】查询各引擎/账号（Codex、Agy、Claude、OpenCode 等）的实时剩余额度百分比、重置时间、账号余额、近 6 小时限流告警及 Token 用量统计，便于合理排班与切换引擎。', {
+    range: { enum: ['today', 'week', 'all'], default: 'today', description: 'Token 用量统计范围：today（今日，默认）/ week（近 7 天）/ all（累计）' },
+    refresh: { type: 'boolean', default: false, description: '是否跳过缓存强制刷新实时上游额度（默认 false）' },
+    includeAgents: { type: 'boolean', default: false, description: '是否附带每个角色的详细 Token 用量明细（默认 false，保持返回精简）' },
+  }),
 ];
 const isWorkerRole = process.argv.includes('--worker') || process.env.AGENT_HUB_CALLER_ROLE === 'worker';
 const activeTools = isWorkerRole ? tools.filter(item => item.name === 'search_history' || item.name === 'read_run') : tools;
@@ -162,7 +167,7 @@ const instructions = '总经理负责派发、验收与决定后续安排，项�
   '收到逐级审批任务时，能自行决断的直接调用 decide_approval 放行或驳回；涉及高风险或拿不准的，附清晰建议调用 escalate_approval 升级给上级，处理完立即结束本轮。';
 const respond = (id, payload) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...payload }) + '\n');
 const error = (id, code, message) => respond(id, { error: { code, message } });
-const remoteToolTimeouts = { probe_remote_opencode: 20000, bootstrap_remote_opencode: 125000 };
+const remoteToolTimeouts = { probe_remote_opencode: 20000, bootstrap_remote_opencode: 125000, get_quota_status: 20000 };
 
 async function call(name, args) {
   const { AGENT_HUB_URL, AGENT_HUB_TOKEN, AGENT_HUB_CALLER_ID, AGENT_HUB_CALLER_RUN_ID } = process.env;

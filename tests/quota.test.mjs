@@ -7,6 +7,7 @@ import {
   createQuotaService, formatWindowLabel, normalizeAgyUsageMonitorQuota, normalizeCodexRateLimits, probeAgyQuota,
 } from '../src/quota.mjs';
 import { testHub } from './fixtures/hub.mjs';
+import { client, turn } from './fixtures/mcp.mjs';
 
 test('normalizeCodexRateLimits parses primary, secondary, extra buckets, credits and reset credits', () => {
   assert.equal(formatWindowLabel(10080), '7 天窗口');
@@ -196,4 +197,62 @@ test('normalizeAgyUsageMonitorQuota and probeAgyQuota parse pools and degrade gr
   const live = await probeAgyQuota({ scriptPath: mockScript });
   assert.equal(live.ok, true);
   assert.deepEqual(live.windows.map(w => w.usedPercent), [40, 10]);
+});
+
+test('MCP get_quota_status lets GM inspect remaining quotas across engines and blocks non-GM callers', async t => {
+  let probes = 0;
+  const quotaService = createQuotaService({
+    cacheTtlMs: 60_000,
+    readAgyQuota: async () => normalizeAgyUsageMonitorQuota({
+      quotas: {
+        pools: [
+          { poolKey: 'Gemini', remaining5hPct: 92, remainingWeeklyPct: 79 },
+          { poolKey: 'Claude & GPT', remaining5hPct: 100, remainingWeeklyPct: 95 },
+        ],
+      },
+    }),
+    readCodexRateLimits: async () => {
+      probes++;
+      return normalizeCodexRateLimits({
+        ordinaryUsageAllowed: true,
+        rateLimits: {
+          limitId: 'codex',
+          planType: 'pro',
+          primary: { usedPercent: 16, windowDurationMins: 10080, resetsAt: 1796472167 },
+          credits: { hasCredits: true, unlimited: false, balance: '48348.39' },
+        },
+      });
+    },
+  });
+
+  const hub = await testHub(t, { quotaService, enableCron: false });
+  const [gm] = hub.db.listAgents();
+  const manager = hub.db.createAgent({
+    name: '研发主管', role: 'manager', engine: 'codex', cwd: hub.cwd, parent_agent_id: gm.id,
+  });
+
+  const gmTurn = await turn(hub, gm);
+  const mgrTurn = await turn(hub, manager);
+  const gmMcp = client(t, gmTurn.context);
+  const mgrMcp = client(t, mgrTurn.context);
+
+  const denied = await mgrMcp.tool('get_quota_status', {});
+  assert.equal(denied.isError, true);
+  assert.equal(denied.value.status, 403);
+
+  const res = await gmMcp.tool('get_quota_status', { range: 'today' });
+  assert.equal(res.isError, false);
+  const codex = res.value.engines.find(e => e.engine === 'codex');
+  const agy = res.value.engines.find(e => e.engine === 'agy');
+  assert.equal(codex.windows[0].usedPercent, 16);
+  assert.equal(codex.windows[0].remainingPercent, 84);
+  assert.equal(codex.credits.balance, 48348.39);
+  assert.equal(agy.windows[0].remainingPercent, 92);
+  assert.equal(agy.extraBuckets[0].windows[1].remainingPercent, 95);
+  assert.equal(res.value.usage.byAgent, undefined);
+
+  const detailed = await gmMcp.tool('get_quota_status', { range: 'all', refresh: true, includeAgents: true });
+  assert.equal(detailed.isError, false);
+  assert.equal(probes, 2);
+  assert.ok(Array.isArray(detailed.value.usage.byAgent));
 });

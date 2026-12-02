@@ -767,6 +767,40 @@ export function createHubServer({
     };
   }
 
+  async function loadQuotaSummary({ range = 'today', refresh = false } = {}) {
+    if (!['today', 'week', 'all'].includes(range)) invalid('range');
+    let sinceIso = null;
+    if (range === 'today') {
+      const start = new Date();
+      start.setHours(0, 0, 0, 0);
+      sinceIso = start.toISOString();
+    } else if (range === 'week') {
+      sinceIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    }
+    const enginesQuota = await quotaService.getEnginesQuota({ refresh });
+    const codexEntry = enginesQuota.find(e => e.engine === 'codex');
+    return {
+      range,
+      fetchedAt: codexEntry?.fetchedAt ?? new Date().toISOString(),
+      engines: enginesQuota,
+      usage: db.getUsageSummary(sinceIso),
+    };
+  }
+
+  function withRemainingPercent(engine) {
+    const addRem = w => ({
+      ...w,
+      remainingPercent: Number.isFinite(w?.usedPercent) ? Math.max(0, Math.round((100 - w.usedPercent) * 10) / 10) : null,
+    });
+    return {
+      ...engine,
+      windows: Array.isArray(engine.windows) ? engine.windows.map(addRem) : [],
+      extraBuckets: Array.isArray(engine.extraBuckets)
+        ? engine.extraBuckets.map(b => ({ ...b, windows: Array.isArray(b.windows) ? b.windows.map(addRem) : [] }))
+        : [],
+    };
+  }
+
   function probeSsh({ sshHost, remoteBin }) {
     validateSshHost(sshHost);
     if (remoteBin !== undefined) validateRemoteBin(remoteBin);
@@ -832,6 +866,20 @@ export function createHubServer({
     if (name === 'list_engine_options') {
       if (args.refresh !== undefined && typeof args.refresh !== 'boolean') invalid('refresh');
       return await loadEngineOptions(args.refresh === true);
+    }
+    if (name === 'get_quota_status') {
+      if (caller.role !== 'gm') throw new HubError(403, 'FORBIDDEN', '仅总经理可以查询全局账号剩余额度');
+      const range = args.range ?? 'today';
+      if (args.refresh !== undefined && typeof args.refresh !== 'boolean') invalid('refresh');
+      if (args.includeAgents !== undefined && typeof args.includeAgents !== 'boolean') invalid('includeAgents');
+      const summary = await loadQuotaSummary({ range, refresh: args.refresh === true });
+      const { byAgent, ...usageBase } = summary.usage;
+      return {
+        range: summary.range,
+        fetchedAt: summary.fetchedAt,
+        engines: summary.engines.map(withRemainingPercent),
+        usage: args.includeAgents === true ? { ...usageBase, byAgent } : usageBase,
+      };
     }
     if (name === 'list_ssh_hosts') return { hosts: await listSshHosts(sshHome) };
     if (name === 'probe_remote_opencode') return probeSsh(args);
@@ -1047,24 +1095,8 @@ export function createHubServer({
       if (pathname === '/api/schedules') return reply(res, 200, db.listSchedules(url.searchParams.get('agentId')));
       if (pathname === '/api/quota') {
         const range = url.searchParams.get('range') ?? 'today';
-        if (!['today', 'week', 'all'].includes(range)) invalid('range');
-        let sinceIso = null;
-        if (range === 'today') {
-          const start = new Date();
-          start.setHours(0, 0, 0, 0);
-          sinceIso = start.toISOString();
-        } else if (range === 'week') {
-          sinceIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-        }
         const refresh = url.searchParams.get('refresh') === '1';
-        const enginesQuota = await quotaService.getEnginesQuota({ refresh });
-        const codexEntry = enginesQuota.find(e => e.engine === 'codex');
-        return reply(res, 200, {
-          range,
-          fetchedAt: codexEntry?.fetchedAt ?? new Date().toISOString(),
-          engines: enginesQuota,
-          usage: db.getUsageSummary(sinceIso),
-        });
+        return reply(res, 200, await loadQuotaSummary({ range, refresh }));
       }
       if (pathname === '/api/activity') {
         const limit = Number(url.searchParams.get('limit') ?? 50);
