@@ -49,7 +49,7 @@ test('Phase 6 tools/list advertises the new tools and their input schemas', asyn
   const scheduleFields = {
     agentId: 'string', name: 'string', cron_expr: 'string', run_at: 'string',
     delay_seconds: 'integer', one_shot: 'boolean', prompt: 'string', enabled: 'boolean', session_mode: undefined,
-    check_command: ['string', 'null'], check_cwd: ['string', 'null'], check_timeout_sec: 'integer', notify_on_output: 'boolean',
+    check_command: 'string', check_cwd: 'string', check_timeout_sec: 'integer', notify_on_output: 'boolean',
   };
   const expected = [
     ['delete_agent', { agentId: 'string' }, ['agentId']],

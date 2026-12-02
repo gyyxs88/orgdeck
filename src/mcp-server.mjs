@@ -21,30 +21,30 @@ const configFields = {
 };
 const scheduleFields = {
   agentId: string, name: string,
-  cron_expr: { type: 'string', description: '循环任务 5 段 Cron 表达式（本机时间，如 15 8 * * *）。与 run_at / delay_seconds 三选一。' },
-  run_at: { type: 'string', description: '一次性任务触发时间（ISO-8601，建议带时区如 2026-12-01T08:02:00+08:00），触发一次后自动停用。与 cron_expr / delay_seconds 三选一。' },
-  delay_seconds: { type: 'integer', minimum: 1, maximum: 31536000, description: '一次性延迟任务倒计时秒数（如 600 表示 10 分钟后触发一次并自动停用）。与 cron_expr / run_at 三选一。' },
-  one_shot: { type: 'boolean', description: '是否仅触发一次后自动停用（指定 run_at 或 delay_seconds 时自动为 true）。' },
+  cron_expr: { type: 'string', description: '循环 5 段 Cron（如 15 8 * * *；与 run_at/delay_seconds 三选一）' },
+  run_at: { type: 'string', description: '单次触发 ISO 时间（与 cron_expr/delay_seconds 三选一）' },
+  delay_seconds: { type: 'integer', minimum: 1, maximum: 31536000, description: '单次延迟秒数（与 cron_expr/run_at 三选一）' },
+  one_shot: { type: 'boolean', description: '仅触发一次后自动停用' },
   prompt: string, enabled: boolean,
   session_mode: {
     enum: ['ephemeral', 'fresh', 'continue'],
-    description: '定时任务会话模式：ephemeral 独立临时不污染主会话（默认）、fresh 清空主会话重开、continue 沿用主会话。',
+    description: 'ephemeral 临时（默认）/ fresh 重开 / continue 主会话',
   },
   check_command: {
-    type: ['string', 'null'],
-    description: '可选：本机前置巡检/自动脚本命令（0 Token 零额度执行）。设置后到点先运行脚本：若退出码为 0 且 stdout 有非空输出且 notify_on_output 为 true，则自动把脚本输出拼入 prompt 唤醒目标角色；stdout 为空则静默跳过不唤醒。传 null 清空恢复为普通定时任务。',
+    type: 'string',
+    description: '可选：本机巡检脚本命令（0 Token 跑脚本，有 stdout 再唤醒；传空串清空）',
   },
   check_cwd: {
-    type: ['string', 'null'],
-    description: '可选：巡检脚本的工作目录（本机路径）；留空默认使用目标角色的工作目录。',
+    type: 'string',
+    description: '可选：脚本本机目录（留空默认用角色目录）',
   },
   check_timeout_sec: {
     type: 'integer', minimum: 5, maximum: 600,
-    description: '可选：巡检脚本超时秒数（5~600，默认 60 秒）。',
+    description: '可选：脚本超时秒数（5~600，默认 60）',
   },
   notify_on_output: {
     type: 'boolean',
-    description: '可选：配合 check_command 使用。true（默认）表示脚本有 stdout 输出时唤醒目标角色处理；false 表示纯脚本自动任务，仅定时执行脚本不唤醒角色。',
+    description: '可选：true（默认，有输出才唤醒）/ false（纯脚本不唤醒）',
   },
 };
 
@@ -92,7 +92,7 @@ const tools = [
     sshHost: string, method: { enum: ['auto', 'installer'] },
   }, ['sshHost']),
   tool('list_schedules', '列出有权管理的定时任务，可按角色筛选。', { agentId: string }),
-  tool('create_schedule', '为指定角色创建循环、一次性或脚本哨兵定时任务（cron_expr、run_at、delay_seconds 三选一；配 check_command 可 0 Token 定时跑脚本，有输出才唤醒角色）。', scheduleFields, ['agentId', 'name']),
+  tool('create_schedule', '创建循环、一次性或脚本哨兵定时任务（配 check_command 可 0 Token 巡检，有输出才唤醒）。', scheduleFields, ['agentId', 'name']),
   tool('update_schedule', '更新定时任务。可通过 agentId 更改执行角色。', {
     scheduleId: string, ...scheduleFields,
   }, ['scheduleId']),
