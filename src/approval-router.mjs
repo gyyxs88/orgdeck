@@ -9,6 +9,7 @@ const responseHints = {
   user_input: '{ answers: { 问题ID: { answers: ["回答"] } } }',
   mcp_elicitation: '{ action: "accept" | "decline" | "cancel", content: 填写的对象（可选）, _meta: { persist: "session" }（可选；当请求 _meta.persist 包含 "session" 时，常规安全操作请优先带此项以免重复弹窗） }',
   acp_permission: '{ optionId: "请求中提供的选项 ID" }',
+  claude_permission: '{ decision: "accept" | "acceptForSession" | "decline" | "cancel", message?: "拒绝原因（可选）" }',
 };
 
 export function approvalRouting(reviewer, escalation_trail = []) {

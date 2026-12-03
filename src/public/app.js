@@ -107,6 +107,7 @@ const interactionLabels = {
   mcp_elicitation: '外部连接器 / MCP 确认',
   user_input: 'Agent 提问待回复',
   acp_permission: 'Agy 工具权限审批',
+  claude_permission: 'Claude 工具权限审批',
 };
 
 let dialogEngine;
@@ -2679,6 +2680,84 @@ function buildInteractionCard(item, { showAgent = false } = {}) {
       actions.append(chatBtn);
     }
     card.append(actions);
+  } else if (item.kind === 'claude_permission') {
+    const toolName = params.display_name || params.tool_name || '工具调用';
+    const input = params.input ?? {};
+    const titleParts = [toolName, params.description].filter(Boolean);
+    card.append(el('div', 'interaction-desc', titleParts.join(' · ')));
+    if (params.decision_reason) card.append(el('div', 'interaction-desc', params.decision_reason));
+    if (params.tool_name === 'AskUserQuestion' && Array.isArray(input.questions) && input.questions.length) {
+      const inputs = [];
+      for (const q of input.questions) {
+        const block = el('div', 'interaction-question');
+        if (q.header) block.append(el('span', 'pill', q.header));
+        block.append(el('div', 'interaction-q-text', q.question || '请回答'));
+        let control;
+        if (Array.isArray(q.options) && q.options.length) {
+          control = el('select', 'interaction-select');
+          for (const opt of q.options) {
+            const label = opt.label || String(opt);
+            control.add(new Option(opt.description ? `${label} — ${opt.description}` : label, label));
+          }
+        } else {
+          control = el('input', 'interaction-input');
+          control.placeholder = '输入你的回复';
+        }
+        bindDraftInput(control, draftInteractionInputs, `claude:${item.id}:${q.question}`);
+        inputs.push({ key: q.question, control });
+        block.append(control);
+        card.append(block);
+      }
+      const actions = el('div', 'act-actions');
+      const submitBtn = el('button', 'act-btn approve', '✓ 提交回复');
+      const cancelBtn = el('button', 'act-btn reject', '✕ 拒绝');
+      submitBtn.type = cancelBtn.type = 'button';
+      submitBtn.onclick = () => {
+        const answers = {};
+        for (const { key, control } of inputs) {
+          if (control.value.trim()) answers[key] = control.value.trim();
+        }
+        respondInteractionAction(item.id, { decision: 'accept', answers }, [submitBtn, cancelBtn]);
+      };
+      cancelBtn.onclick = () => respondInteractionAction(item.id, { decision: 'decline' }, [submitBtn, cancelBtn]);
+      actions.append(submitBtn, cancelBtn);
+      if (showAgent) {
+        const chatBtn = el('button', 'act-btn', '打开对话');
+        chatBtn.type = 'button';
+        chatBtn.onclick = () => openChatModal(item.agent_id);
+        actions.append(chatBtn);
+      }
+      card.append(actions);
+    } else {
+      if (input && Object.keys(input).length) {
+        const summary = input.command || input.file_path || input.path
+          ? [input.command, input.file_path || input.path, params.blocked_path].filter(Boolean).join('\n')
+          : JSON.stringify(input, null, 2);
+        card.append(el('pre', 'interaction-code', summary));
+      }
+      const actions = el('div', 'act-actions');
+      const btns = [];
+      const addBtn = (cls, label, payload) => {
+        const btn = el('button', 'act-btn' + (cls ? ' ' + cls : ''), label);
+        btn.type = 'button';
+        btns.push(btn);
+        btn.onclick = () => respondInteractionAction(item.id, payload, btns);
+        actions.append(btn);
+      };
+      addBtn('approve', '✓ 允许本次', { decision: 'accept' });
+      if (!params.suppress_always_allow_rule && Array.isArray(params.permission_suggestions) && params.permission_suggestions.length) {
+        addBtn('approve', '✓ 本会话允许', { decision: 'acceptForSession' });
+      }
+      addBtn('reject', '✕ 拒绝', { decision: 'decline' });
+      addBtn('', '取消', { decision: 'cancel' });
+      if (showAgent) {
+        const chatBtn = el('button', 'act-btn', '打开对话');
+        chatBtn.type = 'button';
+        chatBtn.onclick = () => openChatModal(item.agent_id);
+        actions.append(chatBtn);
+      }
+      card.append(actions);
+    }
   }
   return card;
 }

@@ -232,13 +232,17 @@ export const defaultGmSystemPrompt = `你是本公司的「总经理（GM）」�
 export function createHubServer({
   dataDir = resolve(root, 'data'), getAdapter, heartbeatMs = 15000, defaultCwd = resolve(root), maxChainDepth, sshHome,
   cronIntervalMs, enableCron = true, engineOptions = createEngineOptions(), cliManager = createCliManager(),
-  quotaService = createQuotaService(), gmSystemPrompt = defaultGmSystemPrompt,
+  quotaService, gmSystemPrompt = defaultGmSystemPrompt,
   keyProxy = new LocalKeyProxy({ dataDir }), remoteBootstrap = { probeRemoteOpenCode, bootstrapRemoteOpenCode },
   feishuBridge, enableFeishu = true, remoteAccess, enableRemoteTunnel = true,
 } = {}) {
   const internalToken = randomBytes(32).toString('hex');
   const uploadDir = resolve(dataDir, 'uploads');
   const db = new HubDatabase(resolve(dataDir, 'hub.sqlite'));
+  quotaService ??= createQuotaService({
+    dataDir,
+    findLatestClaudeLog: () => db.getLatestEngineLogPath('claude'),
+  });
   const defaults = {
     max_chain_depth: maxChainDepth ?? Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 12),
     idle_session_minutes: 10, approval_escalation_minutes: 0, default_cwd: defaultCwd,
@@ -251,6 +255,9 @@ export function createHubServer({
     logDir: resolve(dataDir, 'logs'), uploadDir,
     getAdapter: getAdapter ?? createAdapterFactory({}, { codexIsolatedHome: resolve(dataDir, 'codex-home'), keyProxy }),
     getHubContext,
+    onEngineRateLimit: (engine, info) => {
+      if (engine === 'claude') quotaService.recordClaudeRateLimit?.(info);
+    },
   });
   function applyAutoHandoffSettings() {
     scheduler.setAutoHandoff({ tokens: settings.auto_handoff_tokens, turns: settings.auto_handoff_turns });

@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { createAdapterFactory, engines } from '../src/adapters/index.mjs';
 import { ClaudeAdapter } from '../src/adapters/claude.mjs';
+import { ClaudeInteractiveAdapter } from '../src/adapters/claude-interactive.mjs';
 import { OpenCodeAdapter } from '../src/adapters/opencode.mjs';
 import { OpenCodeSshAdapter } from '../src/adapters/opencode-ssh.mjs';
 import { hubEnvNames, hubMcpArgs, resolveNpmShim } from '../src/adapters/process-utils.mjs';
@@ -63,15 +64,16 @@ function parse(adapter, events) {
 test('Phase 3 factory and Claude arguments include continuation, model, effort and all permission modes', () => {
   const get = createAdapterFactory();
   assert.deepEqual(engines, ['agy', 'codex', 'claude', 'opencode', 'opencode-ssh']);
-  assert.ok(get('claude') instanceof ClaudeAdapter);
+  assert.ok(get('claude') instanceof ClaudeInteractiveAdapter);
   assert.ok(get('opencode') instanceof OpenCodeAdapter);
   assert.ok(get('opencode-ssh') instanceof OpenCodeSshAdapter);
+  const claude = new ClaudeAdapter();
   for (const [permission_mode, args] of Object.entries({
     readonly: ['--permission-mode', 'plan'], workspace: ['--permission-mode', 'acceptEdits'],
     auto: ['--permission-mode', 'auto'], full: ['--dangerously-skip-permissions'],
   })) {
-    assert.deepEqual(get('claude').buildArgs({ permission_mode }), ['--print', '--output-format', 'stream-json', '--verbose', ...args]);
-    assert.deepEqual(get('claude').buildArgs({ permission_mode, model: 'sonnet', effort: 'high', session_id: 'prior' },
+    assert.deepEqual(claude.buildArgs({ permission_mode }), ['--print', '--output-format', 'stream-json', '--verbose', ...args]);
+    assert.deepEqual(claude.buildArgs({ permission_mode, model: 'sonnet', effort: 'high', session_id: 'prior' },
       { attachments: ['one.png'], mcpConfig: 'mcp.json' }), [
       '--print', '--output-format', 'stream-json', '--verbose', ...args, '--resume', 'prior',
       '--model', 'sonnet', '--effort', 'high', '--input-format', 'stream-json',

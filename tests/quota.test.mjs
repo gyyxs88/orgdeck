@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  createQuotaService, formatWindowLabel, normalizeAgyUsageMonitorQuota, normalizeCodexRateLimits, probeAgyQuota,
+  createQuotaService, extractLatestClaudeRateLimitFromLog, formatWindowLabel,
+  normalizeAgyUsageMonitorQuota, normalizeClaudeRateLimit, normalizeCodexRateLimits,
+  probeAgyQuota, probeClaudeQuota,
 } from '../src/quota.mjs';
 import { testHub } from './fixtures/hub.mjs';
 import { client, turn } from './fixtures/mcp.mjs';
@@ -255,4 +257,57 @@ test('MCP get_quota_status lets GM inspect remaining quotas across engines and b
   assert.equal(detailed.isError, false);
   assert.equal(probes, 2);
   assert.ok(Array.isArray(detailed.value.usage.byAgent));
+});
+
+test('normalizeClaudeRateLimit and probeClaudeQuota track 5h/7d windows, handle resets, and fall back to logs', t => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const active = normalizeClaudeRateLimit({
+    status: 'allowed_warning',
+    rateLimitType: 'five_hour',
+    unifiedWindows: {
+      five_hour: { utilization: 0.88, resetsAt: nowSec + 3600, status: 'allowed_warning' },
+      seven_day: { utilization: 0.15, resetsAt: nowSec + 86400 * 3, status: 'allowed' },
+    },
+  }, { planType: 'pro', nowMs: nowSec * 1000 });
+  assert.equal(active.ok, true);
+  assert.equal(active.planType, 'pro');
+  assert.equal(active.ordinaryUsageAllowed, true);
+  assert.deepEqual(active.windows.map(w => [w.label, w.usedPercent]), [['5 小时窗口', 88], ['7 天窗口', 15]]);
+
+  // Once five_hour resetsAt passes, it resets to 0% and clears rejected state while keeping active 7d window.
+  const reset = normalizeClaudeRateLimit({
+    status: 'rejected',
+    rateLimitType: 'five_hour',
+    unifiedWindows: {
+      five_hour: { utilization: 1.01, resetsAt: nowSec - 60, status: 'rejected' },
+      seven_day: { utilization: 0.15, resetsAt: nowSec + 86400 * 3, status: 'allowed' },
+    },
+  }, { planType: 'pro', nowMs: nowSec * 1000 });
+  assert.equal(reset.ordinaryUsageAllowed, true);
+  assert.equal(reset.rateLimitReachedType, null);
+  assert.deepEqual(reset.windows.map(w => [w.label, w.usedPercent, w.resetsAt === null]), [
+    ['5 小时窗口', 0, true],
+    ['7 天窗口', 15, false],
+  ]);
+
+  const dir = mkdtempSync(join(tmpdir(), 'hub-claude-quota-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const logPath = join(dir, 'run.jsonl');
+  const credsPath = join(dir, 'creds.json');
+  writeFileSync(credsPath, JSON.stringify({ claudeAiOauth: { subscriptionType: 'pro', accessToken: 'secret-never-read' } }));
+  writeFileSync(logPath, [
+    JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { unifiedWindows: { five_hour: { utilization: 0.4, resetsAt: nowSec + 1800, status: 'allowed' } } } }),
+    JSON.stringify({ type: 'rate_limit_event', written_at: '2026-12-03T01:00:00Z', rate_limit_info: { unifiedWindows: { five_hour: { utilization: 0.65, resetsAt: nowSec + 1800, status: 'allowed' }, seven_day: { utilization: 0.2, resetsAt: nowSec + 86400, status: 'allowed' } } } }),
+  ].join('\n'));
+  const extracted = extractLatestClaudeRateLimitFromLog(logPath);
+  assert.equal(extracted.info.unifiedWindows.five_hour.utilization, 0.65);
+
+  const probed = probeClaudeQuota({
+    credentialsPath: credsPath,
+    findLatestClaudeLog: () => logPath,
+    nowMs: nowSec * 1000,
+  });
+  assert.equal(probed.ok, true);
+  assert.equal(probed.planType, 'pro');
+  assert.deepEqual(probed.windows.map(w => w.usedPercent), [65, 20]);
 });

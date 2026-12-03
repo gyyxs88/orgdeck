@@ -66,12 +66,13 @@ export class AgentScheduler {
 
   constructor(db, {
     logDir, uploadDir = resolve(logDir, '../uploads'), getAdapter = createAdapterFactory(), getHubContext,
-    backgroundWaitTimeoutMs = 90_000, noOutputTimeoutMs = 15 * 60_000,
+    backgroundWaitTimeoutMs = 90_000, noOutputTimeoutMs = 15 * 60_000, onEngineRateLimit = null,
   }) {
     this.db = db;
     this.logDir = resolve(logDir);
     this.backgroundWaitTimeoutMs = backgroundWaitTimeoutMs;
     this.noOutputTimeoutMs = noOutputTimeoutMs;
+    this.onEngineRateLimit = onEngineRateLimit;
     this.getAdapter = engine => {
       const adapter = getAdapter(engine);
       if (adapter.interactive === true && typeof adapter.runTurn === 'function' && !this.#interactiveAdapters.has(adapter)) {
@@ -821,6 +822,10 @@ export class AgentScheduler {
               this.#recordUsage(agent, active, payload?.usage ?? payload);
               return;
             }
+            if (type === 'rate_limit') {
+              this.onEngineRateLimit?.(agent.engine, payload);
+              return;
+            }
             if (type === 'session') sessionId = payload.sessionId;
             if (['text', 'thought', 'tool_call', 'tool_result'].includes(type)) active.hasModelActivity = true;
             this.#record(active, type, payload);
@@ -897,6 +902,10 @@ export class AgentScheduler {
               for (const { type, payload } of parse(value)) {
                 if (type === 'usage') {
                   this.#recordUsage(agent, active, payload?.usage ?? payload);
+                  continue;
+                }
+                if (type === 'rate_limit') {
+                  this.onEngineRateLimit?.(agent.engine, payload);
                   continue;
                 }
                 if (type === 'background_wait') {

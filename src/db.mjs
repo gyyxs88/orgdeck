@@ -341,6 +341,12 @@ export class HubDatabase {
 
   getRun(id) { return this.sqlite.prepare('SELECT * FROM runs WHERE id = ?').get(id); }
 
+  getLatestEngineLogPath(engine) {
+    return this.sqlite.prepare(
+      'SELECT log_path FROM runs WHERE engine_used = ? AND log_path IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1'
+    ).get(engine)?.log_path ?? null;
+  }
+
   findRunByKey(key) {
     return this.sqlite.prepare('SELECT * FROM runs WHERE idempotency_key = ?').get(key);
   }

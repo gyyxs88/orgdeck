@@ -71,7 +71,7 @@ const tools = [
     agentId: string, recentRuns: { type: 'integer', minimum: 0, maximum: 20, default: 5 },
   }, ['agentId']),
   tool('stop_agent', '强停目标角色正在运行的轮次。', { agentId: string }, ['agentId']),
-  tool('steer_agent', '向正在运行的下属中途插话纠偏（无需等当前轮结束）。目前仅下属使用 Codex 引擎时支持；非 Codex 引擎会返回 STEER_UNSUPPORTED，此时请改用 send_task(queue: true) 排队或 stop_agent 强停重派。', {
+  tool('steer_agent', '向正在运行的下属中途插话纠偏（无需等当前轮结束）。支持 Codex 与 Claude 引擎；其他不支持插话的引擎会返回 STEER_UNSUPPORTED，此时请改用 send_task(queue: true) 排队或 stop_agent 强停重派。', {
     agentId: string, prompt: string,
   }, ['agentId', 'prompt']),
   tool('report_to_superior', '主动向直属上级（或配置的汇报对象）发送阶段性进度、紧急任务完工结果或中途风险汇报。当你名下仍有其他并行任务在跑、或本轮还要继续推进其余工作但需要立刻同步上级时使用；调用后不会中断你当前轮次。', {
@@ -175,7 +175,7 @@ const instructions = '总经理负责派发、验收与决定后续安排，项�
   '【老板拍板铁律】总经理凡是遇到需要老板做决定/拍板的事项（方案取舍、费用授权、对外发送、高危变更、优先级确认等），必须调用 request_decision 登记到老板的审批看板，结合实际场景设计 2~6 个具体可落地的 options（不要偷懒只给同意/否决，推荐项标 recommended: true，多选场景传 multiSelect: true），严禁只在聊天文字里口头提问等待回复；登记前可按需调 list_decisions 防重，情况变化不再需要拍板时调 cancel_decision 撤回。老板在看板拍板后平台会自动通知你执行。' +
   '所有历史执行记录（无论此前使用 Agy、Codex、Claude 还是 OpenCode）均完整保存在 OrgDeck 账本中；当切换引擎、换班或需要回查更早执行记录与工具细节时，直接调用 search_history 按关键词/时间检索全量历史，再调用 read_run 读取完整无截断内容与分页事件明细，切勿因新会话未带旧窗口而回复“查不到”。' +
   '派活前可查看下属 session_input_tokens 与 session_turns，切无关新项目用 sessionMode: "fresh"，同项目进入下一阶段或上下文偏满时用 sessionMode: "handoff"，临时独立查询用 "ephemeral"。' +
-  '对运行中的下属做补充或纠偏按三级处理：①轻度补充且下属为 Codex 时，用 steer_agent 无损插话；②非 Codex 引擎且无需打断当前步骤时，用 send_task(queue: true) 排队接续；③若下属方向严重偏离必须立刻止损，先显式调用 stop_agent 强停，再用 send_task 发送以「【纠偏】」开头的指令（同一会话会自动承接上下文）。' +
+  '对运行中的下属做补充或纠偏按三级处理：①轻度补充且下属为 Codex/Claude 时，用 steer_agent 无损插话；②其他引擎且无需打断当前步骤时，用 send_task(queue: true) 排队接续；③若下属方向严重偏离必须立刻止损，先显式调用 stop_agent 强停，再用 send_task 发送以「【纠偏】」开头的指令（同一会话会自动承接上下文）。' +
   '创建 opencode-ssh 远端员工前，先调用 probe_remote_opencode 检查远端是否已安装 OpenCode 及可执行路径；未安装可调用 bootstrap_remote_opencode 一键安装；创建或更新时在 extra_config_json 中一并配置 sshHost、remoteBin、useKeyProxy: true 和 standaloneCli: true（沿用既有 opencode-orgdeck 包装脚本的旧任务除外）。若需远端员工在任务结束后保留预览或测试服务，要求其使用 setsid 或 nohup ... </dev/null >/path/to/app.log 2>&1 & 彻底脱离终端与父脚本管道（脚本含 exec > >(tee ...) 或外层接 | tail 时，禁止在 ( cd ... && cmd & ) 子 shell 中遗留指向管道的句柄，以免脚本已跑完但 | tail 永久卡死）。' +
   '当你名下仍有并行子任务未结束时，系统会暂缓常规自动汇报以防刷屏；若某项紧急任务已先完成、或中途发现需立刻同步/拍板的事项，请主动调用 report_to_superior 立即上报上级（紧急传 urgent: true），报完仍可继续推进其余工作。' +
   '设置循环巡检或一次性延迟提醒一律使用 create_schedule（循环传 cron_expr，一次性传 run_at 或 delay_seconds），严禁调用 CLI 自带的 schedule 定时器工具（会阻塞当前会话且重启丢失）。需要高频监控外部系统（如 Todoist 新增任务、邮箱、服务状态）时，优先编写本机轻量脚本并通过 create_schedule 的 check_command 挂为「脚本哨兵」：无变化时 stdout 留空（0 Token 静默跳过），发现新增或异常时将精简摘要打印到 stdout，平台会自动唤醒目标角色处理。' +
