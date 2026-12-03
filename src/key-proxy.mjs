@@ -21,6 +21,11 @@ const isObject = value => value && typeof value === 'object' && !Array.isArray(v
 const maskKey = apiKey => '****' + (apiKey.length > 4 ? apiKey.slice(-4) : '');
 const newStats = () => ({ cooldownUntil: null, requests: 0, rateLimits: 0, lastUsedAt: null, lastError: null });
 const remainingCooldown = (stats, now) => Math.max(0, (stats.cooldownUntil ?? now) - now);
+const defaultUpstreamTimeoutMs = 180_000;
+function parseTimeoutMs(value, fallback) {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 ? ms : fallback;
+}
 
 function invalid(field) {
   throw new HubError(400, 'INVALID_INPUT', '无效的代理配置字段：' + field);
@@ -101,10 +106,16 @@ export class LocalKeyProxy {
   #starting;
   #closing;
 
-  constructor({ dataDir, fetchImpl = fetch, now = () => Date.now() }) {
+  constructor({
+    dataDir, fetchImpl = fetch, now = () => Date.now(),
+    upstreamHeaderTimeoutMs = parseTimeoutMs(process.env.AGENT_HUB_KEY_PROXY_HEADER_TIMEOUT_MS, defaultUpstreamTimeoutMs),
+    upstreamIdleTimeoutMs = parseTimeoutMs(process.env.AGENT_HUB_KEY_PROXY_IDLE_TIMEOUT_MS, defaultUpstreamTimeoutMs),
+  }) {
     this.configPath = join(dataDir, 'key-proxy.json');
     this.fetch = fetchImpl;
     this.now = now;
+    this.upstreamHeaderTimeoutMs = parseTimeoutMs(upstreamHeaderTimeoutMs, defaultUpstreamTimeoutMs);
+    this.upstreamIdleTimeoutMs = parseTimeoutMs(upstreamIdleTimeoutMs, defaultUpstreamTimeoutMs);
     try {
       this.#setProviders(validateProviders(JSON.parse(readFileSync(this.configPath, 'utf8')).providers));
     } catch (error) {
@@ -232,7 +243,13 @@ export class LocalKeyProxy {
 
     const headers = filteredHeaders(new Headers(req.headers), ['host', 'authorization']);
     const controller = new AbortController();
-    res.once('close', () => controller.abort());
+    let clientClosed = false;
+    res.once('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        controller.abort();
+      }
+    });
     const url = upstreamUrl(provider.upstreamBaseUrl, path, query);
     const init = { method: req.method, redirect: 'manual', signal: controller.signal };
     if (body.length && !['GET', 'HEAD'].includes(req.method)) init.body = body;
@@ -241,11 +258,32 @@ export class LocalKeyProxy {
       stats.requests++;
       stats.lastUsedAt = this.now();
       let response;
+      let headerTimedOut = false;
+      let headerTimer;
+      const fetchPromise = this.fetch(url, { ...init, headers: { ...headers, authorization: 'Bearer ' + key.apiKey } });
+      fetchPromise.then(resObj => {
+        if (headerTimedOut) void resObj?.body?.cancel?.().catch(() => {});
+      }, () => {});
       try {
-        response = await this.fetch(url, { ...init, headers: { ...headers, authorization: 'Bearer ' + key.apiKey } });
+        response = await Promise.race([
+          fetchPromise,
+          new Promise((_, reject) => {
+            headerTimer = setTimeout(() => {
+              headerTimedOut = true;
+              controller.abort();
+              reject(new HubError(504, 'UPSTREAM_TIMEOUT', '代理上游响应超时'));
+            }, this.upstreamHeaderTimeoutMs);
+          }),
+        ]);
       } catch (error) {
-        if (!controller.signal.aborted) stats.lastError = 'Upstream request failed';
+        if (headerTimedOut) {
+          stats.lastError = 'Upstream timeout (headers)';
+          throw new HubError(504, 'UPSTREAM_TIMEOUT', '代理上游响应超时');
+        }
+        if (!clientClosed) stats.lastError = 'Upstream request failed';
         throw error;
+      } finally {
+        clearTimeout(headerTimer);
       }
       stats.lastError = response.status >= 400 ? 'HTTP ' + response.status : null;
       if (response.status === 429) {
@@ -268,7 +306,44 @@ export class LocalKeyProxy {
       res.writeHead(response.status, outgoing);
       if (response.body) {
         res.flushHeaders();
-        await pipeline(Readable.fromWeb(response.body), res);
+        let streamTimedOut = false;
+        const idleTimeoutMs = this.upstreamIdleTimeoutMs;
+        const watchIdle = async function* (stream) {
+          const iterator = stream[Symbol.asyncIterator]();
+          while (true) {
+            let timer;
+            const nextPromise = iterator.next();
+            nextPromise.catch(() => {});
+            let next;
+            try {
+              next = await Promise.race([
+                nextPromise,
+                new Promise((_, reject) => {
+                  timer = setTimeout(() => {
+                    streamTimedOut = true;
+                    stats.lastError = 'Upstream stream idle timeout';
+                    controller.abort();
+                    reject(new HubError(504, 'UPSTREAM_TIMEOUT', '代理上游流式响应超时'));
+                  }, idleTimeoutMs);
+                }),
+              ]);
+            } catch (error) {
+              clearTimeout(timer);
+              void iterator.return?.().catch(() => {});
+              throw error;
+            } finally {
+              clearTimeout(timer);
+            }
+            if (next.done) return;
+            yield next.value;
+          }
+        };
+        try {
+          await pipeline(watchIdle(Readable.fromWeb(response.body)), res);
+        } catch (error) {
+          if (!streamTimedOut && !clientClosed) stats.lastError = 'Upstream stream failed';
+          throw error;
+        }
       } else res.end();
       return;
     }

@@ -229,3 +229,89 @@ test('human REST queued messages jump ahead of queued subordinate callbacks', as
   finish(gm.id);
   await until(() => db.getRun(cb.id).status === 'completed');
 });
+
+test('auto-clears subordinate error status after superior finishes handling failure callback (single & coalesced)', async t => {
+  const hub = await testHub(t);
+  const { db, scheduler, turns, finish } = hub;
+  const [gm] = db.listAgents();
+  const manager = addManager(hub, gm, { name: '数据主管' });
+  const w1 = db.createAgent({
+    name: '212 远端工位', role: 'worker', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: manager.id, auto_report_to: manager.id,
+  });
+  const w2 = db.createAgent({
+    name: '213 远端工位', role: 'worker', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: manager.id, auto_report_to: manager.id,
+  });
+
+  // Manager is busy while both workers fail so their callbacks coalesce.
+  scheduler.sendTask(manager.id, '主管巡检');
+  await until(() => turns.get(manager.id));
+  const r1 = scheduler.sendTask(w1.id, '任务 1').run;
+  const r2 = scheduler.sendTask(w2.id, '任务 2').run;
+  await until(() => turns.get(w1.id) && turns.get(w2.id));
+  finish(w1.id, { error: '超时失败 1' });
+  await until(() => db.findRunByKey('callback:' + r1.id));
+  finish(w2.id, { error: '超时失败 2' });
+  await until(() => db.getRun(r2.id).status === 'failed');
+  assert.equal(db.getAgent(w1.id).status, 'error');
+  assert.equal(db.getAgent(w2.id).status, 'error');
+
+  // Manager finishes its own turn -> wakes on the coalesced callback.
+  finish(manager.id, { text: '巡检完成' });
+  const cbTurn = await until(() => turns.get(manager.id));
+  assert.match(cbTurn.prompt, /超时失败 1/);
+  assert.match(cbTurn.prompt, /超时失败 2/);
+  // While manager is still handling callback, workers remain in error state.
+  assert.equal(db.getAgent(w1.id).status, 'error');
+  assert.equal(db.getAgent(w2.id).status, 'error');
+
+  // Manager completes callback without retrying either worker -> both auto-reset to idle, preserving last_error.
+  finish(manager.id, { text: '已改派给其他员工处理' });
+  await until(() => db.getAgent(w1.id).status === 'idle' && db.getAgent(w2.id).status === 'idle');
+  assert.equal(db.getAgent(w1.id).last_error, '超时失败 1');
+  assert.equal(db.getAgent(w2.id).last_error, '超时失败 2');
+
+  // Also works when GM (no auto_report_to) completes handling a direct subordinate's failure callback.
+  const drainGm = async () => {
+    await new Promise(resolve => setTimeout(resolve, 30));
+    while (turns.get(gm.id)) {
+      finish(gm.id, { text: '收到' });
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+  };
+  await drainGm();
+  const mgrFail = scheduler.sendTask(manager.id, '直属失败任务').run;
+  await until(() => turns.get(manager.id));
+  finish(manager.id, { error: '直属故障' });
+  await until(() => db.getRun(mgrFail.id).status === 'failed');
+  await until(() => turns.get(gm.id));
+  assert.equal(db.getAgent(manager.id).status, 'error');
+  finish(gm.id, { text: '已安排替代方案' });
+  await until(() => db.getAgent(manager.id).status === 'idle');
+  assert.equal(db.getAgent(manager.id).last_error, '直属故障');
+});
+
+test('PATCH /api/agents/:id supports manual clearError reset', async t => {
+  const hub = await testHub(t);
+  const { db } = hub;
+  const [gm] = db.listAgents();
+  const worker = db.createAgent({
+    name: '异常工位', role: 'worker', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: gm.id, auto_report_to: gm.id, status: 'error', last_error: '测试错误',
+  });
+  const bad = await fetch(hub.url + `/api/agents/${worker.id}`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clearError: 'yes' }),
+  });
+  assert.equal(bad.status, 400);
+
+  const ok = await fetch(hub.url + `/api/agents/${worker.id}`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clearError: true }),
+  });
+  assert.equal(ok.status, 200);
+  const updated = await ok.json();
+  assert.equal(updated.status, 'idle');
+  assert.equal(updated.last_error, '测试错误');
+});

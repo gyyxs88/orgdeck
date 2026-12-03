@@ -309,7 +309,19 @@ const canvas = new FlowCanvas($('canvas-viewport'), {
     try { await api('/agents/' + agent.id + '/stop', 'POST'); }
     catch (error) { notifyGlobal(error.message); }
   },
+  onClearError: agent => clearAgentError(agent),
 });
+
+async function clearAgentError(agent) {
+  if (!agent) return;
+  try {
+    await api('/agents/' + agent.id, 'PATCH', { clearError: true });
+    await loadAgents();
+    notifyGlobal(`已将「${agent.name}」复位为空闲`, 'info');
+  } catch (error) {
+    notifyGlobal(error.message);
+  }
+}
 
 $('zoom-in').onclick = () => canvas.zoomBy(1.18);
 $('zoom-out').onclick = () => canvas.zoomBy(1 / 1.18);
@@ -568,6 +580,8 @@ function renderChatHeader(force = false) {
   const baseStatus = agentStates[agent.status] ?? agent.status;
   statusPill.textContent = (busy && agent.active_started_at) ? baseStatus + ' · ' + formatElapsed(agent.active_started_at) : baseStatus;
   statusPill.dataset.state = agent.status;
+  const clearErrBtn = $('clear-agent-error');
+  if (clearErrBtn) clearErrBtn.hidden = agent.status !== 'error';
   $('stop').hidden = !busy;
   $('stop').disabled = agent.status === 'stopping';
   const canSteer = Boolean(agent.can_steer && !agent.archived);
@@ -1572,6 +1586,9 @@ stream.onmessage = ({ data }) => {
       if (activeTopicId && payload.topic?.id === activeTopicId) loadHistory().catch(() => {});
     }
     return;
+  } else if (event.type === 'agent_updated') {
+    loadAgents().catch(err => notifyGlobal(err.message));
+    return;
   } else if (event.type === 'session' && payload.sessionId) {
     if (runs.get(event.run_id)?.session_mode !== 'ephemeral') {
       liveSessionIds.set(event.agent_id, { runId: event.run_id, sessionId: payload.sessionId });
@@ -1805,6 +1822,7 @@ $('reset-session').onclick = async () => {
     report();
   } catch (error) { report(error); }
 };
+$('clear-agent-error').onclick = () => clearAgentError(currentAgent());
 
 /* ---------- Composer & Images ---------- */
 function autoResizePrompt() {
@@ -4078,6 +4096,13 @@ function renderSearchResults() {
     }
 
     const actions = el('div', 'search-row-actions');
+    if (agent.status === 'error') {
+      const clearBtn = el('button', 'act-btn', '复位空闲');
+      clearBtn.type = 'button';
+      clearBtn.title = '确认已处理，将异常状态复位为空闲';
+      clearBtn.onclick = e => { e.stopPropagation(); clearAgentError(agent); };
+      actions.append(clearBtn);
+    }
     const locBtn = el('button', 'act-btn', '定位');
     locBtn.type = 'button';
     locBtn.onclick = e => { e.stopPropagation(); chooseSearchAgent(agent, false); };

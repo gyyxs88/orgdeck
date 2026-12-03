@@ -645,6 +645,12 @@ export class FlowCanvas {
       stopBtn.append(document.createTextNode(agent.status === 'stopping' ? '停止中' : '停止'));
       stopBtn.onclick = e => { e.stopPropagation(); this.callbacks.onStopAgent(agent); };
       titleRow.append(stopBtn);
+    } else if (agent.status === 'error' && this.callbacks.onClearError) {
+      const clearBtn = el('button', 'node-reset-err-btn', '复位');
+      clearBtn.type = 'button';
+      clearBtn.title = '确认已处理，将异常状态复位为空闲';
+      clearBtn.onclick = e => { e.stopPropagation(); this.callbacks.onClearError(agent); };
+      titleRow.append(clearBtn);
     }
 
     const folder = agent.cwd.split(/[/\\]/).filter(Boolean).at(-1) ?? agent.cwd;

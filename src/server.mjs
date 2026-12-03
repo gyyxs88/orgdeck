@@ -529,6 +529,10 @@ export function createHubServer({
   async function updateAgent(current, body, fields) {
     coordinator.validateParent(current.role, fields.parent_agent_id, current.id);
     if (body.resetSession !== undefined && typeof body.resetSession !== 'boolean') invalid('resetSession');
+    if (body.clearError !== undefined && typeof body.clearError !== 'boolean') invalid('clearError');
+    if (body.clearError && current.status === 'error' && !scheduler.activeRuns.has(current.id)) {
+      fields.status = 'idle';
+    }
     if (body.resetSession || (fields.engine && fields.engine !== current.engine) ||
       (fields.cwd && fields.cwd !== current.cwd)) fields.session_id = null;
     if (fields.engine && fields.engine !== current.engine) fields.switched_from_engine = current.engine;
@@ -549,6 +553,13 @@ export function createHubServer({
       throw new HubError(409, 'BUSY', '请等待当前轮次结束后再修改会话或归档');
     }
     const updated = db.updateAgent(current.id, fields);
+    if (updated.status !== current.status) {
+      scheduler.publishEvent({
+        id: 0, run_id: null, agent_id: updated.id, seq: 0,
+        type: 'agent_updated', payload: { status: updated.status },
+        created_at: new Date().toISOString(),
+      });
+    }
     if (updated.archived && !current.archived) approvalRouter.reviewerArchived(updated);
     if (body.resetSession || ['cwd', 'engine', 'extra_config_json', 'archived']
       .some(key => updated[key] !== current[key])) await scheduler.evictSession?.(current.id);

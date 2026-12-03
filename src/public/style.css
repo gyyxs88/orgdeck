@@ -660,6 +660,28 @@ button.hud-stat.is-error:hover { background: rgba(251, 113, 133, 0.22); border-c
 .node-stop-btn .stop-icon { width: 9px; height: 9px; flex: none; }
 .node-stop-btn:hover:not(:disabled) { background: #e11d48; border-color: #e11d48; color: #fff; }
 .node-stop-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.node-reset-err-btn,
+.clear-err-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-soft);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex: none;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.node-reset-err-btn:hover,
+.clear-err-pill-btn:hover {
+  background: var(--emerald-soft);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: var(--emerald);
+}
 
 .node-sub {
   display: flex;
@@ -3740,6 +3762,10 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
 :root[data-theme="light"] .node-stop-btn { color: #be123c; background: rgba(225, 29, 72, 0.1); border-color: rgba(225, 29, 72, 0.28); }
 :root[data-theme="light"] .node-icon-btn.danger-btn:hover,
 :root[data-theme="light"] .node-stop-btn:hover:not(:disabled) { background: #e11d48; border-color: #e11d48; color: #ffffff; }
+:root[data-theme="light"] .node-reset-err-btn,
+:root[data-theme="light"] .clear-err-pill-btn { color: #475569; background: rgba(15, 23, 42, 0.06); border-color: rgba(15, 23, 42, 0.16); }
+:root[data-theme="light"] .node-reset-err-btn:hover,
+:root[data-theme="light"] .clear-err-pill-btn:hover { background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.35); color: #047857; }
 :root[data-theme="light"] .node-fold-btn {
   background: rgba(79, 70, 229, 0.1);
   border-color: rgba(79, 70, 229, 0.26);

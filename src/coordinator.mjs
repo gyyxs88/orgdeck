@@ -266,8 +266,33 @@ export class HubCoordinator {
     };
   }
 
+  #acknowledgeHandledFailures(run) {
+    const runIds = new Set();
+    if (run.parent_run_id) runIds.add(run.parent_run_id);
+    if (typeof run.prompt === 'string') {
+      for (const match of run.prompt.matchAll(/"run_id":\s*"([^"]+)"/g)) runIds.add(match[1]);
+    }
+    for (const subRunId of runIds) {
+      const subRun = this.db.getRun(subRunId);
+      if (!subRun || subRun.status !== 'failed') continue;
+      const subAgent = this.db.getAgent(subRun.agent_id);
+      if (!subAgent || subAgent.status !== 'error') continue;
+      if (subAgent.auto_report_to !== run.agent_id && subAgent.parent_agent_id !== run.agent_id) continue;
+      if (this.scheduler.activeRuns.has(subAgent.id)) continue;
+      const latest = this.db.recentRuns(subAgent.id, 1)[0];
+      if (latest && latest.id !== subRun.id) continue;
+      this.db.updateAgent(subAgent.id, { status: 'idle' });
+      this.scheduler.publishEvent?.({
+        id: 0, run_id: null, agent_id: subAgent.id, seq: 0,
+        type: 'agent_updated', payload: { status: 'idle', reason: 'error_acknowledged' },
+        created_at: new Date().toISOString(),
+      });
+    }
+  }
+
   report(run) {
     if (run.source === 'approval' || run.source === 'handoff' || run.source === 'compact') return;
+    if (run.source === 'callback' && run.status === 'completed') this.#acknowledgeHandledFailures(run);
     const agent = this.db.getAgent(run.agent_id);
     if (!agent?.auto_report_to || agent.auto_report_to === agent.id) return;
     const target = this.db.getAgent(agent.auto_report_to);

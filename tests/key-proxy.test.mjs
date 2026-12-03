@@ -478,3 +478,51 @@ test('hub REST and authenticated MCP expose validated proxy configuration and re
   assert.equal(response.status, 201);
   assert.deepEqual(JSON.parse((await response.json()).extra_config_json), extra);
 });
+
+test('key proxy returns 504 and records lastError when upstream headers time out', { timeout: 5000 }, async t => {
+  let aborted = false;
+  const proxy = proxyFor(t, {
+    upstreamHeaderTimeoutMs: 60,
+    fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => {
+        aborted = true;
+        reject(new Error('aborted'));
+      });
+    }),
+  });
+  proxy.saveProviders({ [go]: provider(key('a')) });
+  const port = await proxy.ensureStarted();
+  const { token } = proxy.issueToken({ agentId: 'worker' });
+  const response = await request(port, route + '/chat/completions', token, { method: 'POST', body: '{}' });
+  assert.equal(response.status, 504);
+  assert.equal((await response.json()).error, 'UPSTREAM_TIMEOUT');
+  assert.equal(aborted, true);
+  assert.equal(proxy.getStatus().providers[go].keys[0].lastError, 'Upstream timeout (headers)');
+});
+
+test('key proxy aborts stalled SSE stream and records lastError after idle timeout', { timeout: 5000 }, async t => {
+  let aborted = false;
+  const proxy = proxyFor(t, {
+    upstreamHeaderTimeoutMs: 500,
+    upstreamIdleTimeoutMs: 70,
+    fetchImpl: async (_url, init) => {
+      init.signal.addEventListener('abort', () => { aborted = true; });
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(Buffer.from('data: chunk-1\n\n'));
+          // Intentionally stall forever after first chunk.
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  proxy.saveProviders({ [go]: provider(key('a')) });
+  const port = await proxy.ensureStarted();
+  const { token } = proxy.issueToken({ agentId: 'worker' });
+  const response = await request(port, route + '/chat/completions', token, { method: 'POST', body: '{}' });
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  const first = await reader.read();
+  assert.equal(Buffer.from(first.value).toString(), 'data: chunk-1\n\n');
+  await assert.rejects(() => reader.read());
+  await until(() => aborted && proxy.getStatus().providers[go].keys[0].lastError === 'Upstream stream idle timeout');
+});
