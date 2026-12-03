@@ -15,6 +15,10 @@ const runFields = [
   'status', 'engine_used', 'model_used', 'effort_used', 'permission_used', 'exit_code', 'final_text',
   'error_message', 'approval_reason', 'input_tokens', 'output_tokens', 'total_tokens',
   'log_path', 'started_at', 'finished_at', 'priority', 'approval_assignee_id', 'escalation_trail_json', 'session_mode',
+  'topic_id',
+];
+const topicFields = [
+  'title', 'summary', 'next_question', 'status', 'priority', 'last_run_id', 'resolution', 'resolved_at',
 ];
 const scheduleFields = [
   'agent_id', 'name', 'cron_expr', 'prompt', 'enabled', 'next_run_at', 'last_run_at', 'last_run_id', 'last_error',
@@ -92,6 +96,7 @@ export class HubDatabase {
         priority INTEGER NOT NULL DEFAULT 0,
         approval_assignee_id TEXT,
         escalation_trail_json TEXT,
+        topic_id TEXT,
         input_tokens INTEGER,
         output_tokens INTEGER,
         total_tokens INTEGER,
@@ -154,11 +159,27 @@ export class HubDatabase {
         decided_at TEXT,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS topics (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        next_question TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        priority TEXT NOT NULL DEFAULT 'normal',
+        created_run_id TEXT,
+        last_run_id TEXT,
+        resolution TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
       CREATE INDEX IF NOT EXISTS runs_by_agent ON runs(agent_id, created_at);
       CREATE INDEX IF NOT EXISTS runs_by_created ON runs(created_at);
       CREATE INDEX IF NOT EXISTS schedules_by_agent ON schedules(agent_id);
       CREATE INDEX IF NOT EXISTS decisions_by_status ON decisions(status, created_at);
       CREATE INDEX IF NOT EXISTS decisions_by_agent ON decisions(agent_id, status);
+      CREATE INDEX IF NOT EXISTS topics_by_agent_status ON topics(agent_id, status, updated_at);
     `);
     this.transaction(() => {
       this.#addColumns('agents', {
@@ -173,6 +194,7 @@ export class HubDatabase {
         engine_used: 'TEXT', input_tokens: 'INTEGER', output_tokens: 'INTEGER', total_tokens: 'INTEGER',
         priority: 'INTEGER NOT NULL DEFAULT 0', approval_assignee_id: 'TEXT', escalation_trail_json: 'TEXT',
         session_mode: "TEXT NOT NULL DEFAULT 'continue'",
+        topic_id: 'TEXT',
       });
       this.#addColumns('schedules', {
         session_mode: "TEXT NOT NULL DEFAULT 'ephemeral'",
@@ -269,6 +291,7 @@ export class HubDatabase {
         (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'pending_approval' AND approval_assignee_id IS NULL) AS pending_approvals,
         (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'pending_approval' AND approval_assignee_id IS NOT NULL) AS internal_approvals,
         (SELECT count(*) FROM decisions WHERE agent_id = agents.id AND status = 'pending') AS pending_decisions,
+        (SELECT count(*) FROM topics WHERE agent_id = agents.id AND status = 'open') AS open_topics,
         (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'queued') AS queued_runs,
         (SELECT count(*) FROM schedules WHERE agent_id = agents.id AND enabled = 1) AS active_schedules,
         (SELECT started_at FROM runs WHERE agent_id = agents.id AND status = 'running' ORDER BY created_at DESC, rowid DESC LIMIT 1) AS active_started_at,
@@ -330,11 +353,12 @@ export class HubDatabase {
     agent_id, idempotency_key = null, source = 'user', session_mode = 'continue',
     parent_run_id = null, chain_depth = 0, prompt, status = 'queued',
     attachments_json = null, priority = 0, approval_assignee_id = null, escalation_trail_json = null,
+    topic_id = null,
   }) {
     const id = randomUUID();
     this.insert('runs', {
       id, agent_id, idempotency_key, source, session_mode, parent_run_id, chain_depth, prompt, attachments_json, status,
-      priority, approval_assignee_id, escalation_trail_json, created_at: now(),
+      priority, approval_assignee_id, escalation_trail_json, topic_id, created_at: now(),
     });
     return this.getRun(id);
   }
@@ -351,8 +375,16 @@ export class HubDatabase {
     return this.sqlite.prepare('SELECT * FROM runs WHERE idempotency_key = ?').get(key);
   }
 
-  listRuns(agentId, limit = null, { before = null } = {}) {
+  listRuns(agentId, limit = null, { before = null, sourceGroup = null, topicId = null } = {}) {
     const selectCols = `runs.*, EXISTS(SELECT 1 FROM events WHERE events.run_id = runs.id AND events.type IN ('thought', 'tool_call', 'tool_result', 'steer')) AS has_trace`;
+    const clauses = ['agent_id = ?'];
+    const baseParams = [agentId];
+    if (sourceGroup === 'user') clauses.push("source = 'user'");
+    else if (sourceGroup === 'auto') clauses.push("source != 'user'");
+    if (topicId) {
+      clauses.push('(topic_id = ? OR id IN (SELECT created_run_id FROM topics WHERE id = ? AND created_run_id IS NOT NULL))');
+      baseParams.push(topicId, topicId);
+    }
     if (before != null) {
       const anchor = this.sqlite.prepare(`
         SELECT rowid,
@@ -363,21 +395,71 @@ export class HubDatabase {
       `).get(before, agentId);
       if (!anchor) return [];
       const limitClause = limit == null ? '' : ' LIMIT ?';
-      const params = [agentId, anchor.q_rank, anchor.sort_at, anchor.created_at, anchor.rowid];
+      const params = [...baseParams, anchor.q_rank, anchor.sort_at, anchor.created_at, anchor.rowid];
       if (limit != null) params.push(limit);
       return this.sqlite.prepare(`
         SELECT ${selectCols} FROM runs
-        WHERE agent_id = ?
+        WHERE ${clauses.join(' AND ')}
           AND (CASE WHEN status = 'queued' AND started_at IS NULL THEN 1 ELSE 0 END,
                COALESCE(started_at, created_at), created_at, rowid) < (?, ?, ?, ?)
         ORDER BY ${runOrderDesc}${limitClause}
       `).all(...params).reverse();
     }
     if (limit == null) {
-      return this.sqlite.prepare(`SELECT ${selectCols} FROM runs WHERE agent_id = ? ORDER BY ${runOrderAsc}`).all(agentId);
+      return this.sqlite.prepare(`SELECT ${selectCols} FROM runs WHERE ${clauses.join(' AND ')} ORDER BY ${runOrderAsc}`).all(...baseParams);
     }
-    return this.sqlite.prepare(`SELECT ${selectCols} FROM runs WHERE agent_id = ? ORDER BY ${runOrderDesc} LIMIT ?`)
-      .all(agentId, limit).reverse();
+    return this.sqlite.prepare(`SELECT ${selectCols} FROM runs WHERE ${clauses.join(' AND ')} ORDER BY ${runOrderDesc} LIMIT ?`)
+      .all(...baseParams, limit).reverse();
+  }
+
+  createTopic({
+    agent_id, title, summary = '', next_question = null, priority = 'normal',
+    created_run_id = null, last_run_id = null,
+  }) {
+    const id = randomUUID();
+    const timestamp = now();
+    this.insert('topics', {
+      id, agent_id, title, summary, next_question, status: 'open', priority,
+      created_run_id, last_run_id: last_run_id ?? created_run_id, resolution: null,
+      created_at: timestamp, updated_at: timestamp, resolved_at: null,
+    });
+    return this.getTopic(id);
+  }
+
+  getTopic(id) {
+    return this.sqlite.prepare(`
+      SELECT topics.*,
+        (SELECT count(*) FROM runs WHERE runs.agent_id = topics.agent_id AND (runs.topic_id = topics.id OR runs.id = topics.created_run_id)) AS run_count
+      FROM topics WHERE topics.id = ?
+    `).get(id);
+  }
+
+  listTopics(agentId, { status = 'open', limit = 50 } = {}) {
+    const clauses = ['topics.agent_id = ?'];
+    const params = [agentId];
+    if (status && status !== 'all') {
+      clauses.push('topics.status = ?');
+      params.push(status);
+    }
+    return this.sqlite.prepare(`
+      SELECT topics.*,
+        (SELECT count(*) FROM runs WHERE runs.agent_id = topics.agent_id AND (runs.topic_id = topics.id OR runs.id = topics.created_run_id)) AS run_count
+      FROM topics
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY
+        CASE topics.status WHEN 'open' THEN 0 ELSE 1 END,
+        CASE topics.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
+        topics.updated_at DESC, topics.rowid DESC
+      LIMIT ?
+    `).all(...params, limit);
+  }
+
+  updateTopic(id, fields) {
+    const patch = { ...pick(fields, topicFields), updated_at: now() };
+    if (patch.status === 'resolved' && patch.resolved_at === undefined) patch.resolved_at = patch.updated_at;
+    if (patch.status === 'open') patch.resolved_at = null;
+    this.update('topics', id, patch);
+    return this.getTopic(id);
   }
 
   recentRuns(agentId, limit) {

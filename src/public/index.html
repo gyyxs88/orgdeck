@@ -275,6 +275,19 @@
             </select>
           </label>
         </div>
+        <div id="chat-toolbar" class="chat-toolbar">
+          <div id="chat-source-filters" class="chat-filter-pills" role="tablist" aria-label="对话消息筛选">
+            <button type="button" class="chat-filter-btn is-active" data-source-filter="all">全部</button>
+            <button type="button" class="chat-filter-btn" data-source-filter="user">仅人工对话</button>
+            <button type="button" class="chat-filter-btn" data-source-filter="auto">汇报与定时</button>
+          </div>
+          <div class="chat-toolbar-right">
+            <span id="topic-open-label" class="topic-open-label" hidden></span>
+            <button id="topic-toggle-resolved" class="chat-filter-btn" type="button" hidden>已结项</button>
+          </div>
+        </div>
+        <div id="chat-topics-bar" class="chat-topics-bar" hidden></div>
+        <div id="chat-topic-focus" class="topic-focus-card" hidden></div>
       </header>
 
       <div class="chat-feed-wrap">
@@ -286,6 +299,7 @@
       </div>
 
       <div class="composer-shell">
+        <div id="topic-compose-hint" class="topic-compose-hint" hidden></div>
         <p id="notice" class="notice-banner" role="status"></p>
         <form id="composer" class="composer-card">
           <div class="drop-overlay" aria-hidden="true">释放鼠标以添加文件或图片附件</div>

@@ -34,6 +34,10 @@ let historyScrollPreserve = null;
 let loadedEventsRuns = new Set();
 let loadingEventsRuns = new Set();
 let autoOpenTraceRuns = new Set();
+let chatSourceFilter = 'all';
+let chatTopics = [];
+let activeTopicId = null;
+let showResolvedTopics = false;
 let editing;
 let sending = false;
 let pendingMessage;
@@ -507,12 +511,18 @@ function openChatModal(agentId) {
     loadedEventsRuns = new Set();
     loadingEventsRuns = new Set();
     autoOpenTraceRuns = new Set();
+    chatSourceFilter = 'all';
+    chatTopics = [];
+    activeTopicId = null;
+    showResolvedTopics = false;
   }
   activeChatId = agentId;
   report();
   renderChatHeader(true);
+  renderChatToolbar();
   renderHistory();
   if (!$('chat-dialog').open) $('chat-dialog').showModal();
+  loadTopics().catch(() => {});
   loadHistory().catch(report);
 }
 
@@ -687,11 +697,140 @@ async function fetchRunsEvents(agentId, runIds, version = null) {
   }
 }
 
+function buildRunsUrl(agentId, { limit, before } = {}) {
+  const qs = new URLSearchParams();
+  if (limit != null) qs.set('limit', String(limit));
+  if (before) qs.set('before', before);
+  if (activeTopicId) qs.set('topicId', activeTopicId);
+  else if (chatSourceFilter !== 'all') qs.set('sourceGroup', chatSourceFilter);
+  return '/agents/' + agentId + '/runs?' + qs.toString();
+}
+
+function renderChatToolbar() {
+  const filterWrap = $('chat-source-filters');
+  if (filterWrap) {
+    for (const btn of filterWrap.querySelectorAll('[data-source-filter]')) {
+      btn.classList.toggle('is-active', !activeTopicId && btn.dataset.sourceFilter === chatSourceFilter);
+    }
+  }
+  const openTopics = chatTopics.filter(t => t.status === 'open');
+  const resolvedTopics = chatTopics.filter(t => t.status === 'resolved');
+  const openLabel = $('topic-open-label');
+  if (openLabel) {
+    openLabel.hidden = !openTopics.length;
+    openLabel.textContent = `持续议题 ${openTopics.length}`;
+  }
+  const resolvedBtn = $('topic-toggle-resolved');
+  if (resolvedBtn) {
+    resolvedBtn.hidden = !resolvedTopics.length;
+    resolvedBtn.textContent = `已结项 (${resolvedTopics.length})`;
+    resolvedBtn.classList.toggle('is-active', showResolvedTopics);
+  }
+  const bar = $('chat-topics-bar');
+  const visible = showResolvedTopics ? chatTopics : openTopics;
+  if (bar) {
+    bar.hidden = visible.length === 0;
+    if (!bar.hidden) {
+      bar.replaceChildren(...visible.map(topic => {
+        const isActive = topic.id === activeTopicId;
+        const chip = el('button', 'topic-chip' + (isActive ? ' is-active' : '') + (topic.status === 'resolved' ? ' is-resolved' : '') + (topic.priority === 'high' && topic.status === 'open' ? ' is-high' : ''));
+        chip.type = 'button';
+        chip.title = [topic.summary, topic.next_question ? '焦点：' + topic.next_question : ''].filter(Boolean).join('\n') || topic.title;
+        const dot = el('span', 'topic-chip-dot', topic.status === 'resolved' ? '✓' : '●');
+        chip.append(dot, el('span', 'topic-chip-title', topic.title));
+        if (topic.run_count > 0) chip.append(el('span', 'topic-chip-count', String(topic.run_count)));
+        chip.onclick = () => selectChatTopic(isActive ? null : topic.id);
+        return chip;
+      }));
+    }
+  }
+  const activeTopic = activeTopicId ? chatTopics.find(t => t.id === activeTopicId) : null;
+  const focus = $('chat-topic-focus');
+  if (focus) {
+    focus.hidden = !activeTopic;
+    if (activeTopic) {
+      const top = el('div', 'topic-focus-top');
+      const left = el('div', 'topic-focus-title-wrap');
+      const badge = el('span', 'topic-focus-badge' + (activeTopic.status === 'resolved' ? ' is-resolved' : ''),
+        activeTopic.status === 'resolved' ? '总经理已结项' : '持续讨论中');
+      left.append(badge, el('strong', 'topic-focus-title', activeTopic.title));
+      const exitBtn = el('button', 'btn btn-ghost topic-exit-btn', '返回主对话');
+      exitBtn.type = 'button';
+      exitBtn.onclick = () => selectChatTopic(null);
+      top.append(left, exitBtn);
+      const children = [top];
+      if (activeTopic.summary) children.push(el('div', 'topic-focus-summary', activeTopic.summary));
+      if (activeTopic.status === 'resolved' && activeTopic.resolution) {
+        children.push(el('div', 'topic-focus-next is-resolved', '结项结论：' + activeTopic.resolution));
+      } else if (activeTopic.next_question) {
+        children.push(el('div', 'topic-focus-next', '当前焦点：' + activeTopic.next_question));
+      }
+      focus.replaceChildren(...children);
+    }
+  }
+  const hint = $('topic-compose-hint');
+  if (hint) {
+    hint.hidden = !activeTopic;
+    if (activeTopic) {
+      const exitLink = el('button', 'topic-hint-exit', '切回主对话');
+      exitLink.type = 'button';
+      exitLink.onclick = () => selectChatTopic(null);
+      const text = activeTopic.status === 'resolved'
+        ? `当前在已结项议题「${activeTopic.title}」下查看（若继续发消息，总经理可重新开启讨论）`
+        : `正在议题「${activeTopic.title}」下续聊 · 发出后自动归入此专题`;
+      hint.replaceChildren(el('span', '', text), exitLink);
+    }
+  }
+}
+
+async function loadTopics() {
+  const agentId = activeChatId;
+  if (!agentId) return;
+  const list = await api('/agents/' + agentId + '/topics?status=all');
+  if (activeChatId !== agentId) return;
+  chatTopics = Array.isArray(list) ? list : [];
+  if (activeTopicId && !chatTopics.some(t => t.id === activeTopicId)) activeTopicId = null;
+  renderChatToolbar();
+}
+
+function selectChatTopic(topicId) {
+  if (activeTopicId === topicId) return;
+  activeTopicId = topicId;
+  runs = new Map();
+  historyHasMore = false;
+  historyLoadingMore = false;
+  renderChatToolbar();
+  renderHistory();
+  loadHistory().catch(report);
+}
+
+function setChatSourceFilter(nextFilter) {
+  if (!activeTopicId && chatSourceFilter === nextFilter) return;
+  activeTopicId = null;
+  chatSourceFilter = nextFilter;
+  runs = new Map();
+  historyHasMore = false;
+  historyLoadingMore = false;
+  renderChatToolbar();
+  renderHistory();
+  loadHistory().catch(report);
+}
+
+$('chat-source-filters').onclick = event => {
+  const btn = event.target.closest('[data-source-filter]');
+  if (!btn) return;
+  setChatSourceFilter(btn.dataset.sourceFilter);
+};
+$('topic-toggle-resolved').onclick = () => {
+  showResolvedTopics = !showResolvedTopics;
+  renderChatToolbar();
+};
+
 async function loadHistory() {
   const agentId = activeChatId;
   if (!agentId) return;
   const version = ++historyVersion;
-  const rows = await api('/agents/' + agentId + '/runs?limit=' + (CHAT_PAGE_SIZE + 1));
+  const rows = await api(buildRunsUrl(agentId, { limit: CHAT_PAGE_SIZE + 1 }));
   if (activeChatId !== agentId || version !== historyVersion) return;
   const hasMoreLatest = rows.length > CHAT_PAGE_SIZE;
   const latestPage = hasMoreLatest ? rows.slice(rows.length - CHAT_PAGE_SIZE) : rows;
@@ -734,7 +873,7 @@ async function loadOlderHistory() {
   historyLoadingMore = true;
   updateHistoryLoadBar();
   try {
-    const rows = await api('/agents/' + agentId + '/runs?before=' + encodeURIComponent(oldestRunId) + '&limit=' + (CHAT_PAGE_SIZE + 1));
+    const rows = await api(buildRunsUrl(agentId, { before: oldestRunId, limit: CHAT_PAGE_SIZE + 1 }));
     if (activeChatId !== agentId) return;
     historyHasMore = rows.length > CHAT_PAGE_SIZE;
     const olderPage = historyHasMore ? rows.slice(rows.length - CHAT_PAGE_SIZE) : rows;
@@ -1426,6 +1565,13 @@ stream.onmessage = ({ data }) => {
     if ($('activity-drawer').classList.contains('is-open') && activityTab === 'approvals') {
       loadActivityPanel({ tab: 'approvals' }).catch(() => {});
     }
+  } else if (event.type === 'topic_updated') {
+    loadAgents().catch(err => notifyGlobal(err.message));
+    if (event.agent_id === activeChatId && $('chat-dialog').open) {
+      loadTopics().catch(() => {});
+      if (activeTopicId && payload.topic?.id === activeTopicId) loadHistory().catch(() => {});
+    }
+    return;
   } else if (event.type === 'session' && payload.sessionId) {
     if (runs.get(event.run_id)?.session_mode !== 'ephemeral') {
       liveSessionIds.set(event.agent_id, { runId: event.run_id, sessionId: payload.sessionId });
@@ -1523,7 +1669,15 @@ stream.onmessage = ({ data }) => {
 
   if (event.agent_id === activeChatId && $('chat-dialog').open) {
     remember(event);
-    if (event.type === 'status' && !runs.has(event.run_id)) loadHistory().catch(report);
+    if (event.type === 'status' && !runs.has(event.run_id)) {
+      const src = event.payload?.source;
+      const matchesFilter = !activeTopicId && (
+        chatSourceFilter === 'all' ||
+        (chatSourceFilter === 'user' && (!src || src === 'user')) ||
+        (chatSourceFilter === 'auto' && src && src !== 'user')
+      );
+      if (matchesFilter) loadHistory().catch(report);
+    }
     scheduleHistory();
   }
 };
@@ -1792,13 +1946,16 @@ async function submitPrompt(forceSteer = false) {
       }
       return;
     }
-    const signature = JSON.stringify([agentId, prompt, attachments]);
+    const topicId = activeTopicId || undefined;
+    const signature = JSON.stringify([agentId, prompt, attachments, topicId ?? null]);
     if (pendingMessage?.signature !== signature) pendingMessage = { signature, key: generateId() };
     const run = await api('/agents/' + agentId + '/send', 'POST', {
       prompt, queue, attachments, idempotencyKey: pendingMessage.key,
+      ...(topicId ? { topicId } : {}),
     });
     pendingMessage = undefined;
     if (agentId === activeChatId) {
+      if (topicId) loadTopics().catch(() => {});
       if (run.status === 'queued') {
         report({ message: '已加入队列，将在当前轮次完成后优先执行' }, 'notice', 'info');
         setTimeout(() => { if ($('notice').textContent === '已加入队列，将在当前轮次完成后优先执行') report(); }, 2200);

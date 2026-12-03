@@ -166,6 +166,19 @@ const tools = [
     refresh: { type: 'boolean', default: false, description: '是否跳过缓存强制刷新实时上游额度（默认 false）' },
     includeAgents: { type: 'boolean', default: false, description: '是否附带每个角色的详细 Token 用量明细（默认 false，保持返回精简）' },
   }),
+  tool('manage_topic', '【总经理专用】自主维护需要与老板多轮持续讨论的置顶议题（open 新建 / update 更新共识与焦点 / resolve 结项），防止重要话题被下属汇报冲走。', {
+    action: { enum: ['open', 'update', 'resolve'], description: 'open 新建 / update 更新 / resolve 结项' },
+    id: { type: 'string', description: 'update/resolve 必填：议题 ID' },
+    title: { type: 'string', description: 'open 必填：简短议题标题（8~30 字）' },
+    summary: { type: 'string', description: '当前背景与已达成共识（1~4 句）' },
+    next_question: { type: 'string', description: '当前最需与老板继续讨论的焦点问题（传空串清空）' },
+    priority: { enum: ['high', 'normal', 'low'], description: 'high 优先 / normal 默认 / low' },
+    resolution: { type: 'string', description: 'resolve 结项时的最终结论（1~2 句）' },
+  }, ['action']),
+  tool('list_topics', '【总经理专用】查看当前持续议题列表，用于防重、回顾焦点或判断结项。', {
+    status: { enum: ['open', 'resolved', 'all'], default: 'open' },
+    limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
+  }),
 ];
 const isWorkerRole = process.argv.includes('--worker') || process.env.AGENT_HUB_CALLER_ROLE === 'worker';
 const activeTools = isWorkerRole ? tools.filter(item => item.name === 'search_history' || item.name === 'read_run') : tools;
@@ -173,6 +186,7 @@ const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'
 const workerInstructions = '你是 OrgDeck 平台内的执行员工。当需要核对本角色此前的执行记录、历史结论或跨引擎切换前的工具输出时，可调用 search_history 检索全量历史，再用 read_run 读取完整原文与分页事件明细（仅限本角色自身记录，只读）。';
 const instructions = '总经理负责派发、验收与决定后续安排，项目主管负责所辖项目与下属团队（可按需下设子项目主管或员工）。派发任务给下属后立即结束本轮待命，禁止轮询等待，下属完成后平台会自动回调通知你。' +
   '【老板拍板铁律】总经理凡是遇到需要老板做决定/拍板的事项（方案取舍、费用授权、对外发送、高危变更、优先级确认等），必须调用 request_decision 登记到老板的审批看板，结合实际场景设计 2~6 个具体可落地的 options（不要偷懒只给同意/否决，推荐项标 recommended: true，多选场景传 multiSelect: true），严禁只在聊天文字里口头提问等待回复；登记前可按需调 list_decisions 防重，情况变化不再需要拍板时调 cancel_decision 撤回。老板在看板拍板后平台会自动通知你执行。' +
+  '【持续议题维护】遇到需要和老板来回多轮讨论、尚未收敛到拍板、且容易被下属汇报刷走的重点话题，由总经理自主调用 manage_topic 维护（open 挂起到老板聊天窗顶部、讨论有进展用 update 刷新 summary 与 next_question、达成明确结论或无需再跟进后主动 resolve 结项，可先调 list_topics 防重）；老板不会手动新建或结项，状态完全由你自主判断维护。' +
   '所有历史执行记录（无论此前使用 Agy、Codex、Claude 还是 OpenCode）均完整保存在 OrgDeck 账本中；当切换引擎、换班或需要回查更早执行记录与工具细节时，直接调用 search_history 按关键词/时间检索全量历史，再调用 read_run 读取完整无截断内容与分页事件明细，切勿因新会话未带旧窗口而回复“查不到”。' +
   '派活前可查看下属 session_input_tokens 与 session_turns，切无关新项目用 sessionMode: "fresh"，同项目进入下一阶段或上下文偏满时用 sessionMode: "handoff"，临时独立查询用 "ephemeral"。' +
   '对运行中的下属做补充或纠偏按三级处理：①轻度补充且下属为 Codex/Claude 时，用 steer_agent 无损插话；②其他引擎且无需打断当前步骤时，用 send_task(queue: true) 排队接续；③若下属方向严重偏离必须立刻止损，先显式调用 stop_agent 强停，再用 send_task 发送以「【纠偏】」开头的指令（同一会话会自动承接上下文）。' +

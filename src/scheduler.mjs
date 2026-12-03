@@ -327,7 +327,7 @@ export class AgentScheduler {
 
   #acceptTask(agentId, prompt, {
     idempotencyKey, queue = false, source = 'user', parentRunId = null, chainDepth = 0, attachmentIds = [], priority = 0,
-    sessionMode = 'continue',
+    sessionMode = 'continue', topicId = null,
   } = {}) {
     const agent = this.db.getAgent(agentId);
     if (!agent) throw new HubError(404, 'NOT_FOUND', '角色不存在');
@@ -340,7 +340,8 @@ export class AgentScheduler {
       const existing = this.db.findRunByKey(idempotencyKey);
       if (existing) {
         if (existing.agent_id !== agentId || existing.prompt !== prompt || existing.source !== source ||
-            existing.attachments_json !== attachments_json || existing.session_mode !== sessionMode) {
+            existing.attachments_json !== attachments_json || existing.session_mode !== sessionMode ||
+            (existing.topic_id ?? null) !== (topicId ?? null)) {
           throw new HubError(409, 'IDEMPOTENCY_CONFLICT', '幂等键已用于另一条消息');
         }
         return { run: existing, duplicate: true };
@@ -360,6 +361,7 @@ export class AgentScheduler {
     const run = this.db.createRun({
       agent_id: agentId, prompt, source, idempotency_key: idempotencyKey,
       parent_run_id: parentRunId, chain_depth: chainDepth, attachments_json, priority, session_mode: sessionMode,
+      topic_id: topicId,
       status: needsApproval ? 'pending_approval' : 'queued',
       ...(routing && { approval_assignee_id: routing.assignee_agent_id, escalation_trail_json: '[]' }),
     });
@@ -806,7 +808,12 @@ export class AgentScheduler {
             }
           }
         }
-        const taskPrompt = this.#appendFileAttachments(active.run.prompt, fileAttachments);
+        const topic = active.run.topic_id ? this.db.getTopic?.(active.run.topic_id) : null;
+        const topicPrefix = topic
+          ? `【持续议题续聊：${topic.title}（topicId: ${topic.id}）】\n` +
+            '（老板正在该持续议题下与你继续沟通；若有新进展/待讨论焦点请调 manage_topic(action: "update") 更新，若已达成明确结论或无需再跟进请调 manage_topic(action: "resolve") 结项。）\n\n'
+          : '';
+        const taskPrompt = topicPrefix + this.#appendFileAttachments(active.run.prompt, fileAttachments);
         const effectivePrompt = isCompact
           ? active.run.prompt
           : (promptSections.length ? [...promptSections, '【本轮任务】\n' + taskPrompt].join('\n\n') : taskPrompt);

@@ -833,6 +833,83 @@ export function createHubServer({
     };
   }
 
+  function callTopicMcp(caller, name, args, callerRun) {
+    if (caller.role !== 'gm') {
+      throw new HubError(403, 'FORBIDDEN', '仅总经理可以管理持续讨论议题');
+    }
+    if (name === 'list_topics') {
+      const status = args.status ?? 'open';
+      if (!['open', 'resolved', 'all'].includes(status)) invalid('status');
+      const limit = args.limit === undefined ? 20 : args.limit;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) invalid('limit');
+      return { items: db.listTopics(caller.id, { status, limit }) };
+    }
+    const action = args.action;
+    if (!['open', 'update', 'resolve'].includes(action)) invalid('action');
+    const parseOptStr = (key, max) => {
+      if (args[key] === undefined) return undefined;
+      if (typeof args[key] !== 'string' || args[key].length > max) invalid(key);
+      return args[key].trim();
+    };
+    const title = parseOptStr('title', 80);
+    const summary = parseOptStr('summary', 2000);
+    const nextQuestion = parseOptStr('next_question', 600);
+    const resolution = parseOptStr('resolution', 1000);
+    const priority = args.priority;
+    if (priority !== undefined && !['high', 'normal', 'low'].includes(priority)) invalid('priority');
+
+    const attachRunTopic = topicId => {
+      if (callerRun?.id && !callerRun.topic_id) {
+        db.updateRun(callerRun.id, { topic_id: topicId });
+        callerRun.topic_id = topicId;
+      }
+    };
+    const publishTopic = (topic, act) => {
+      scheduler.publishEvent({
+        id: 0, run_id: callerRun?.id ?? null, agent_id: caller.id, seq: 0,
+        type: 'topic_updated', payload: { topic, action: act },
+      });
+    };
+
+    if (action === 'open') {
+      if (!title) invalid('title');
+      const topic = db.createTopic({
+        agent_id: caller.id,
+        title,
+        summary: summary ?? '',
+        next_question: nextQuestion || null,
+        priority: priority ?? 'normal',
+        created_run_id: callerRun?.id ?? null,
+        last_run_id: callerRun?.id ?? null,
+      });
+      attachRunTopic(topic.id);
+      publishTopic(topic, 'open');
+      return { topic };
+    }
+
+    if (typeof args.id !== 'string' || !args.id.trim()) invalid('id');
+    const existing = db.getTopic(args.id.trim());
+    if (!existing || existing.agent_id !== caller.id) throw new HubError(404, 'NOT_FOUND', '持续议题不存在');
+    const patch = {
+      ...(title !== undefined && title ? { title } : {}),
+      ...(summary !== undefined ? { summary } : {}),
+      ...(nextQuestion !== undefined ? { next_question: nextQuestion || null } : {}),
+      ...(priority !== undefined ? { priority } : {}),
+      ...(callerRun?.id ? { last_run_id: callerRun.id } : {}),
+    };
+    if (action === 'resolve') {
+      patch.status = 'resolved';
+      if (resolution !== undefined) patch.resolution = resolution || null;
+      patch.next_question = null;
+    } else if (existing.status !== 'open') {
+      patch.status = 'open';
+    }
+    const updated = db.updateTopic(existing.id, patch);
+    attachRunTopic(updated.id);
+    publishTopic(updated, action);
+    return { topic: updated };
+  }
+
   async function loadQuotaSummary({ range = 'today', refresh = false } = {}) {
     if (!['today', 'week', 'all'].includes(range)) invalid('range');
     let sinceIso = null;
@@ -957,6 +1034,9 @@ export function createHubServer({
     }
     if (['list_schedules', 'create_schedule', 'update_schedule', 'delete_schedule', 'run_schedule'].includes(name)) {
       return callScheduleMcp(caller, name, args);
+    }
+    if (['list_topics', 'manage_topic'].includes(name)) {
+      return callTopicMcp(caller, name, args, run);
     }
     if (name === 'read_run' || name === 'retry_run') {
       if (typeof args.runId !== 'string' || !args.runId.trim()) invalid('runId');
@@ -1303,9 +1383,22 @@ export function createHubServer({
       return reply(res, 200, action === 'cancel' ? cancelDecisionItem(id, body) : decideDecisionItem(id, body));
     }
 
-    const match = pathname.match(/^\/api\/agents\/([^/]+)(?:\/(runs|send|stop|steer|handoff|compact))?$/);
+    const match = pathname.match(/^\/api\/agents\/([^/]+)(?:\/(runs|topics|send|stop|steer|handoff|compact))?$/);
     if (match) {
       const [, id, action] = match;
+      if (method === 'GET' && action === 'topics') {
+        getAgent(id);
+        const status = url.searchParams.get('status') ?? 'all';
+        if (!['open', 'resolved', 'all'].includes(status)) invalid('status');
+        const rawLimit = url.searchParams.get('limit');
+        let limit = 50;
+        if (rawLimit !== null) {
+          limit = Number(rawLimit);
+          if (!Number.isSafeInteger(limit) || limit < 1) invalid('limit');
+          limit = Math.min(limit, 100);
+        }
+        return reply(res, 200, db.listTopics(id, { status, limit }));
+      }
       if (method === 'GET' && action === 'runs') {
         getAgent(id);
         const rawLimit = url.searchParams.get('limit');
@@ -1321,7 +1414,19 @@ export function createHubServer({
           before = rawBefore.trim();
           if (!before) invalid('before');
         }
-        return reply(res, 200, db.listRuns(id, limit, { before }));
+        const rawSourceGroup = url.searchParams.get('sourceGroup');
+        let sourceGroup = null;
+        if (rawSourceGroup !== null && rawSourceGroup !== 'all') {
+          if (!['user', 'auto'].includes(rawSourceGroup)) invalid('sourceGroup');
+          sourceGroup = rawSourceGroup;
+        }
+        const rawTopicId = url.searchParams.get('topicId');
+        let topicId = null;
+        if (rawTopicId !== null) {
+          topicId = rawTopicId.trim();
+          if (!topicId) invalid('topicId');
+        }
+        return reply(res, 200, db.listRuns(id, limit, { before, sourceGroup, topicId }));
       }
       if (method === 'POST' && action === 'send') {
         const body = await readBody(req);
@@ -1336,13 +1441,21 @@ export function createHubServer({
         if (attachmentIds.length && (body.prompt === undefined || (typeof body.prompt === 'string' && !body.prompt.trim()))) {
           body.prompt = uploadedItems.every(item => item.kind === 'image') ? '请描述附图。' : '请查看并处理附带的文件。';
         }
+        let topicId = null;
+        if (body.topicId !== undefined && body.topicId !== null && body.topicId !== '') {
+          if (typeof body.topicId !== 'string' || !body.topicId.trim()) invalid('topicId');
+          const topic = db.getTopic(body.topicId.trim());
+          if (!topic || topic.agent_id !== id) throw new HubError(404, 'NOT_FOUND', '持续议题不存在');
+          topicId = topic.id;
+        }
         const { prompt, ...options } = taskFields(body);
         const compactMatch = !attachmentIds.length ? prompt.trim().match(/^\/compact(?:\s+([\s\S]+))?$/i) : null;
         if (compactMatch) {
           const { run } = scheduler.compactAgent(id, { instructions: compactMatch[1] ?? '' });
           return reply(res, 202, run);
         }
-        const result = scheduler.sendTask(id, prompt, { ...options, priority: 5, attachmentIds });
+        const result = scheduler.sendTask(id, prompt, { ...options, priority: 5, attachmentIds, topicId });
+        if (topicId) db.updateTopic(topicId, { last_run_id: result.run.id });
         return reply(res, result.duplicate ? 200 : 202, result.run);
       }
       if (method === 'POST' && action === 'handoff') return reply(res, 202, scheduler.handoffAgent(id).run);
