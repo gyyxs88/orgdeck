@@ -1,4 +1,27 @@
+import { HubError } from '../hub-error.mjs';
+import { isKeyProxyProvider } from '../key-proxy.mjs';
 import { hubEnvironment, hubMcpArgsFor, spawnWithPrompt } from './process-utils.mjs';
+
+export function localOpenCodeProxyConfig(agent, keyProxy = null) {
+  const extra = JSON.parse(agent.extra_config_json ?? '{}') ?? {};
+  if (extra.useKeyProxy !== undefined && typeof extra.useKeyProxy !== 'boolean') {
+    throw new HubError(400, 'INVALID_INPUT', 'useKeyProxy 必须为布尔值');
+  }
+  if (extra.keyProxyProvider !== undefined && !isKeyProxyProvider(extra.keyProxyProvider)) {
+    throw new HubError(400, 'INVALID_INPUT', 'keyProxyProvider 无效');
+  }
+  if (extra.useKeyProxy === false) return { use: false, provider: null };
+  const modelProvider = typeof agent.model === 'string' && agent.model.includes('/')
+    ? agent.model.split('/')[0].trim()
+    : null;
+  if (extra.useKeyProxy === true) {
+    const provider = extra.keyProxyProvider ?? (isKeyProxyProvider(modelProvider) ? modelProvider : 'opencode-go');
+    return { use: true, provider };
+  }
+  const provider = extra.keyProxyProvider ?? (isKeyProxyProvider(modelProvider) ? modelProvider : null);
+  if (provider && keyProxy?.hasUsableKeys?.(provider)) return { use: true, provider };
+  return { use: false, provider: null };
+}
 
 export function openCodeArguments(agent, attachments = []) {
   const args = ['run', '--format', 'json', '--dir', agent.cwd, '--thinking'];
@@ -12,28 +35,73 @@ export function openCodeArguments(agent, attachments = []) {
 }
 
 export class OpenCodeAdapter {
-  constructor({ command = 'opencode', env = process.env } = {}) {
+  constructor({ command = 'opencode', env = process.env, keyProxy = null } = {}) {
     this.command = command;
     this.env = env;
+    this.keyProxy = keyProxy;
+  }
+
+  prepare(agent) {
+    const { use } = localOpenCodeProxyConfig(agent, this.keyProxy);
+    if (!use) return;
+    if (!this.keyProxy) throw new HubError(400, 'KEY_PROXY_NOT_CONFIGURED', '未配置本机密钥代理');
+    return this.keyProxy.ensureStarted();
   }
 
   buildArgs(agent, { attachments = [] } = {}) {
     return openCodeArguments(agent, attachments);
   }
 
-  start(agent, prompt, { hubContext, attachments = [] } = {}) {
+  start(agent, prompt, { hubContext, attachments = [], runId } = {}) {
     let env = { ...this.env, OPENCODE_DISABLE_AUTOUPDATE: 'true' };
-    if (hubContext) {
-      let config = {};
-      try { config = JSON.parse(env.OPENCODE_CONFIG_CONTENT || '{}') ?? {}; }
-      catch { /* Use a fresh inline config when the inherited one cannot be parsed. */ }
-      env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
-        ...config,
-        mcp: { ...config.mcp, agent_hub: { type: 'local', command: [process.execPath, ...hubMcpArgsFor(agent)], enabled: true } },
-      });
-      env = hubEnvironment(hubContext, env);
+    const { use, provider } = localOpenCodeProxyConfig(agent, this.keyProxy);
+    let auth = null;
+    if (use) {
+      if (!this.keyProxy) throw new HubError(400, 'KEY_PROXY_NOT_CONFIGURED', '未配置本机密钥代理');
+      if (!this.keyProxy.port) throw new HubError(503, 'KEY_PROXY_NOT_RUNNING', '本机密钥代理尚未启动');
+      auth = this.keyProxy.issueToken({ agentId: agent.id, runId, provider });
     }
-    return spawnWithPrompt(this.command, this.buildArgs(agent, { attachments }), { cwd: agent.cwd, input: prompt, env });
+    let released = false;
+    const cleanup = () => {
+      if (released) return;
+      released = true;
+      auth?.revoke();
+    };
+    try {
+      if (hubContext || auth) {
+        let config = {};
+        try { config = JSON.parse(env.OPENCODE_CONFIG_CONTENT || '{}') ?? {}; }
+        catch { /* Use a fresh inline config when the inherited one cannot be parsed. */ }
+        const merged = { ...config };
+        if (hubContext) {
+          merged.mcp = {
+            ...config.mcp,
+            agent_hub: { type: 'local', command: [process.execPath, ...hubMcpArgsFor(agent)], enabled: true },
+          };
+          env = hubEnvironment(hubContext, env);
+        }
+        if (auth) {
+          const baseURL = `http://127.0.0.1:${auth.port}/proxy/${auth.provider}`;
+          merged.provider = {
+            ...config.provider,
+            [auth.provider]: {
+              ...config.provider?.[auth.provider],
+              options: { ...config.provider?.[auth.provider]?.options, baseURL, apiKey: auth.token },
+            },
+          };
+        }
+        env.OPENCODE_CONFIG_CONTENT = JSON.stringify(merged);
+      }
+      const child = spawnWithPrompt(this.command, this.buildArgs(agent, { attachments }), { cwd: agent.cwd, input: prompt, env });
+      if (auth) {
+        child.once('close', cleanup);
+        child.once('error', cleanup);
+      }
+      return child;
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
   }
 
   createParser() {

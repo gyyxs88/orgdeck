@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { OpenCodeAdapter } from '../src/adapters/opencode.mjs';
 import { OpenCodeSshAdapter } from '../src/adapters/opencode-ssh.mjs';
 import { LocalKeyProxy } from '../src/key-proxy.mjs';
 import { bootstrapRemoteOpenCode, probeRemoteOpenCode } from '../src/remote-bootstrap.mjs';
@@ -525,4 +526,37 @@ test('key proxy aborts stalled SSE stream and records lastError after idle timeo
   assert.equal(Buffer.from(first.value).toString(), 'data: chunk-1\n\n');
   await assert.rejects(() => reader.read());
   await until(() => aborted && proxy.getStatus().providers[go].keys[0].lastError === 'Upstream stream idle timeout');
+});
+
+test('local OpenCodeAdapter auto-routes configured providers through key-proxy and revokes token on exit', async t => {
+  const proxy = proxyFor(t, { fetchImpl: async () => new Response('ok') });
+  proxy.saveProviders({ [go]: provider(key('a')) });
+  const spawned = [];
+  mockSpawn(t, (_command, _args, options) => {
+    const child = fakeChild();
+    spawned.push({ options, child });
+    return child;
+  });
+  const adapter = new OpenCodeAdapter({ command: 'opencode', keyProxy: proxy });
+  const agent = { id: 'local-oc', cwd: process.cwd(), model: 'opencode-go/deepseek-v4-pro', extra_config_json: null };
+
+  const port = await adapter.prepare(agent);
+  assert.equal(typeof port, 'number');
+  const child = adapter.start(agent, 'hello', {
+    runId: 'run-local-1',
+    hubContext: { url: 'http://127.0.0.1:18800', token: '0'.repeat(64), callerId: 'local-oc', runId: 'run-local-1' },
+  });
+  const cfg = JSON.parse(spawned[0].options.env.OPENCODE_CONFIG_CONTENT);
+  assert.equal(cfg.provider[go].options.baseURL, `http://127.0.0.1:${port}/proxy/${go}`);
+  assert.match(cfg.provider[go].options.apiKey, /^[0-9a-f]{64}$/);
+  assert.equal(cfg.mcp.agent_hub.enabled, true);
+  assert.equal((await request(port, route, cfg.provider[go].options.apiKey)).status, 200);
+  child.emit('close', 0);
+  assert.equal((await request(port, route, cfg.provider[go].options.apiKey)).status, 401);
+
+  // Explicit opt-out via useKeyProxy: false skips key-proxy injection
+  const optOut = { ...agent, extra_config_json: JSON.stringify({ useKeyProxy: false }) };
+  assert.equal(await adapter.prepare(optOut), undefined);
+  adapter.start(optOut, 'direct');
+  assert.equal(spawned[1].options.env.OPENCODE_CONFIG_CONTENT, undefined);
 });

@@ -1483,6 +1483,12 @@ details.trace-item pre {
   font-size: 12px;
   width: fit-content;
 }
+.typing-indicator.is-stalled {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.4);
+  color: #fbbf24;
+}
+.typing-indicator.is-stalled .typing-dots i { background: #fbbf24; }
 .typing-dots { display: inline-flex; gap: 3px; }
 .typing-dots i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: bounce 1.2s infinite ease-in-out; }
 .typing-dots i:nth-child(2) { animation-delay: 0.16s; }
@@ -2504,6 +2510,16 @@ dialog.search-modal[open] {
 .btn-steer:hover:not(:disabled) {
   background: linear-gradient(135deg, #38bdf8 0%, #818cf8 100%);
   box-shadow: 0 4px 18px rgba(56, 189, 248, 0.5);
+}
+.btn-interrupt {
+  background: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
+  color: #fff;
+  border-color: rgba(251, 191, 36, 0.42);
+  box-shadow: 0 2px 10px rgba(245, 158, 11, 0.3);
+}
+.btn-interrupt:hover:not(:disabled) {
+  background: linear-gradient(135deg, #fbbf24 0%, #f97316 100%);
+  box-shadow: 0 4px 16px rgba(245, 158, 11, 0.46);
 }
 
 .steer-bubble {
@@ -3908,6 +3924,12 @@ dialog.modal-settings { width: min(680px, calc(100vw - 24px)); }
   border-color: rgba(5, 150, 105, 0.25);
   color: #047857;
 }
+:root[data-theme="light"] .typing-indicator.is-stalled {
+  background: rgba(217, 119, 6, 0.12);
+  border-color: rgba(217, 119, 6, 0.38);
+  color: #b45309;
+}
+:root[data-theme="light"] .typing-indicator.is-stalled .typing-dots i { background: #d97706; }
 :root[data-theme="light"] .run-error {
   background: rgba(225, 29, 72, 0.08);
   border-color: rgba(225, 29, 72, 0.26);

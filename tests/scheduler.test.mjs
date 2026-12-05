@@ -463,3 +463,71 @@ test('interactive run fails after noOutputTimeoutMs, resets on activity, and pau
   assert.match(finished4.error_message, /长时间无输出超时/);
   assert.equal(interruptedCalls, 2);
 });
+
+test('POST /api/agents/:id/send with interrupt: true stops active run and jumps ahead in the same session', async t => {
+  const started = [];
+  const turns = new Map();
+  const liveAdapter = {
+    interactive: true,
+    runTurn(agent, prompt, { onEvent }) {
+      let resolveTurn;
+      const done = new Promise(resolve => { resolveTurn = resolve; });
+      started.push({ prompt, sessionId: agent.session_id });
+      const turn = {
+        resolve: res => {
+          turns.delete(prompt);
+          resolveTurn(res);
+        },
+      };
+      turns.set(prompt, turn);
+      onEvent({ type: 'session', payload: { sessionId: agent.session_id ?? 'sess-shared' } });
+      onEvent({ type: 'thought', payload: { text: 'working on ' + prompt } });
+      return {
+        done,
+        interrupt: async () => turn.resolve({ exitCode: 0, interrupted: true, sessionId: agent.session_id ?? 'sess-shared' }),
+      };
+    },
+    close: async () => {},
+  };
+  const hub = fixture(t, { agy: liveAdapter });
+  hub.server.listen(0, '127.0.0.1');
+  await once(hub.server, 'listening');
+  const url = 'http://127.0.0.1:' + hub.server.address().port + '/api';
+  const [gm] = await (await fetch(url + '/agents')).json();
+
+  // Reject invalid interrupt type
+  const bad = await fetch(`${url}/agents/${gm.id}/send`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: 'hi', interrupt: 'yes' }),
+  });
+  assert.equal(bad.status, 400);
+
+  // Start a stuck run and queue a normal callback behind it
+  const r1Res = await fetch(`${url}/agents/${gm.id}/send`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: '卡住的任务' }),
+  });
+  assert.equal(r1Res.status, 202);
+  const r1 = await r1Res.json();
+  hub.scheduler.sendTask(gm.id, '普通低优先汇报', { source: 'callback', queue: true, priority: 0 });
+
+  // Send interrupt-and-send correction
+  const r2Res = await fetch(`${url}/agents/${gm.id}/send`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt: '别等了，换方案继续', interrupt: true }),
+  });
+  assert.equal(r2Res.status, 202);
+  const r2 = await r2Res.json();
+  assert.equal(hub.db.getRun(r1.id).status, 'stopped');
+  assert.equal(r2.status, 'running');
+  assert.deepEqual(started, [
+    { prompt: '卡住的任务', sessionId: null },
+    { prompt: '别等了，换方案继续', sessionId: 'sess-shared' },
+  ]);
+
+  // Complete correction run and verify queued callback runs afterward
+  turns.get('别等了，换方案继续').resolve({ exitCode: 0, final: { text: '已换方案完成' }, sessionId: 'sess-shared' });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(started.at(-1).prompt, '普通低优先汇报');
+  turns.get('普通低优先汇报').resolve({ exitCode: 0, final: { text: '收到' }, sessionId: 'sess-shared' });
+});

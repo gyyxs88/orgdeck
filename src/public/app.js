@@ -586,17 +586,23 @@ function renderChatHeader(force = false) {
   $('stop').disabled = agent.status === 'stopping';
   const canSteer = Boolean(agent.can_steer && !agent.archived);
   const steerActive = canSteer && !$('queue').checked;
+  const canInterruptSend = Boolean(agent.status === 'running' && !steerActive && !agent.archived);
   const willQueue = busy && !steerActive;
   $('steer').hidden = !steerActive;
   $('steer').disabled = sending;
+  const interruptBtn = $('interrupt-send');
+  if (interruptBtn) {
+    interruptBtn.hidden = !canInterruptSend;
+    interruptBtn.disabled = sending;
+  }
   $('send').hidden = steerActive;
   $('send').disabled = sending || Boolean(agent.archived);
   const sendLabel = $('send').querySelector('span');
   if (sendLabel) sendLabel.textContent = willQueue ? '加入队列' : '发送';
   $('prompt').placeholder = canSteer
-    ? 'Codex 运行中 · 输入补充指令按 Ctrl+Enter 实时插话纠偏，或勾选「忙时排队」排入下一轮…'
+    ? '运行中 · 输入补充指令按 Ctrl+Enter 实时插话纠偏，或勾选「忙时排队」排入下一轮…'
     : (busy
-        ? '角色运行中 · 输入消息按 Ctrl+Enter 将自动加入队列（优先于下属自动汇报）…'
+        ? '角色运行中 · 点「加入队列」等待本轮结束，或点「打断并发送」立即中止当前步骤并改派…'
         : '输入指令或消息… 支持 Ctrl+V 粘贴截图、拖拽文件或图片');
 
   const liveSession = liveSessionIds.get(agent.id);
@@ -1300,7 +1306,15 @@ function renderHistory() {
                 : (latestStep
                     ? (totalToolCalls > 0 ? `正在处理中 · 第 ${totalToolCalls} 步：${latestStep}` : `正在处理中 · ${latestStep}`)
                     : '正在处理中…')));
-      typing.append(dots, el('span', '', statusText));
+      const statusLabel = el('span', 'typing-text', statusText);
+      typing.append(dots, statusLabel);
+      if (status === 'running') {
+        const lastEventAt = records.length ? records[records.length - 1]?.created_at : null;
+        typing.dataset.lastActivityAt = lastEventAt || run.started_at || run.created_at || '';
+        typing.dataset.baseStatus = statusText;
+        typing.dataset.awaitingInteraction = runInteractions.length ? '1' : '0';
+        applySilentStallState(typing);
+      }
       assistantBlock.append(typing);
     }
 
@@ -1929,7 +1943,7 @@ function currentActiveRunId(agentId) {
   return [...runs.values()].find(r => r.status === 'running')?.id;
 }
 
-async function submitPrompt(forceSteer = false) {
+async function submitPrompt({ forceSteer = false, interrupt = false } = {}) {
   const prompt = $('prompt').value;
   const agentId = activeChatId;
   const agent = currentAgent();
@@ -1937,8 +1951,8 @@ async function submitPrompt(forceSteer = false) {
   if (sending || !agentId || !agent || (!prompt.trim() && !images.length)) return;
   const busy = agent.status === 'running' || agent.status === 'stopping';
   const canSteer = Boolean(agent.can_steer && !agent.archived);
-  const queue = $('queue').checked || (busy && !canSteer);
-  const doSteer = forceSteer || (canSteer && !$('queue').checked);
+  const queue = interrupt || $('queue').checked || (busy && !canSteer);
+  const doSteer = !interrupt && (forceSteer || (canSteer && !$('queue').checked));
   const steerRunId = doSteer ? currentActiveRunId(agentId) : undefined;
   if (doSteer && !prompt.trim()) {
     report({ message: '插话纠偏需要输入文字指令' });
@@ -1965,16 +1979,19 @@ async function submitPrompt(forceSteer = false) {
       return;
     }
     const topicId = activeTopicId || undefined;
-    const signature = JSON.stringify([agentId, prompt, attachments, topicId ?? null]);
+    const signature = JSON.stringify([agentId, prompt, attachments, topicId ?? null, interrupt]);
     if (pendingMessage?.signature !== signature) pendingMessage = { signature, key: generateId() };
     const run = await api('/agents/' + agentId + '/send', 'POST', {
-      prompt, queue, attachments, idempotencyKey: pendingMessage.key,
+      prompt, queue, interrupt, attachments, idempotencyKey: pendingMessage.key,
       ...(topicId ? { topicId } : {}),
     });
     pendingMessage = undefined;
     if (agentId === activeChatId) {
       if (topicId) loadTopics().catch(() => {});
-      if (run.status === 'queued') {
+      if (interrupt) {
+        report({ message: '已打断当前轮次，正在同一会话中执行新指令' }, 'notice', 'info');
+        setTimeout(() => { if ($('notice').textContent === '已打断当前轮次，正在同一会话中执行新指令') report(); }, 2400);
+      } else if (run.status === 'queued') {
         report({ message: '已加入队列，将在当前轮次完成后优先执行' }, 'notice', 'info');
         setTimeout(() => { if ($('notice').textContent === '已加入队列，将在当前轮次完成后优先执行') report(); }, 2200);
       } else {
@@ -1997,9 +2014,10 @@ async function submitPrompt(forceSteer = false) {
 
 composer.onsubmit = event => {
   event.preventDefault();
-  void submitPrompt(false);
+  void submitPrompt();
 };
-$('steer').onclick = () => void submitPrompt(true);
+$('steer').onclick = () => void submitPrompt({ forceSteer: true });
+$('interrupt-send').onclick = () => void submitPrompt({ interrupt: true });
 $('queue').onchange = () => renderChatHeader(false);
 
 $('prompt').onkeydown = event => {
@@ -3952,15 +3970,39 @@ $('delete-schedule').onclick = async () => {
 };
 
 /* ---------- Live 1s Timer Loop (Zero CPU when idle) ---------- */
+const STALL_WARN_MS = 2 * 60 * 1000;
+function applySilentStallState(node) {
+  const lastAt = node?.dataset?.lastActivityAt;
+  const textEl = node?.querySelector('.typing-text');
+  if (!lastAt || !textEl) return;
+  if (node.dataset.awaitingInteraction === '1') {
+    node.classList.remove('is-stalled');
+    textEl.textContent = node.dataset.baseStatus || '';
+    return;
+  }
+  const ts = Date.parse(lastAt);
+  const silentMs = Number.isFinite(ts) ? Date.now() - ts : 0;
+  if (silentMs >= STALL_WARN_MS) {
+    node.classList.add('is-stalled');
+    textEl.textContent = `${node.dataset.baseStatus || '正在处理中'}（已静默 ${formatElapsed(lastAt)}，可能卡住 · 可点「打断并发送」或停止）`;
+  } else {
+    node.classList.remove('is-stalled');
+    textEl.textContent = node.dataset.baseStatus || '';
+  }
+}
+
 let timerLoopId = null;
 function syncTimerLoop(hasRunning) {
   if (hasRunning && !timerLoopId) {
     timerLoopId = setInterval(() => {
       canvas.tickTimers();
       const agent = currentAgent();
-      if (agent && $('chat-dialog').open && (agent.status === 'running' || agent.status === 'stopping') && agent.active_started_at) {
-        const base = agentStates[agent.status] ?? agent.status;
-        $('agent-status-pill').textContent = base + ' · ' + formatElapsed(agent.active_started_at);
+      if (agent && $('chat-dialog').open && (agent.status === 'running' || agent.status === 'stopping')) {
+        if (agent.active_started_at) {
+          const base = agentStates[agent.status] ?? agent.status;
+          $('agent-status-pill').textContent = base + ' · ' + formatElapsed(agent.active_started_at);
+        }
+        $('history')?.querySelectorAll('.typing-indicator[data-last-activity-at]').forEach(applySilentStallState);
       }
       if ($('search-dialog')?.open) {
         for (const node of $('search-results').querySelectorAll('[data-started-at]')) {

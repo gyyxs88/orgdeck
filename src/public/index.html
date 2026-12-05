@@ -324,10 +324,14 @@
                 <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
                 <span>停止</span>
               </button>
-              <button id="steer" class="btn btn-steer" type="button" title="在 Codex 运行中途实时发送补充指令纠偏" hidden>
+              <button id="steer" class="btn btn-steer" type="button" title="在运行中途实时发送补充指令纠偏" hidden>
                 <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
                 <span>插话纠偏</span>
                 <kbd>Ctrl+↵</kbd>
+              </button>
+              <button id="interrupt-send" class="btn btn-interrupt" type="button" title="中止当前卡住或偏航的轮次，并立刻把新指令发入同一会话继续执行" hidden>
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span>打断并发送</span>
               </button>
               <button id="send" class="btn btn-primary" type="submit">
                 <span>发送</span>

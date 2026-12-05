@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAdapterFactory, engines } from './adapters/index.mjs';
 import { isMcpName } from './adapters/codex-app-server.mjs';
+import { localOpenCodeProxyConfig } from './adapters/opencode.mjs';
 import { remoteOpenCodeConfig, validateRemoteBin, validateSshHost } from './adapters/opencode-ssh.mjs';
 import { ApprovalRouter } from './approval-router.mjs';
 import { cliEngines, createCliManager } from './cli-manager.mjs';
@@ -189,10 +190,13 @@ function agentFields(body, current) {
   if (engine === 'opencode-ssh') {
     if (body.cwd !== undefined && /[\0\r\n]/.test(body.cwd)) invalid('cwd');
     remoteOpenCodeConfig({ ...current, ...fields });
-  } else if (fields.cwd !== undefined || (current && fields.engine !== undefined && fields.engine !== current.engine)) {
-    const cwd = fields.cwd ?? current.cwd;
-    if (cwd.includes('\0') || !isAbsolute(cwd) || !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) invalid('cwd');
-    fields.cwd = resolve(cwd);
+  } else {
+    if (engine === 'opencode') localOpenCodeProxyConfig({ ...current, ...fields });
+    if (fields.cwd !== undefined || (current && fields.engine !== undefined && fields.engine !== current.engine)) {
+      const cwd = fields.cwd ?? current.cwd;
+      if (cwd.includes('\0') || !isAbsolute(cwd) || !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) invalid('cwd');
+      fields.cwd = resolve(cwd);
+    }
   }
   return fields;
 }
@@ -208,7 +212,8 @@ export const defaultGmSystemPrompt = `你是本公司的「总经理（GM）」�
 2. 创建新角色前，先按需调用 list_engine_options / list_ssh_hosts 核实可用模型和远端主机，并为新角色写清简洁的岗位说明书（system_prompt）与汇报关系。层级遵循「能扁平不叠层」：彼此独立的项目优先 3 层直挂总经理；仅跨仓库强耦合联调的大产品线才设二级项目主管（控制在 4 层以内，避免无效传话）。
 3. 权限配置默认高自主：常规项目主管与员工默认给 auto 权限，成熟自动化/高信任岗位直接给 full 权限，不要给下属开过严的低权限制造无效审批摩擦；仅对极少数高危生产发布类角色按需开启 require_approval。
 4. 派发任务后立即结束本轮待命，严禁循环调用 read_agent 轮询等待——下属完成后平台会自动回调汇报给你。
-5. 关注下属上下文水位（session_input_tokens / session_context_window / session_turns），合理选择 send_task.sessionMode：
+5. 调用 run_command 执行可能转入后台的命令时，必须设置 NotificationTimeoutSeconds（如 120~180 秒），禁止裸放无超时的后台命令导致主会话挂死；调用 opencode-go 等受密钥池管控的模型时，统一派给 OrgDeck 纳管的 opencode / opencode-ssh 角色（自动走密钥代理池轮换与上游超时兜底），不要自己在本地 shell 裸敲 opencode run。
+6. 关注下属上下文水位（session_input_tokens / session_context_window / session_turns），合理选择 send_task.sessionMode：
    - 同任务续接：continue（默认）
    - 同项目切入下一阶段或上下文偏满：handoff（先写交接单再换干净新会话）
    - 切到全新无关项目：fresh（清空重开）
@@ -1459,15 +1464,25 @@ export function createHubServer({
           if (!topic || topic.agent_id !== id) throw new HubError(404, 'NOT_FOUND', '持续议题不存在');
           topicId = topic.id;
         }
+        if (body.interrupt !== undefined && typeof body.interrupt !== 'boolean') invalid('interrupt');
         const { prompt, ...options } = taskFields(body);
         const compactMatch = !attachmentIds.length ? prompt.trim().match(/^\/compact(?:\s+([\s\S]+))?$/i) : null;
         if (compactMatch) {
           const { run } = scheduler.compactAgent(id, { instructions: compactMatch[1] ?? '' });
           return reply(res, 202, run);
         }
-        const result = scheduler.sendTask(id, prompt, { ...options, priority: 5, attachmentIds, topicId });
+        const prevRunId = body.interrupt ? scheduler.activeRuns.get(id)?.run?.id : null;
+        const result = scheduler.sendTask(id, prompt, {
+          ...options,
+          queue: body.interrupt ? true : options.queue,
+          priority: body.interrupt ? 10 : 5,
+          attachmentIds, topicId,
+        });
         if (topicId) db.updateTopic(topicId, { last_run_id: result.run.id });
-        return reply(res, result.duplicate ? 200 : 202, result.run);
+        if (body.interrupt && !result.duplicate && prevRunId && prevRunId !== result.run.id) {
+          await scheduler.stopAgent(id, prevRunId).catch(() => {});
+        }
+        return reply(res, result.duplicate ? 200 : 202, db.getRun(result.run.id) ?? result.run);
       }
       if (method === 'POST' && action === 'handoff') return reply(res, 202, scheduler.handoffAgent(id).run);
       if (method === 'POST' && action === 'compact') {

@@ -206,9 +206,13 @@ export class LocalKeyProxy {
     return { running: this.port !== null, port: this.port, activeTunnels: this.#tokens.size, providers };
   }
 
+  hasUsableKeys(provider = 'opencode-go') {
+    return Boolean(isKeyProxyProvider(provider) && Object.hasOwn(this.#providers, provider) &&
+      this.#providers[provider].keys.some(key => key.enabled && key.apiKey));
+  }
+
   issueToken({ agentId, runId, provider = 'opencode-go' }) {
-    if (!isKeyProxyProvider(provider) || !Object.hasOwn(this.#providers, provider) ||
-        !this.#providers[provider].keys.some(key => key.enabled && key.apiKey)) {
+    if (!this.hasUsableKeys(provider)) {
       throw new HubError(400, 'KEY_PROXY_NOT_CONFIGURED', '代理服务商未配置可用密钥');
     }
     const port = this.port;
