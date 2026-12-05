@@ -8,6 +8,11 @@ import { HubError } from './hub-error.mjs';
 const cookieName = 'orgdeck_session';
 const loopbackAddrs = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const proxyHeaders = ['x-forwarded-for', 'x-forwarded-host', 'x-real-ip', 'forwarded', 'cf-connecting-ip'];
+const tailscaleHostPattern = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.ts\.net(?::\d{1,5})?$/i;
+
+export function isTailscaleHost(host) {
+  return typeof host === 'string' && tailscaleHostPattern.test(host.trim());
+}
 
 export function hasProxyHeaders(req) {
   return proxyHeaders.some(name => Boolean(req.headers?.[name]));
@@ -257,9 +262,12 @@ export class RemoteAccessManager {
   }
 
   isAllowedRemoteHost(host) {
-    if (!host || !this.#config.publicUrl) return false;
+    if (!host) return false;
+    const trimmed = String(host).trim().toLowerCase();
+    if (isTailscaleHost(trimmed)) return true;
+    if (!this.#config.publicUrl) return false;
     try {
-      return new URL(this.#config.publicUrl).host.toLowerCase() === String(host).trim().toLowerCase();
+      return new URL(this.#config.publicUrl).host.toLowerCase() === trimmed;
     } catch {
       return false;
     }

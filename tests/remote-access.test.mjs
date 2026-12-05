@@ -241,4 +241,29 @@ test('RemoteAccessManager protects proxied requests with Feishu OTP and backup p
     headers: { ...proxyHeaders, Cookie: pwdCookie },
   });
   assert.equal(pwdAgents.status, 200);
+
+  // 7. Tailscale Serve (*.ts.net) works alongside publicUrl with auth and origin protection
+  const tsHeaders = {
+    Host: 'my-host.tail12345.ts.net',
+    'X-Forwarded-For': '100.64.0.10',
+    'X-Forwarded-Proto': 'https',
+    Origin: 'https://my-host.tail12345.ts.net',
+  };
+  const tsUnauth = await rawRequest(port, { path: '/api/agents', headers: tsHeaders });
+  assert.equal(tsUnauth.status, 401);
+  const tsLogin = await rawRequest(port, {
+    method: 'POST',
+    path: '/api/auth/login',
+    headers: { ...tsHeaders, 'Content-Type': 'application/json' },
+    body: { password: 'my-strong-password' },
+  });
+  assert.equal(tsLogin.status, 200);
+  const tsCookie = (tsLogin.headers['set-cookie']?.[0] || '').split(';')[0];
+  const tsAuthed = await rawRequest(port, { path: '/api/agents', headers: { ...tsHeaders, Cookie: tsCookie } });
+  assert.equal(tsAuthed.status, 200);
+  const tsSpoofHost = await rawRequest(port, {
+    path: '/api/auth/status',
+    headers: { Host: 'my-host.tail12345.ts.net.evil.com', 'X-Forwarded-For': '100.64.0.10' },
+  });
+  assert.equal(tsSpoofHost.status, 403);
 });
