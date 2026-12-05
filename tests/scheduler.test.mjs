@@ -368,3 +368,98 @@ test('non-interactive run fails with diagnostic after noOutputTimeoutMs and rese
   assert.equal(finished2.status, 'completed');
   assert.equal(finished2.final_text, '心跳保活正常完成');
 });
+
+test('interactive run fails after noOutputTimeoutMs, resets on activity, and pauses while awaiting approval', async t => {
+  const keepAlive = setInterval(() => {}, 50);
+  t.after(() => clearInterval(keepAlive));
+  let interruptedCalls = 0;
+  const liveAdapter = {
+    interactive: true,
+    runTurn(_agent, prompt, { onEvent, onInteraction }) {
+      let resolveTurn;
+      const done = new Promise(resolve => { resolveTurn = resolve; });
+      const interrupt = async () => {
+        interruptedCalls++;
+        resolveTurn({ exitCode: 0, interrupted: true });
+      };
+      if (prompt === 'hang') {
+        onEvent({ type: 'tool_call', payload: { id: 'c1', name: 'run_command', input: 'opencode run' } });
+      } else if (prompt === 'active') {
+        let count = 0;
+        const timer = setInterval(() => {
+          count++;
+          onEvent({ type: 'thought', payload: { text: 'step ' + count } });
+          if (count >= 4) {
+            clearInterval(timer);
+            resolveTurn({ exitCode: 0, final: { text: '交互活跃完成' } });
+          }
+        }, 60);
+      } else if (prompt === 'approval-then-complete' || prompt === 'approval-then-hang') {
+        void onInteraction({ kind: 'acp_permission', method: 'request_permission', params: { tool: 'bash' } })
+          .then(decision => {
+            if (decision && prompt === 'approval-then-complete') {
+              resolveTurn({ exitCode: 0, final: { text: '审批通过后完成' } });
+            }
+          });
+      }
+      return { done, interrupt };
+    },
+    close: async () => {},
+  };
+
+  const { db, scheduler } = fixture(t, { agy: liveAdapter });
+  scheduler.noOutputTimeoutMs = 140;
+  const gm = db.listAgents()[0];
+  db.updateAgent(gm.id, { session_id: 'gm-existing-session' });
+
+  // Case 1: silent hang on interactive run -> interrupts and marks failed (preserving existing session_id)
+  const done1 = new Promise(resolve => {
+    const off = scheduler.onRunFinished(run => { off(); resolve(run); });
+  });
+  const { run: run1 } = scheduler.sendTask(gm.id, 'hang');
+  const finished1 = await done1;
+  assert.equal(finished1.id, run1.id);
+  assert.equal(finished1.status, 'failed');
+  assert.match(finished1.error_message, /长时间无输出超时/);
+  assert.equal(interruptedCalls, 1);
+  assert.equal(db.getAgent(gm.id).status, 'error');
+  assert.equal(db.getAgent(gm.id).session_id, 'gm-existing-session');
+
+  // Case 2: periodic model events keep resetting timer even when total duration > noOutputTimeoutMs
+  const done2 = new Promise(resolve => {
+    const off = scheduler.onRunFinished(run => { off(); resolve(run); });
+  });
+  scheduler.sendTask(gm.id, 'active');
+  const finished2 = await done2;
+  assert.equal(finished2.status, 'completed');
+  assert.equal(finished2.final_text, '交互活跃完成');
+
+  // Case 3: waiting for human approval longer than noOutputTimeoutMs must NOT time out
+  const done3 = new Promise(resolve => {
+    const off = scheduler.onRunFinished(run => { off(); resolve(run); });
+  });
+  scheduler.sendTask(gm.id, 'approval-then-complete');
+  await new Promise(resolve => setTimeout(resolve, 260));
+  const pending3 = scheduler.listPendingInteractions();
+  assert.equal(pending3.length, 1);
+  assert.equal(interruptedCalls, 1);
+  scheduler.respondInteraction(pending3[0].id, { decision: 'allow' });
+  const finished3 = await done3;
+  assert.equal(finished3.status, 'completed');
+  assert.equal(finished3.final_text, '审批通过后完成');
+
+  // Case 4: after approval resolves, if the turn then stalls silently, watchdog resumes and fails it
+  const done4 = new Promise(resolve => {
+    const off = scheduler.onRunFinished(run => { off(); resolve(run); });
+  });
+  scheduler.sendTask(gm.id, 'approval-then-hang');
+  await new Promise(resolve => setTimeout(resolve, 220));
+  const pending4 = scheduler.listPendingInteractions();
+  assert.equal(pending4.length, 1);
+  assert.equal(interruptedCalls, 1);
+  scheduler.respondInteraction(pending4[0].id, { decision: 'allow' });
+  const finished4 = await done4;
+  assert.equal(finished4.status, 'failed');
+  assert.match(finished4.error_message, /长时间无输出超时/);
+  assert.equal(interruptedCalls, 2);
+});

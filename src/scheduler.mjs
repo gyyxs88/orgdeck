@@ -233,10 +233,18 @@ export class AgentScheduler {
     return { id, status: 'resolved' };
   }
 
+  #hasPendingInteraction(active) {
+    for (const entry of this.pendingInteractions.values()) {
+      if (entry.active === active) return true;
+    }
+    return false;
+  }
+
   #registerInteraction(agent, active, { kind, method, params }, { signal, validateResponse } = {}) {
     if (active.stopping || signal?.aborted || this.activeRuns.get(agent.id) !== active) return Promise.resolve(null);
     // An approval or question means the model has already requested a tool interaction.
     active.hasModelActivity = true;
+    active.pauseNoOutputTimer?.();
     const info = {
       id: randomUUID(), agent_id: agent.id, agent_name: agent.name, agent_role: agent.role, agent_engine: agent.engine,
       run_id: active.run.id, kind, method, params, created_at: new Date().toISOString(),
@@ -258,6 +266,7 @@ export class AgentScheduler {
     resolve(response);
     this.#approvalHooks.onInteractionResolved?.(info.id);
     this.#record(active, 'interaction_resolved', { id: info.id, kind: info.kind, ...(response === null && { cancelled: true }) });
+    if (!this.#hasPendingInteraction(active)) active.resetNoOutputTimer?.();
   }
 
   #cancelInteractions(active) {
@@ -282,6 +291,7 @@ export class AgentScheduler {
       throw new HubError(502, 'STEER_FAILED', error.message);
     }
     this.#record(active, 'steer', { text: prompt, attachments: attachmentIds });
+    active.resetNoOutputTimer?.();
     return { ok: true, runId: active.run.id };
   }
 
@@ -462,6 +472,7 @@ export class AgentScheduler {
 
   async #stopActive(agentId, active) {
     active.stopping = true;
+    active.pauseNoOutputTimer?.();
     this.db.updateAgent(agentId, { status: 'stopping' });
     this.#record(active, 'status', { status: 'running', agentStatus: 'stopping' });
     try {
@@ -474,6 +485,7 @@ export class AgentScheduler {
       if (active.abandoned) return active.run;
       if (this.activeRuns.get(agentId) !== active) return this.db.getRun(active.run.id);
       active.stopping = false;
+      active.resetNoOutputTimer?.();
       this.db.updateAgent(agentId, { status: 'running' });
       this.#record(active, 'status', { status: 'running', agentStatus: 'running' });
       throw error;
@@ -496,6 +508,7 @@ export class AgentScheduler {
     if (active.stopRequest) return active.stopRequest;
     if (active.stopping) return active.run;
     active.stopping = true;
+    active.pauseNoOutputTimer?.();
     active.stopRequest = (async () => {
       try {
         if (active.interrupt) {
@@ -765,6 +778,7 @@ export class AgentScheduler {
     };
     active.abandon = () => {
       active.abandoned = true;
+      active.pauseNoOutputTimer?.();
       closeLog();
       this.#finish(agent.id, active, { exitCode, sessionId, interrupted: true });
     };
@@ -818,8 +832,33 @@ export class AgentScheduler {
           ? active.run.prompt
           : (promptSections.length ? [...promptSections, '【本轮任务】\n' + taskPrompt].join('\n\n') : taskPrompt);
         if (interactive) {
+          let noOutputTimer;
+          let timedOutNoOutput = false;
+          const clearNoOutputTimer = () => {
+            if (!noOutputTimer) return;
+            clearTimeout(noOutputTimer);
+            noOutputTimer = undefined;
+          };
+          const resetNoOutputTimer = () => {
+            clearNoOutputTimer();
+            if (!(this.noOutputTimeoutMs > 0) || active.stopping || active.abandoned ||
+                timedOutNoOutput || this.#hasPendingInteraction(active)) return;
+            noOutputTimer = setTimeout(() => {
+              noOutputTimer = undefined;
+              if (active.stopping || active.abandoned || timedOutNoOutput || this.#hasPendingInteraction(active)) return;
+              timedOutNoOutput = true;
+              failure = `长时间无输出超时（已静默 ${formatSilenceDuration(this.noOutputTimeoutMs)}，` +
+                '疑似内部命令卡死、等待交互输入或上游接口无响应）';
+              this.#cancelInteractions(active);
+              void active.interrupt?.().catch(console.error);
+            }, this.noOutputTimeoutMs);
+            noOutputTimer.unref?.();
+          };
+          active.pauseNoOutputTimer = clearNoOutputTimer;
+          active.resetNoOutputTimer = resetNoOutputTimer;
           const onEvent = ({ type, payload }) => {
             if (active.abandoned) return;
+            resetNoOutputTimer();
             if (type === 'steer_ready') {
               this.#publish({ id: 0, run_id: active.run.id, agent_id: agent.id, seq: active.seq,
                 type, payload, created_at: new Date().toISOString() });
@@ -846,9 +885,23 @@ export class AgentScheduler {
           });
           active.steer = control.steer;
           active.interrupt = control.interrupt;
-          const result = await control.done;
-          ({ exitCode, failure, final, interrupted } = result);
-          sessionId = result.sessionId ?? sessionId;
+          resetNoOutputTimer();
+          let result;
+          try {
+            result = await control.done;
+          } finally {
+            clearNoOutputTimer();
+            active.pauseNoOutputTimer = undefined;
+            active.resetNoOutputTimer = undefined;
+          }
+          if (timedOutNoOutput) {
+            exitCode = result.exitCode ?? null;
+            interrupted = false;
+            sessionId = result.sessionId ?? sessionId;
+          } else {
+            ({ exitCode, failure, final, interrupted } = result);
+            sessionId = result.sessionId ?? sessionId;
+          }
         } else {
           if (typeof adapter.prepare === 'function') await adapter.prepare(agent);
           if (active.stopping) throw new Error('CLI startup cancelled');
