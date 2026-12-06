@@ -686,13 +686,15 @@ export class HubDatabase {
   }
 
   searchRuns({
-    agentIds, query = null, source = null, status = null, since = null, until = null,
+    agentIds, query = null, source = null, sourceGroup = null, status = null, since = null, until = null,
     includeEvents = false, limit = 20, offset = 0,
   }) {
     if (!Array.isArray(agentIds) || !agentIds.length) return { total: 0, offset, limit, items: [] };
     const clauses = [`run.agent_id IN (${agentIds.map(() => '?').join(', ')})`];
     const params = [...agentIds];
     if (source) { clauses.push('run.source = ?'); params.push(source); }
+    if (sourceGroup === 'user') clauses.push("run.source = 'user'");
+    else if (sourceGroup === 'auto') clauses.push("run.source != 'user'");
     if (status) { clauses.push('run.status = ?'); params.push(status); }
     if (since) { clauses.push('run.created_at >= ?'); params.push(since); }
     if (until) { clauses.push('run.created_at <= ?'); params.push(until); }

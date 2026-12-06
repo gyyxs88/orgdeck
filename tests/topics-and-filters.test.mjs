@@ -107,3 +107,47 @@ test('GM manages ongoing topics via MCP, user replies bind to topic context, and
   hub.finish(gm.id);
   hub.finish(manager.id);
 });
+
+test('REST /api/history/search and /api/runs/:id search full history across single or all agents including events', async t => {
+  const hub = await testHub(t);
+  const { db } = hub;
+  const [gm] = db.listAgents();
+  const mgr = db.createAgent({
+    name: '增长主管', role: 'manager', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: gm.id, auto_report_to: gm.id,
+  });
+
+  const r1 = db.createRun({ agent_id: gm.id, source: 'user', status: 'completed', prompt: '聊聊 DemoApp 留存实验' });
+  db.updateRun(r1.id, { final_text: '留存实验建议分三步走' });
+  const r2 = db.createRun({ agent_id: gm.id, source: 'callback', status: 'completed', prompt: '下属汇报' });
+  db.updateRun(r2.id, { final_text: '常规汇报内容' });
+  db.appendEvent(r2, 1, 'tool_result', { output: 'SECRET_TOOL_TOKEN_9981' });
+  const r3 = db.createRun({ agent_id: mgr.id, source: 'user', status: 'completed', prompt: 'DemoApp 渠道投放计划' });
+  db.updateRun(r3.id, { final_text: '首周预算 500 美元' });
+
+  // Single-agent keyword search
+  const s1 = await fetch(hub.url + `/api/history/search?q=DemoApp&agentId=${gm.id}`).then(r => r.json());
+  assert.equal(s1.total, 1);
+  assert.equal(s1.items[0].runId, r1.id);
+  assert.match(s1.items[0].matchedSnippet, /DemoApp/);
+
+  // Cross-agent company-wide search
+  const sAll = await fetch(hub.url + '/api/history/search?q=DemoApp').then(r => r.json());
+  assert.equal(sAll.total, 2);
+  assert.deepEqual(new Set(sAll.items.map(i => i.runId)), new Set([r1.id, r3.id]));
+
+  // Search inside tool events only when includeEvents=1
+  const sNoEv = await fetch(hub.url + `/api/history/search?q=SECRET_TOOL_TOKEN_9981&agentId=${gm.id}`).then(r => r.json());
+  assert.equal(sNoEv.total, 0);
+  const sWithEv = await fetch(hub.url + `/api/history/search?q=SECRET_TOOL_TOKEN_9981&agentId=${gm.id}&includeEvents=1`).then(r => r.json());
+  assert.equal(sWithEv.total, 1);
+  assert.equal(sWithEv.items[0].runId, r2.id);
+
+  // Single-run detail endpoint returns full text + events + agent_name
+  const detail = await fetch(hub.url + `/api/runs/${r2.id}`).then(r => r.json());
+  assert.equal(detail.id, r2.id);
+  assert.equal(detail.agent_name, gm.name);
+  assert.equal(detail.final_text, '常规汇报内容');
+  assert.equal(detail.events.length, 1);
+  assert.equal(detail.events[0].payload.output, 'SECRET_TOOL_TOKEN_9981');
+});

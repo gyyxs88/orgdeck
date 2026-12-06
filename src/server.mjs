@@ -1308,6 +1308,36 @@ export function createHubServer({
         res.writeHead(200, { 'Content-Type': mime });
         return res.end(content);
       }
+      if (pathname === '/api/history/search') {
+        const query = url.searchParams.get('q') ?? '';
+        const agentIdParam = url.searchParams.get('agentId')?.trim() || null;
+        const sourceGroupParam = url.searchParams.get('sourceGroup')?.trim() || 'all';
+        if (!['all', 'user', 'auto'].includes(sourceGroupParam)) invalid('sourceGroup');
+        const includeEvents = ['1', 'true'].includes(url.searchParams.get('includeEvents') ?? '');
+        const limitParam = url.searchParams.get('limit');
+        const limit = limitParam == null ? 30 : Number(limitParam);
+        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) invalid('limit');
+        const offsetParam = url.searchParams.get('offset');
+        const offset = offsetParam == null ? 0 : Number(offsetParam);
+        if (!Number.isSafeInteger(offset) || offset < 0) invalid('offset');
+        const agentIds = agentIdParam
+          ? [getAgent(agentIdParam).id]
+          : db.listAgents(true).map(a => a.id);
+        return reply(res, 200, db.searchRuns({
+          agentIds,
+          query: query || null,
+          sourceGroup: sourceGroupParam === 'all' ? null : sourceGroupParam,
+          includeEvents,
+          limit,
+          offset,
+        }));
+      }
+      const runDetailId = pathname.match(/^\/api\/runs\/([^/]+)$/)?.[1];
+      if (runDetailId) {
+        const run = getRun(runDetailId);
+        const owner = db.getAgent(run.agent_id);
+        return reply(res, 200, { ...run, agent_name: owner?.name ?? null, events: runEvents(runDetailId) });
+      }
       const runId = pathname.match(/^\/api\/runs\/([^/]+)\/events$/)?.[1];
       if (runId) {
         getRun(runId);

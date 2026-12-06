@@ -203,7 +203,7 @@
     <div class="chat-modal-shell">
       <header class="chat-header">
         <div class="chat-header-top">
-          <div class="agent-identity">
+          <div id="agent-identity" class="agent-identity">
             <div id="agent-avatar" class="agent-avatar" data-role="gm" aria-hidden="true">总</div>
             <div class="agent-heading-text">
               <div class="agent-title-row">
@@ -213,11 +213,60 @@
                 <span id="agent-status-pill" class="pill pill-status"></span>
                 <button id="clear-agent-error" class="clear-err-pill-btn" type="button" title="确认已处理并将异常红灯复位为空闲" hidden>复位空闲</button>
               </div>
-              <p id="agent-directory" class="agent-path"></p>
             </div>
           </div>
 
           <div class="chat-header-actions">
+            <button id="toggle-chat-config" class="config-summary-btn" type="button" title="展开/收起模型配置与会话管理">
+              <span id="config-summary-dot" class="config-summary-dot" hidden></span>
+              <span id="config-summary-text" class="config-summary-text">模型与会话</span>
+              <span class="config-summary-caret" aria-hidden="true">▾</span>
+            </button>
+            <button id="toggle-chat-search" class="icon-btn chat-search-trigger" type="button" title="搜索全量对话历史 (Ctrl+F)" aria-label="搜索对话历史">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            </button>
+            <button id="edit-agent" class="icon-btn" type="button" title="角色设置" aria-label="角色设置">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            </button>
+            <button id="close-chat" class="icon-btn close-chat-btn" type="button" aria-label="关闭对话窗口" title="返回画布 (Esc)">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="chat-config-drawer" class="chat-config-drawer" hidden>
+          <div id="quick-settings" class="config-strip">
+            <div class="config-item config-model">
+              <span class="config-label">模型</span>
+              <div class="select-group">
+                <select id="model" aria-label="模型"><option value="">默认</option></select>
+                <button id="refresh-models" class="icon-btn" type="button" title="刷新模型列表" aria-label="刷新模型列表">
+                  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+                </button>
+              </div>
+            </div>
+
+            <label class="config-item" id="effort-wrap">
+              <span class="config-label">思考强度</span>
+              <select id="effort"><option value="">默认</option></select>
+            </label>
+
+            <label class="config-item" id="speed-wrap">
+              <span class="config-label">速度档位</span>
+              <select id="service_tier"><option value="">默认</option></select>
+            </label>
+
+            <label class="config-item">
+              <span class="config-label">权限模式</span>
+              <select id="permission_mode">
+                <option value="readonly">只读</option>
+                <option value="workspace">工作区</option>
+                <option value="auto">自动</option>
+                <option value="full">完全访问</option>
+              </select>
+            </label>
+          </div>
+          <div class="chat-config-meta-row">
             <div id="session-bar" class="session-pill">
               <span class="session-label">会话</span>
               <code id="session-id">尚未建立</code>
@@ -232,63 +281,47 @@
                 <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
               </button>
             </div>
-            <button id="toggle-chat-config" class="icon-btn mobile-only-btn" type="button" title="展开/收起模型与会话设置" aria-label="展开模型与会话设置">
-              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-            </button>
-            <button id="edit-agent" class="btn btn-ghost" type="button">
-              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-              <span>设置</span>
-            </button>
-            <button id="close-chat" class="icon-btn close-chat-btn" type="button" aria-label="关闭对话窗口" title="返回画布 (Esc)">
-              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
-            </button>
+            <p id="agent-directory" class="agent-path"></p>
           </div>
         </div>
 
-        <div id="quick-settings" class="config-strip">
-          <div class="config-item config-model">
-            <span class="config-label">模型</span>
-            <div class="select-group">
-              <select id="model" aria-label="模型"><option value="">默认</option></select>
-              <button id="refresh-models" class="icon-btn" type="button" title="刷新模型列表" aria-label="刷新模型列表">
-                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
-              </button>
-            </div>
-          </div>
-
-          <label class="config-item" id="effort-wrap">
-            <span class="config-label">思考强度</span>
-            <select id="effort"><option value="">默认</option></select>
-          </label>
-
-          <label class="config-item" id="speed-wrap">
-            <span class="config-label">速度档位</span>
-            <select id="service_tier"><option value="">默认</option></select>
-          </label>
-
-          <label class="config-item">
-            <span class="config-label">权限模式</span>
-            <select id="permission_mode">
-              <option value="readonly">只读</option>
-              <option value="workspace">工作区</option>
-              <option value="auto">自动</option>
-              <option value="full">完全访问</option>
-            </select>
-          </label>
-        </div>
         <div id="chat-toolbar" class="chat-toolbar">
           <div id="chat-source-filters" class="chat-filter-pills" role="tablist" aria-label="对话消息筛选">
             <button type="button" class="chat-filter-btn is-active" data-source-filter="all">全部</button>
             <button type="button" class="chat-filter-btn" data-source-filter="user">仅人工对话</button>
             <button type="button" class="chat-filter-btn" data-source-filter="auto">汇报与定时</button>
           </div>
+          <span id="chat-topics-divider" class="chat-toolbar-divider" hidden></span>
+          <div id="chat-topics-bar" class="chat-topics-bar" hidden></div>
           <div class="chat-toolbar-right">
             <span id="topic-open-label" class="topic-open-label" hidden></span>
             <button id="topic-toggle-resolved" class="chat-filter-btn" type="button" hidden>已结项</button>
           </div>
         </div>
-        <div id="chat-topics-bar" class="chat-topics-bar" hidden></div>
         <div id="chat-topic-focus" class="topic-focus-card" hidden></div>
+
+        <div id="chat-search-panel" class="chat-search-panel" hidden>
+          <div class="chat-search-bar">
+            <svg class="icon chat-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input id="chat-search-input" class="chat-search-input" type="search" placeholder="搜索全量历史对话（提问、回复、报错）…" autocomplete="off">
+            <div class="chat-search-scope" role="group" aria-label="搜索范围">
+              <button type="button" id="chat-search-scope-agent" class="chat-filter-btn is-active" data-scope="agent">当前角色</button>
+              <button type="button" id="chat-search-scope-all" class="chat-filter-btn" data-scope="all">全公司</button>
+            </div>
+            <label class="chat-search-check" title="同时检索工具调用参数与命令输出">
+              <input id="chat-search-events" type="checkbox">
+              <span>含工具输出</span>
+            </label>
+            <span id="chat-search-status" class="chat-search-status"></span>
+            <button id="chat-search-close" class="icon-btn" type="button" title="关闭搜索 (Esc)" aria-label="关闭搜索">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+          <div id="chat-search-body" class="chat-search-body" hidden>
+            <div id="chat-search-results" class="chat-search-results"></div>
+            <div id="chat-search-preview" class="chat-search-preview" hidden></div>
+          </div>
+        </div>
       </header>
 
       <div class="chat-feed-wrap">

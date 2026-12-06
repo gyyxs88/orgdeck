@@ -509,6 +509,13 @@ async function loadAgents() {
   }
 }
 
+function setChatConfigDrawerOpen(open) {
+  const drawer = $('chat-config-drawer');
+  const btn = $('toggle-chat-config');
+  if (drawer) drawer.hidden = !open;
+  if (btn) btn.classList.toggle('is-open', open);
+}
+
 /* ---------- Chat Modal ---------- */
 function openChatModal(agentId) {
   if (activeChatId !== agentId) {
@@ -527,6 +534,8 @@ function openChatModal(agentId) {
     chatTopics = [];
     activeTopicId = null;
     showResolvedTopics = false;
+    setChatConfigDrawerOpen(false);
+    closeChatSearch();
   }
   activeChatId = agentId;
   report();
@@ -562,14 +571,18 @@ function renderChatHeader(force = false) {
   if (!agent) return;
   $('agent-name').textContent = agent.name;
   $('agent-directory').textContent = agent.cwd;
+  const identity = $('agent-identity');
+  if (identity) identity.title = `${agent.name} · ${agent.cwd}`;
 
   const avatar = $('agent-avatar');
   avatar.dataset.role = agent.role;
   avatar.textContent = roleShort[agent.role] ?? '角';
 
   const roleBadge = $('agent-role-badge');
-  roleBadge.textContent = roleNames[agent.role] ?? agent.role;
+  const roleLabel = roleNames[agent.role] ?? agent.role;
+  roleBadge.textContent = roleLabel;
   roleBadge.dataset.role = agent.role;
+  roleBadge.hidden = agent.name.trim() === roleLabel;
 
   const engBadge = $('agent-engine-badge');
   engBadge.textContent = agent.engine;
@@ -660,6 +673,26 @@ function renderChatHeader(force = false) {
     : '点击查看或手动编写工作交接单';
 
   renderSettings($, agent.engine, agent, force, true);
+
+  const summaryText = $('config-summary-text');
+  const summaryDot = $('config-summary-dot');
+  if (summaryText) {
+    const modelSel = $('model');
+    const selectedLabel = modelSel?.selectedOptions?.[0]?.textContent?.trim();
+    const rawModel = (selectedLabel && selectedLabel !== '默认') ? selectedLabel : (agent.model || '默认模型');
+    const shortModel = rawModel.replace(/^[^/]+\//, '').replace(/\s*\([^)]*\)\s*$/, '');
+    const parts = [shortModel];
+    if (!healthEl.hidden) {
+      const pct = ctxWin > 0 && inTok > 0 ? Math.round((inTok / ctxWin) * 100) : null;
+      if (pct != null) parts.push(`${pct}%`);
+      if (turns > 0) parts.push(`${turns}轮`);
+    }
+    summaryText.textContent = parts.join(' · ');
+  }
+  if (summaryDot) {
+    summaryDot.hidden = healthEl.hidden;
+    if (!healthEl.hidden) summaryDot.dataset.level = healthEl.dataset.level || 'ok';
+  }
 }
 
 /* ---------- History & Live Stream ---------- */
@@ -747,7 +780,9 @@ function renderChatToolbar() {
     resolvedBtn.classList.toggle('is-active', showResolvedTopics);
   }
   const bar = $('chat-topics-bar');
+  const divider = $('chat-topics-divider');
   const visible = showResolvedTopics ? chatTopics : openTopics;
+  if (divider) divider.hidden = visible.length === 0;
   if (bar) {
     bar.hidden = visible.length === 0;
     if (!bar.hidden) {
@@ -1156,6 +1191,7 @@ function renderHistory() {
     const { blocks: timeline, totalToolCalls, latestStep } = buildTurnTimeline(records, { finalText: final, status });
 
     const article = el('article', 'turn');
+    article.dataset.runId = run.id;
     const userBlock = el('div', 'turn-user-block');
     const meta = el('div', 'turn-meta');
     const srcBadge = el('span', 'source-badge', runSources[run.source] ?? run.source);
@@ -4203,11 +4239,274 @@ $('search-input').onkeydown = event => {
   }
 };
 
+/* ---------- Inline Full-History Search (Ctrl+F) ---------- */
+let chatSearchOpen = false;
+let chatSearchScope = 'agent';
+let chatSearchItems = [];
+let chatSearchSelectedId = null;
+let chatSearchSeq = 0;
+let chatSearchPreviewSeq = 0;
+let chatSearchTimer = null;
+
+function buildHighlightedNodes(text, query) {
+  const frag = document.createDocumentFragment();
+  const str = String(text ?? '');
+  const needle = String(query ?? '').trim();
+  if (!needle) {
+    frag.append(document.createTextNode(str));
+    return frag;
+  }
+  const lower = str.toLowerCase();
+  const qLower = needle.toLowerCase();
+  let pos = 0;
+  while (pos < str.length) {
+    const idx = lower.indexOf(qLower, pos);
+    if (idx === -1) {
+      frag.append(document.createTextNode(str.slice(pos)));
+      break;
+    }
+    if (idx > pos) frag.append(document.createTextNode(str.slice(pos, idx)));
+    const mark = el('mark', '', str.slice(idx, idx + needle.length));
+    frag.append(mark);
+    pos = idx + needle.length;
+  }
+  return frag;
+}
+
+function setChatSearchScope(scope) {
+  chatSearchScope = scope === 'all' ? 'all' : 'agent';
+  $('chat-search-scope-agent')?.classList.toggle('is-active', chatSearchScope === 'agent');
+  $('chat-search-scope-all')?.classList.toggle('is-active', chatSearchScope === 'all');
+  if (chatSearchOpen) void runChatSearch();
+}
+
+function openChatSearch() {
+  const panel = $('chat-search-panel');
+  if (!panel) return;
+  chatSearchOpen = true;
+  panel.hidden = false;
+  $('toggle-chat-search')?.classList.add('is-active');
+  const input = $('chat-search-input');
+  if (input) {
+    input.focus();
+    input.select();
+  }
+  if ($('chat-search-input')?.value.trim()) void runChatSearch();
+}
+
+function closeChatSearch() {
+  chatSearchOpen = false;
+  clearTimeout(chatSearchTimer);
+  const panel = $('chat-search-panel');
+  if (panel) panel.hidden = true;
+  $('toggle-chat-search')?.classList.remove('is-active');
+  const body = $('chat-search-body');
+  if (body) {
+    body.hidden = true;
+    body.classList.remove('has-preview');
+  }
+  const preview = $('chat-search-preview');
+  if (preview) {
+    preview.hidden = true;
+    preview.replaceChildren();
+  }
+  chatSearchSelectedId = null;
+}
+
+function jumpToLoadedRun(runId) {
+  const target = $('history')?.querySelector(`article.turn[data-run-id="${CSS.escape(runId)}"]`);
+  if (!target) return false;
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  target.classList.remove('is-search-hit');
+  void target.offsetWidth;
+  target.classList.add('is-search-hit');
+  setTimeout(() => target.classList.remove('is-search-hit'), 2200);
+  return true;
+}
+
+async function openChatSearchPreview(item) {
+  chatSearchSelectedId = item.runId;
+  renderChatSearchResults();
+  if (item.agentId === activeChatId) jumpToLoadedRun(item.runId);
+  const body = $('chat-search-body');
+  const preview = $('chat-search-preview');
+  if (!body || !preview) return;
+  body.classList.add('has-preview');
+  preview.hidden = false;
+  preview.replaceChildren(el('div', 'chat-search-empty', '正在加载该轮完整内容…'));
+  const seq = ++chatSearchPreviewSeq;
+  try {
+    const detail = await api('/runs/' + item.runId);
+    if (seq !== chatSearchPreviewSeq || !chatSearchOpen) return;
+    const head = el('div', 'chat-search-preview-head');
+    const info = el('span', '', [
+      detail.agent_name || item.agentName,
+      runSources[detail.source] ?? detail.source,
+      runStates[detail.status] ?? detail.status,
+      formatChatTimestamp(detail.started_at || detail.created_at),
+    ].filter(Boolean).join(' · '));
+    const acts = el('div', 'chat-search-preview-actions');
+    if (detail.agent_id === activeChatId && runs.has(detail.id)) {
+      const locBtn = el('button', 'act-btn', '定位到对话');
+      locBtn.type = 'button';
+      locBtn.onclick = () => { jumpToLoadedRun(detail.id); closeChatSearch(); };
+      acts.append(locBtn);
+    } else if (detail.agent_id !== activeChatId) {
+      const switchBtn = el('button', 'act-btn', '切换到该角色');
+      switchBtn.type = 'button';
+      switchBtn.onclick = () => openChatModal(detail.agent_id);
+      acts.append(switchBtn);
+    }
+    const closePrev = el('button', 'act-btn', '收起详情');
+    closePrev.type = 'button';
+    closePrev.onclick = () => {
+      preview.hidden = true;
+      body.classList.remove('has-preview');
+      chatSearchSelectedId = null;
+      renderChatSearchResults();
+    };
+    acts.append(closePrev);
+    head.append(info, acts);
+
+    const nodes = [head];
+    if (detail.prompt) {
+      const sec = el('div', 'chat-search-preview-section');
+      const pre = el('pre', 'chat-search-preview-prompt');
+      pre.append(buildHighlightedNodes(detail.prompt, $('chat-search-input')?.value));
+      sec.append(el('div', 'chat-search-preview-label', '提问 / 指令'), pre);
+      nodes.push(sec);
+    }
+    if (detail.final_text) {
+      const sec = el('div', 'chat-search-preview-section');
+      sec.append(el('div', 'chat-search-preview-label', '回复全文'), renderMarkdown(detail.final_text));
+      nodes.push(sec);
+    }
+    if (detail.error_message) {
+      nodes.push(el('div', 'run-error', '执行失败：' + detail.error_message));
+    }
+    const toolEvents = (detail.events ?? []).filter(e => e.type === 'tool_call' || e.type === 'tool_result');
+    if (toolEvents.length) {
+      const det = el('details', 'trace-group');
+      det.append(el('summary', '', `工具调用与输出明细（${toolEvents.length} 条）`));
+      const list = el('div', 'trace-list');
+      const query = $('chat-search-input')?.value?.trim() || '';
+      for (const ev of toolEvents.slice(0, 60)) {
+        const pre = el('pre', 'chat-search-preview-prompt');
+        const txt = JSON.stringify(ev.payload);
+        pre.append(buildHighlightedNodes(txt.length > 600 ? txt.slice(0, 600) + '…' : txt, query));
+        list.append(pre);
+      }
+      det.append(list);
+      nodes.push(det);
+    }
+    preview.replaceChildren(...nodes);
+  } catch (error) {
+    if (seq !== chatSearchPreviewSeq) return;
+    preview.replaceChildren(el('div', 'chat-search-empty', '加载失败：' + error.message));
+  }
+}
+
+function renderChatSearchResults() {
+  const list = $('chat-search-results');
+  const body = $('chat-search-body');
+  if (!list || !body) return;
+  const query = $('chat-search-input')?.value?.trim() || '';
+  if (!query) {
+    body.hidden = true;
+    return;
+  }
+  body.hidden = false;
+  if (!chatSearchItems.length) {
+    list.replaceChildren(el('div', 'chat-search-empty', '没有找到匹配的历史记录（可尝试勾选「含工具输出」或切换到「全公司」）'));
+    return;
+  }
+  list.replaceChildren(...chatSearchItems.map(item => {
+    const row = el('button', 'chat-search-item' + (item.runId === chatSearchSelectedId ? ' is-selected' : ''));
+    row.type = 'button';
+    const meta = el('div', 'chat-search-item-meta');
+    if (chatSearchScope === 'all' && item.agentName) {
+      meta.append(el('span', 'chat-search-item-agent', item.agentName));
+    }
+    const src = el('span', 'source-badge', runSources[item.source] ?? item.source);
+    src.dataset.source = item.source;
+    meta.append(src, el('span', '', runStates[item.status] ?? item.status), el('span', '', formatChatTimestamp(item.startedAt || item.createdAt)));
+    const snippet = el('div', 'chat-search-item-snippet');
+    const snippetText = item.matchedSnippet || item.finalPreview || item.promptPreview || item.error || '(无文本内容)';
+    snippet.append(buildHighlightedNodes(snippetText, query));
+    row.append(meta, snippet);
+    row.onclick = () => void openChatSearchPreview(item);
+    return row;
+  }));
+}
+
+async function runChatSearch() {
+  const query = $('chat-search-input')?.value?.trim() || '';
+  const statusEl = $('chat-search-status');
+  const body = $('chat-search-body');
+  if (!query) {
+    chatSearchItems = [];
+    if (statusEl) statusEl.textContent = '';
+    if (body) {
+      body.hidden = true;
+      body.classList.remove('has-preview');
+    }
+    return;
+  }
+  const seq = ++chatSearchSeq;
+  if (statusEl) statusEl.textContent = '搜索中…';
+  const qs = new URLSearchParams({ q: query, limit: '30' });
+  if (chatSearchScope === 'agent' && activeChatId) qs.set('agentId', activeChatId);
+  if ($('chat-search-events')?.checked) qs.set('includeEvents', '1');
+  try {
+    const data = await api('/history/search?' + qs.toString());
+    if (seq !== chatSearchSeq || !chatSearchOpen) return;
+    chatSearchItems = Array.isArray(data.items) ? data.items : [];
+    if (statusEl) statusEl.textContent = data.total > chatSearchItems.length ? `命中 ${data.total} 条（显示前 ${chatSearchItems.length} 条）` : `命中 ${data.total} 条`;
+    renderChatSearchResults();
+  } catch (error) {
+    if (seq !== chatSearchSeq) return;
+    if (statusEl) statusEl.textContent = error.message;
+  }
+}
+
+$('toggle-chat-search')?.addEventListener('click', () => {
+  if (chatSearchOpen) closeChatSearch();
+  else openChatSearch();
+});
+$('chat-search-close')?.addEventListener('click', closeChatSearch);
+$('chat-search-scope-agent')?.addEventListener('click', () => setChatSearchScope('agent'));
+$('chat-search-scope-all')?.addEventListener('click', () => setChatSearchScope('all'));
+$('chat-search-events')?.addEventListener('change', () => { if (chatSearchOpen) void runChatSearch(); });
+$('chat-search-input')?.addEventListener('input', () => {
+  clearTimeout(chatSearchTimer);
+  chatSearchTimer = setTimeout(() => void runChatSearch(), 220);
+});
+$('chat-search-input')?.addEventListener('keydown', event => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    clearTimeout(chatSearchTimer);
+    void runChatSearch();
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeChatSearch();
+  }
+});
+$('chat-dialog')?.addEventListener('cancel', event => {
+  if (chatSearchOpen) {
+    event.preventDefault();
+    closeChatSearch();
+  }
+});
+
 document.addEventListener('keydown', event => {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     if ($('search-dialog').open) $('search-dialog').close();
     else openSearchDialog();
+  } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f' && $('chat-dialog')?.open) {
+    event.preventDefault();
+    openChatSearch();
   }
 });
 
@@ -4991,7 +5290,8 @@ function setMobileMode(mode) {
 $('mobile-search')?.addEventListener('input', renderMobileTeamList);
 $('mobile-new-agent')?.addEventListener('click', () => openAgentDialog());
 $('toggle-chat-config')?.addEventListener('click', () => {
-  $('chat-dialog').classList.toggle('is-mobile-config-open');
+  const drawer = $('chat-config-drawer');
+  setChatConfigDrawerOpen(Boolean(drawer?.hidden));
 });
 $('mnav-team')?.addEventListener('click', () => {
   $('activity-drawer').classList.remove('is-open');
