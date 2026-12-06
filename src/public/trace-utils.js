@@ -412,3 +412,18 @@ export function resolveRunStatus(run, records = []) {
   if (isTerminalRunStatus(eventStatus)) return eventStatus;
   return (activeStatusRank[eventStatus] ?? -1) >= (activeStatusRank[runStatus] ?? -1) ? eventStatus : runStatus;
 }
+
+export function formatTabStatus({ pending = 0, errors = 0, running = 0, unseenCompleted = 0 } = {}) {
+  const tags = [];
+  if (pending > 0) tags.push(`待审批 ${pending}`);
+  if (errors > 0) tags.push(`异常 ${errors}`);
+  if (running > 0) tags.push(`运行中 ${running}`);
+  if (!tags.length && unseenCompleted > 0) {
+    tags.push(unseenCompleted > 1 ? `已完成 ${unseenCompleted}` : '已完成');
+  }
+  const title = tags.length ? `[${tags.join(' · ')}] OrgDeck` : 'OrgDeck · 待命';
+  const badgeColor = pending > 0
+    ? '#f59e0b'
+    : (errors > 0 ? '#f43f5e' : (running > 0 ? '#10b981' : (unseenCompleted > 0 ? '#38bdf8' : null)));
+  return { title, badgeColor };
+}

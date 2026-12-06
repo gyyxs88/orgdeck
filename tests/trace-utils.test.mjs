@@ -4,6 +4,7 @@ import {
   buildTraceItems,
   buildTurnTimeline,
   extractRunDiagnostics,
+  formatTabStatus,
   formatToolInput,
   formatToolOutput,
   isCommandTool,
@@ -192,4 +193,16 @@ test('resolveRunStatus never regresses a completed or running run back to stale 
     ...staleQueued,
     { id: 3, seq: 3, type: 'status', payload: { status: 'completed' } },
   ]), 'completed');
+});
+
+test('formatTabStatus prioritizes pending approvals, errors, running, and unseen completions', () => {
+  assert.deepEqual(formatTabStatus({}), { title: 'OrgDeck · 待命', badgeColor: null });
+  assert.deepEqual(formatTabStatus({ unseenCompleted: 1 }), { title: '[已完成] OrgDeck', badgeColor: '#38bdf8' });
+  assert.deepEqual(formatTabStatus({ unseenCompleted: 3 }), { title: '[已完成 3] OrgDeck', badgeColor: '#38bdf8' });
+  assert.deepEqual(formatTabStatus({ running: 2, unseenCompleted: 1 }), { title: '[运行中 2] OrgDeck', badgeColor: '#10b981' });
+  assert.deepEqual(formatTabStatus({ errors: 1, running: 1 }), { title: '[异常 1 · 运行中 1] OrgDeck', badgeColor: '#f43f5e' });
+  assert.deepEqual(formatTabStatus({ pending: 2, errors: 1, running: 1 }), {
+    title: '[待审批 2 · 异常 1 · 运行中 1] OrgDeck',
+    badgeColor: '#f59e0b',
+  });
 });

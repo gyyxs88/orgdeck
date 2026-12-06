@@ -1,6 +1,6 @@
 import { FlowCanvas, formatElapsed, formatTokens } from './canvas.js';
 import { renderMarkdown } from './markdown.js';
-import { buildTurnTimeline, extractRunDiagnostics, formatShortDuration, formatToolInput, formatToolOutput, isCommandTool, isTerminalRunStatus, resolveRunStatus, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
+import { buildTurnTimeline, extractRunDiagnostics, formatShortDuration, formatTabStatus, formatToolInput, formatToolOutput, isCommandTool, isTerminalRunStatus, resolveRunStatus, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
 
 const $ = id => document.getElementById(id);
 const fields = ['model', 'effort', 'service_tier', 'permission_mode'];
@@ -394,6 +394,52 @@ async function loadEngineOptions(refresh = false) {
   }
 }
 
+let unseenCompleted = 0;
+let lastTabCounts = { pending: 0, errors: 0, running: 0 };
+let baseFaviconSvg = null;
+let lastTabBadgeColor = undefined;
+
+function applyTabFavicon(badgeColor) {
+  if (badgeColor === lastTabBadgeColor) return;
+  lastTabBadgeColor = badgeColor;
+  const link = document.querySelector('link[rel="icon"]');
+  if (!link) return;
+  if (!badgeColor) {
+    link.href = '/favicon.svg';
+    return;
+  }
+  const renderWithBadge = svg => {
+    if (lastTabBadgeColor !== badgeColor) return;
+    const dot = `<circle cx="51" cy="13" r="10.5" fill="${badgeColor}" stroke="#0b1020" stroke-width="3.2"/>`;
+    link.href = 'data:image/svg+xml,' + encodeURIComponent(svg.replace('</svg>', dot + '</svg>'));
+  };
+  if (baseFaviconSvg) {
+    renderWithBadge(baseFaviconSvg);
+  } else {
+    fetch('/favicon.svg').then(r => (r.ok ? r.text() : null)).then(svg => {
+      if (!svg) return;
+      baseFaviconSvg = svg;
+      renderWithBadge(svg);
+    }).catch(() => {});
+  }
+}
+
+function updateTabStatus(counts = lastTabCounts) {
+  lastTabCounts = counts;
+  const { title, badgeColor } = formatTabStatus({ ...counts, unseenCompleted });
+  if (document.title !== title) document.title = title;
+  applyTabFavicon(badgeColor);
+}
+
+function clearUnseenCompletedIfVisible() {
+  if (!document.hidden && document.hasFocus() && unseenCompleted > 0) {
+    unseenCompleted = 0;
+    updateTabStatus();
+  }
+}
+document.addEventListener('visibilitychange', clearUnseenCompletedIfVisible);
+window.addEventListener('focus', clearUnseenCompletedIfVisible);
+
 /* ---------- Agents & HUD Rendering ---------- */
 function renderOverview() {
   const total = agents.length;
@@ -404,6 +450,7 @@ function renderOverview() {
     (sum, a) => sum + (a.pending_approvals ?? 0) + (a.pending_interactions ?? 0) + (a.pending_decisions ?? 0),
     0
   );
+  updateTabStatus({ pending, errors, running });
   const activeSchedules = allAgents.reduce((sum, a) => sum + (a.active_schedules ?? 0), 0);
   const totalTok = allAgents.reduce((sum, a) => sum + (a.total_tokens ?? 0), 0);
   const inputTok = allAgents.reduce((sum, a) => sum + (a.input_tokens ?? 0), 0);
@@ -1722,6 +1769,10 @@ stream.onmessage = ({ data }) => {
       if (liveRunProgress.get(event.agent_id)?.runId === event.run_id) liveRunProgress.delete(event.agent_id);
       canvas.setLiveNote(event.agent_id, '');
       if (payload.status === 'completed' || payload.status === 'failed') {
+        if (payload.status === 'completed' && (document.hidden || !document.hasFocus())) {
+          unseenCompleted++;
+          updateTabStatus();
+        }
         const agent = allAgents.find(a => a.id === event.agent_id);
         sendDesktopNotification(
           'Agent Hub · ' + (agent?.name ?? '角色') + (payload.status === 'completed' ? ' 已完成' : ' 运行异常'),
