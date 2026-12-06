@@ -371,7 +371,6 @@ button.hud-stat.is-error:hover { background: rgba(251, 113, 133, 0.22); border-c
   top: 0;
   left: 0;
   transform-origin: 0 0;
-  will-change: transform;
 }
 .canvas-world.smooth-transform {
   transition: transform 280ms cubic-bezier(0.2, 0.8, 0.2, 1);

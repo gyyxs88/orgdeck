@@ -940,10 +940,13 @@ export class FlowCanvas {
   }
 
   #applyTransform() {
-    this.world.style.transform = `translate3d(${this.tx}px, ${this.ty}px, 0) scale(${this.scale})`;
+    const tx = Math.round(this.tx);
+    const ty = Math.round(this.ty);
+    const scale = Math.round(this.scale * 1000) / 1000;
+    this.world.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`;
     const grid = Math.max(14, 28 * this.scale);
     this.viewport.style.backgroundSize = `100% 100%, 100% 100%, 100% 100%, ${grid}px ${grid}px`;
-    this.viewport.style.backgroundPosition = `0 0, 0 0, 0 0, ${this.tx}px ${this.ty}px`;
+    this.viewport.style.backgroundPosition = `0 0, 0 0, 0 0, ${tx}px ${ty}px`;
     if (this.zoomReadout) this.zoomReadout.textContent = Math.round(this.scale * 100) + '%';
   }
 }
