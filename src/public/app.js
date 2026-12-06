@@ -4974,10 +4974,12 @@ function renderEngineVersions() {
     if (item.canUpgrade) {
       const btnText = item.upgrading
         ? '正在升级…'
-        : item.hasUpdate
-          ? '⬆ 立即升级到 v' + item.latestVersion
-          : item.canCheckLatest ? '重新安装最新' : '↻ 检查并升级';
-      const upBtn = el('button', 'btn ' + (item.hasUpdate ? 'btn-primary' : 'btn-subtle'), btnText);
+        : !item.installed
+          ? (item.latestVersion ? '⬇ 立即安装 v' + item.latestVersion : '⬇ 立即安装')
+          : item.hasUpdate
+            ? '⬆ 立即升级到 v' + item.latestVersion
+            : item.canCheckLatest ? '重新安装最新' : '↻ 检查并升级';
+      const upBtn = el('button', 'btn ' + ((!item.installed || item.hasUpdate) ? 'btn-primary' : 'btn-subtle'), btnText);
       upBtn.type = 'button';
       upBtn.style.height = '28px';
       upBtn.style.fontSize = '12px';
@@ -5004,7 +5006,7 @@ function renderEngineVersions() {
       const summaryRow = el('summary');
       const resultText = log.ok
         ? (log.upgraded
-          ? `升级成功：v${log.beforeVersion ?? '?'} → v${log.afterVersion ?? '?'}`
+          ? (log.beforeVersion ? `升级成功：v${log.beforeVersion} → v${log.afterVersion ?? '?'}` : `安装成功：v${log.afterVersion ?? '?'}`)
           : `执行完成：当前版本 v${log.afterVersion ?? log.beforeVersion ?? '?'}（已是最新）`)
         : `升级失败：${log.error || '退出码 ' + log.status}`;
       const cmdStr = log.command ? [log.command.command, ...(log.command.args ?? [])].join(' ') : '';

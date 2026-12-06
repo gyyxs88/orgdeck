@@ -70,7 +70,9 @@ function engineMetadata(engine) {
 
 export function buildUpgradeCommand(engine, installMethod) {
   const { command, npmPackage, nativeUpgradeArgs } = engineMetadata(engine);
-  if (installMethod === 'npm' && npmPackage) return { command: 'npm', args: ['install', '-g', npmPackage + '@latest'] };
+  if (installMethod === 'npm' && npmPackage) {
+    return { command: 'npm', args: ['install', '-g', npmPackage + '@latest', '--no-audit', '--no-fund'] };
+  }
   return { command, args: [...nativeUpgradeArgs] };
 }
 
@@ -118,7 +120,8 @@ async function findBinary(command) {
 }
 
 export function createCliManager({
-  runCommand = runProcess, resolveBinary = findBinary, cacheTtlMs = 5 * 60 * 1000, onBeforeUpgrade, onAfterUpgrade,
+  runCommand = runProcess, resolveBinary = findBinary, cacheTtlMs = 5 * 60 * 1000,
+  upgradeTimeoutMs = 10 * 60 * 1000, onBeforeUpgrade, onAfterUpgrade,
 } = {}) {
   const cache = new Map(cliEngines.map(engine => [engine, {}]));
   const upgrading = new Set();
@@ -157,7 +160,7 @@ export function createCliManager({
       engine, label, command, npmPackage, binaryPath, installed, currentVersion, latestVersion,
       installMethod: installed ? detectInstallMethod(binaryPath, npmPackage) : null,
       hasUpdate: Boolean(currentVersion && latestVersion && compareSemver(currentVersion, latestVersion) === -1),
-      canCheckLatest: Boolean(npmPackage), canUpgrade: installed, checkError: errors.join('\n') || null,
+      canCheckLatest: Boolean(npmPackage), canUpgrade: installed || Boolean(npmPackage), checkError: errors.join('\n') || null,
     };
   }
 
@@ -192,16 +195,17 @@ export function createCliManager({
     try {
       await onBeforeUpgrade?.(engine);
       const before = await check(engine, true);
-      if (!before.installed) throw new HubError(404, 'NOT_FOUND', '本机未安装该引擎');
-      const command = buildUpgradeCommand(engine, before.installMethod);
-      const { status, output, error } = await run(command.command, command.args, 180000);
+      const { npmPackage } = engineMetadata(engine);
+      if (!before.installed && !npmPackage) throw new HubError(404, 'NOT_FOUND', '本机未安装该引擎');
+      const command = buildUpgradeCommand(engine, before.installed ? before.installMethod : 'npm');
+      const { status, output, error } = await run(command.command, command.args, upgradeTimeoutMs);
       const { currentVersion: afterVersion } = await check(engine, true);
       const beforeVersion = before.currentVersion;
       const ok = status === 0 && !error;
       if (ok) await onAfterUpgrade?.(engine);
       return {
         engine, ok, beforeVersion, afterVersion, command, output, status,
-        upgraded: Boolean(beforeVersion && afterVersion && beforeVersion !== afterVersion),
+        upgraded: Boolean(afterVersion && beforeVersion !== afterVersion),
         ...(!ok && { error: error || '升级命令退出码：' + status }),
       };
     } finally {

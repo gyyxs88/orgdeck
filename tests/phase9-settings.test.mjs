@@ -107,7 +107,7 @@ test('CLI upgrade commands distinguish npm shims and native binaries', () => {
   assert.equal(detectInstallMethod('/opt/lib/node_modules/opencode-ai/bin/opencode', 'opencode-ai'), 'npm');
   assert.equal(detectInstallMethod('/opt/npm/bin/agy', null), 'native');
   assert.equal(detectInstallMethod('/opt/claude/bin/claude', '@anthropic-ai/claude-code'), 'native');
-  assert.deepEqual(buildUpgradeCommand('codex', 'npm'), { command: 'npm', args: ['install', '-g', '@openai/codex@latest'] });
+  assert.deepEqual(buildUpgradeCommand('codex', 'npm'), { command: 'npm', args: ['install', '-g', '@openai/codex@latest', '--no-audit', '--no-fund'] });
   assert.deepEqual(buildUpgradeCommand('agy', 'npm'), { command: 'agy', args: ['update'] });
   assert.deepEqual(buildUpgradeCommand('opencode', 'native'), { command: 'opencode', args: ['upgrade'] });
   assert.throws(() => buildUpgradeCommand('opencode-ssh', 'native'), { status: 400, code: 'INVALID_INPUT' });
@@ -206,7 +206,7 @@ test('engine versions use a cache, support forced refresh, and isolate npm looku
   assert.equal(claude.hasUpdate, false);
   assert.equal(opencode.installed, false);
   assert.equal(opencode.currentVersion, null);
-  assert.equal(opencode.canUpgrade, false);
+  assert.equal(opencode.canUpgrade, true);
   assert.equal(opencode.canCheckLatest, true);
   assert.match(opencode.checkError, /registry offline/);
   assert.equal(calls.length, 6);
@@ -232,9 +232,9 @@ test('engine upgrade evicts idle sessions, uses npm or native update, and refres
     onBeforeUpgrade: engine => { flow.push('before ' + engine); },
     onAfterUpgrade: engine => { flow.push('after ' + engine); },
     onUpgrade(command, args, timeoutMs) {
-      assert.equal(timeoutMs, 180000);
+      assert.equal(timeoutMs, 600000);
       if (command === 'npm') {
-        assert.deepEqual(args, ['install', '-g', '@openai/codex@latest']);
+        assert.deepEqual(args, ['install', '-g', '@openai/codex@latest', '--no-audit', '--no-fund']);
         assert.deepEqual(codex.evicted, [worker.id]);
         assert.ok(agy.sessions.has(gm.id));
         versions.codex = '0.173.0';
@@ -269,7 +269,7 @@ test('engine upgrade evicts idle sessions, uses npm or native update, and refres
     status: 200,
     body: {
       engine: 'codex', ok: true, beforeVersion: '0.172.0', afterVersion: '0.173.0', upgraded: true,
-      command: { command: 'npm', args: ['install', '-g', '@openai/codex@latest'] },
+      command: { command: 'npm', args: ['install', '-g', '@openai/codex@latest', '--no-audit', '--no-fund'] },
       output: 'upgrade log\nupgrade diagnostic', status: 0,
     },
   });
@@ -301,7 +301,9 @@ test('engine upgrades reject active or duplicate work and return failed command 
   const unknown = await hub.request('/engines/opencode-ssh/upgrade', 'POST');
   assert.equal(unknown.status, 400);
   assert.equal(unknown.body.error, 'INVALID_INPUT');
-  assert.equal((await hub.request('/engines/opencode/upgrade', 'POST')).status, 404);
+  // Uninstalled native-only engine still returns 404, while uninstalled npm engine can be installed/recovered
+  const missingNative = createCliManager({ resolveBinary: async () => null, runCommand: async () => ({ status: 0, output: '' }) });
+  await assert.rejects(missingNative.upgrade('agy'), { status: 404, code: 'NOT_FOUND' });
 
   const request = hub.request('/engines/agy/upgrade', 'POST');
   const log = 'x'.repeat(4500) + '\npermission denied';
