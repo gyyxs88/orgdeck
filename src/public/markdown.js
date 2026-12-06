@@ -6,6 +6,67 @@ function el(tag, className, text) {
 }
 
 const escapable = new Set(['\\', '`', '*', '_', '{', '}', '[', ']', '(', ')', '#', '+', '-', '.', '!', '|', '~']);
+const imageExts = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const deliverableExts = new Set([
+  '.docx', '.doc', '.pdf', '.xlsx', '.xls', '.pptx', '.ppt', '.csv', '.tsv',
+  '.zip', '.7z', '.gz', '.tar', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg',
+  '.md', '.txt', '.html', '.json', '.xml', '.mp3', '.wav', '.mp4',
+]);
+
+export function normalizeLocalFileHref(rawHref) {
+  if (typeof rawHref !== 'string') return null;
+  let trimmed = rawHref.trim();
+  if (!trimmed) return null;
+  let pathStr = null;
+  if (/^file:\/\/\//i.test(trimmed)) {
+    const noHash = trimmed.replace(/#.*$/, '');
+    let stripped = noHash.replace(/^file:\/\/\//i, '');
+    try { stripped = decodeURIComponent(stripped); } catch { /* keep raw */ }
+    pathStr = /^[a-zA-Z]:/.test(stripped) ? stripped : '/' + stripped;
+  } else if (/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    pathStr = trimmed.replace(/#.*$/, '');
+  }
+  if (!pathStr || /[\0\r\n]/.test(pathStr)) return null;
+  const parts = pathStr.split(/[/\\]/).filter(Boolean);
+  const name = parts.at(-1);
+  if (!name || !name.includes('.')) return null;
+  const dotIdx = name.lastIndexOf('.');
+  const ext = dotIdx > 0 ? name.slice(dotIdx).toLowerCase() : '';
+  const folder = parts.length > 1 ? parts.slice(-3, -1).join('/') : '';
+  return {
+    path: pathStr,
+    name,
+    ext,
+    folder,
+    isImage: imageExts.has(ext),
+    downloadUrl: '/api/fs/file?path=' + encodeURIComponent(pathStr) + '&download=1',
+    previewUrl: '/api/fs/file?path=' + encodeURIComponent(pathStr),
+  };
+}
+
+export function extractLocalFileLinks(text) {
+  if (typeof text !== 'string' || !text) return [];
+  const found = [];
+  const seen = new Set();
+  const add = raw => {
+    const info = normalizeLocalFileHref(raw);
+    if (!info) return;
+    const key = /^[a-zA-Z]:/.test(info.path) ? info.path.replaceAll('\\', '/').toLowerCase() : info.path;
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push(info);
+  };
+  // 1. Markdown [label](file:///...) links (allow spaces inside file URLs)
+  for (const m of text.matchAll(/\[[^\]]*\]\((file:\/\/\/[^)\r\n]+)\)/gi)) add(m[1]);
+  // 2. Bare file:/// URLs
+  for (const m of text.matchAll(/(?:^|[\s(])(file:\/\/\/[^\s<>)\r\n]+)/gi)) add(m[1]);
+  // 3. Inline code Windows absolute deliverable paths like `D:\company\...\report.docx`
+  for (const m of text.matchAll(/`([a-zA-Z]:[\\/][^`\r\n]+)`/g)) {
+    const info = normalizeLocalFileHref(m[1]);
+    if (info && deliverableExts.has(info.ext)) add(m[1]);
+  }
+  return found;
+}
 
 function findClosingDelimiter(text, from, delim) {
   for (let i = from; i <= text.length - delim.length; i++) {
@@ -40,17 +101,22 @@ function parseLink(text, start) {
   const label = text.slice(start + 1, i - 1);
   let j = i + 1;
   let parenDepth = 1;
+  const isFileScheme = /^file:\/\/\//i.test(text.slice(j, j + 10));
   while (j < text.length && parenDepth > 0) {
     if (text[j] === '\\' && j + 1 < text.length) { j += 2; continue; }
-    if (/\s/.test(text[j])) return null;
+    if (isFileScheme ? /[\r\n]/.test(text[j]) : /\s/.test(text[j])) return null;
     if (text[j] === '(') parenDepth++;
     else if (text[j] === ')') parenDepth--;
     j++;
   }
   if (parenDepth !== 0) return null;
   const href = text.slice(i + 1, j - 1);
-  if (!/^https?:\/\/\S+$/i.test(href)) return null;
-  return { label, href, end: j };
+  if (/^https?:\/\/\S+$/i.test(href)) return { label, href, end: j };
+  if (isFileScheme) {
+    const file = normalizeLocalFileHref(href);
+    if (file) return { label, href: file.downloadUrl, file, end: j };
+  }
+  return null;
 }
 
 function appendInline(parent, text) {
@@ -101,10 +167,15 @@ function appendInline(parent, text) {
       const link = parseLink(text, i);
       if (link) {
         flush();
-        const a = el('a');
+        const a = el('a', link.file ? 'md-file-link' : '');
         a.href = link.href;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
+        if (link.file) {
+          a.download = link.file.name;
+          a.title = '点击下载：' + link.file.path;
+        } else {
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+        }
         appendInline(a, link.label);
         parent.append(a);
         i = link.end;

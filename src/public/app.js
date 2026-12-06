@@ -1,5 +1,5 @@
 import { FlowCanvas, formatElapsed, formatTokens } from './canvas.js';
-import { renderMarkdown } from './markdown.js';
+import { extractLocalFileLinks, renderMarkdown } from './markdown.js';
 import { buildTurnTimeline, extractRunDiagnostics, formatShortDuration, formatTabStatus, formatToolInput, formatToolOutput, isCommandTool, isTerminalRunStatus, resolveRunStatus, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
 
 const $ = id => document.getElementById(id);
@@ -1096,6 +1096,52 @@ function updateScrollBottomBtn() {
   btn.hidden = history.scrollHeight - history.scrollTop - history.clientHeight < 120;
 }
 
+function replyFileExtBadge(ext) {
+  const clean = (ext || '').replace(/^\./, '').toUpperCase();
+  if (!clean) return { label: 'FILE', tone: 'default' };
+  if (['DOCX', 'DOC'].includes(clean)) return { label: clean, tone: 'doc' };
+  if (clean === 'PDF') return { label: 'PDF', tone: 'pdf' };
+  if (['XLSX', 'XLS', 'CSV', 'TSV'].includes(clean)) return { label: clean, tone: 'sheet' };
+  if (['PNG', 'JPG', 'JPEG', 'WEBP', 'GIF', 'SVG'].includes(clean)) return { label: clean, tone: 'img' };
+  if (['ZIP', '7Z', 'GZ', 'TAR'].includes(clean)) return { label: clean, tone: 'archive' };
+  return { label: clean.slice(0, 6), tone: 'default' };
+}
+
+function buildLocalFileAttachments(text) {
+  const files = extractLocalFileLinks(text);
+  if (!files.length) return null;
+  const wrap = el('div', 'reply-attachments');
+  for (const file of files) {
+    const card = el('div', 'reply-file-card');
+    const badgeInfo = replyFileExtBadge(file.ext);
+    const badge = el('span', 'reply-file-badge', badgeInfo.label);
+    badge.dataset.tone = badgeInfo.tone;
+
+    const meta = el('div', 'reply-file-meta');
+    const nameEl = el('div', 'reply-file-name', file.name);
+    nameEl.title = file.path;
+    meta.append(nameEl);
+    if (file.folder) meta.append(el('div', 'reply-file-folder', file.folder));
+
+    const actions = el('div', 'reply-file-actions');
+    if (file.isImage) {
+      const prevBtn = el('button', 'reply-file-btn', '预览');
+      prevBtn.type = 'button';
+      prevBtn.onclick = () => openLightbox(file.previewUrl);
+      actions.append(prevBtn);
+    }
+    const dlLink = el('a', 'reply-file-btn is-primary', '下载');
+    dlLink.href = file.downloadUrl;
+    dlLink.download = file.name;
+    dlLink.title = '下载文件：' + file.path;
+    actions.append(dlLink);
+
+    card.append(badge, meta, actions);
+    wrap.append(card);
+  }
+  return wrap;
+}
+
 function buildPromptBubble(run) {
   const text = run.prompt ?? '';
   const isLong = text.split('\n').length > 6 || text.length > 260;
@@ -1372,6 +1418,10 @@ function renderHistory() {
         traceListsToRestore.push({ list: traceList, prevGroup, isTraceActive });
       }
     }
+
+    const replyAllText = timeline.filter(b => b.kind === 'text').map(b => b.text).join('\n');
+    const localAttachments = buildLocalFileAttachments(replyAllText || final || '');
+    if (localAttachments) assistantBlock.append(localAttachments);
 
     const runInteractions = interactionItems.filter(item => item.run_id === run.id);
     for (const item of runInteractions) assistantBlock.append(buildInteractionCard(item));
@@ -4430,6 +4480,8 @@ async function openChatSearchPreview(item) {
     if (detail.final_text) {
       const sec = el('div', 'chat-search-preview-section');
       sec.append(el('div', 'chat-search-preview-label', '回复全文'), renderMarkdown(detail.final_text));
+      const previewFiles = buildLocalFileAttachments(detail.final_text);
+      if (previewFiles) sec.append(previewFiles);
       nodes.push(sec);
     }
     if (detail.error_message) {

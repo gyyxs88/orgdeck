@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { createReadStream, statSync, readFileSync } from 'node:fs';
+import { createReadStream, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { isAbsolute, resolve } from 'node:path';
+import { basename, extname, isAbsolute, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAdapterFactory, engines } from './adapters/index.mjs';
@@ -1133,6 +1133,70 @@ export function createHubServer({
     return updateAgent(target, args, fields);
   }
 
+  const workspaceImageMimes = new Map([
+    ['.png', 'image/png'],
+    ['.jpg', 'image/jpeg'],
+    ['.jpeg', 'image/jpeg'],
+    ['.webp', 'image/webp'],
+    ['.gif', 'image/gif'],
+  ]);
+  const maxWorkspaceFileBytes = 200 * 1024 * 1024;
+  const resolvedDataDir = (() => {
+    try { return realpathSync(resolve(dataDir)); } catch { return resolve(dataDir); }
+  })();
+
+  function isPathInside(targetPath, rootDir) {
+    const normTarget = process.platform === 'win32' ? targetPath.toLowerCase() : targetPath;
+    const normRoot = process.platform === 'win32' ? rootDir.toLowerCase() : rootDir;
+    if (normTarget === normRoot) return true;
+    const prefix = normRoot.endsWith(sep) ? normRoot : normRoot + sep;
+    return normTarget.startsWith(prefix);
+  }
+
+  function resolveWorkspaceFile(rawInput) {
+    if (typeof rawInput !== 'string' || !rawInput.trim() || rawInput.includes('\0')) invalid('path');
+    let candidate = rawInput.trim().replace(/#.*$/, '');
+    if (/^file:\/\//i.test(candidate)) {
+      try {
+        candidate = fileURLToPath(candidate);
+      } catch {
+        let stripped = candidate.replace(/^file:\/{2,3}/i, '');
+        try { stripped = decodeURIComponent(stripped); } catch { /* keep raw */ }
+        candidate = /^[a-zA-Z]:/.test(stripped) ? stripped : '/' + stripped;
+      }
+    }
+    if (!isAbsolute(candidate)) invalid('path');
+    let realPath;
+    let stat;
+    try {
+      realPath = realpathSync(resolve(candidate));
+      stat = statSync(realPath);
+    } catch {
+      throw new HubError(404, 'NOT_FOUND', '文件不存在或无法读取');
+    }
+    if (!stat.isFile()) throw new HubError(400, 'INVALID_INPUT', '指定路径不是普通文件');
+    if (stat.size > maxWorkspaceFileBytes) throw new HubError(413, 'TOO_LARGE', '文件超过 200 MiB 下载上限');
+    if (isPathInside(realPath, resolvedDataDir)) {
+      throw new HubError(403, 'FORBIDDEN', '不允许下载平台内部数据目录中的文件');
+    }
+    const roots = [];
+    for (const dir of [settings.default_cwd, ...db.listAgents(true).filter(a => a.engine !== 'opencode-ssh').map(a => a.cwd)]) {
+      if (!dir) continue;
+      try { roots.push(realpathSync(resolve(dir))); } catch { /* skip unavailable cwd */ }
+    }
+    if (!roots.some(dir => isPathInside(realPath, dir))) {
+      throw new HubError(403, 'FORBIDDEN', '仅允许下载已配置角色工作目录内的文件');
+    }
+    const ext = extname(realPath).toLowerCase();
+    return {
+      realPath,
+      name: basename(realPath),
+      size: stat.size,
+      ext,
+      imageMime: workspaceImageMimes.get(ext) ?? null,
+    };
+  }
+
   async function route(req, res) {
     const host = req.headers.host ?? '';
     const bound = server.address()?.address;
@@ -1243,6 +1307,30 @@ export function createHubServer({
         return reply(res, 200, await loadEngineOptions(url.searchParams.get('refresh') === '1'));
       }
       if (pathname === '/api/fs/list') return reply(res, 200, await listDirectories(url.searchParams.get('path')));
+      if (pathname === '/api/fs/file') {
+        const file = resolveWorkspaceFile(url.searchParams.get('path'));
+        const forceDownload = url.searchParams.get('download') === '1';
+        if (url.searchParams.get('meta') === '1') {
+          return reply(res, 200, {
+            exists: true,
+            name: file.name,
+            size: file.size,
+            ext: file.ext,
+            isImage: Boolean(file.imageMime),
+            downloadUrl: '/api/fs/file?path=' + encodeURIComponent(file.realPath) + '&download=1',
+          });
+        }
+        const headers = {
+          'Content-Type': (!forceDownload && file.imageMime) ? file.imageMime : 'application/octet-stream',
+          'Content-Length': file.size,
+          'X-Content-Type-Options': 'nosniff',
+        };
+        if (forceDownload || !file.imageMime) {
+          headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`;
+        }
+        res.writeHead(200, headers);
+        return pipeline(createReadStream(file.realPath), res);
+      }
       if (pathname === '/api/fs/ssh-hosts') return reply(res, 200, { hosts: await listSshHosts(sshHome) });
       if (pathname === '/api/approvals') return reply(res, 200, db.listApprovals());
       if (pathname === '/api/decisions') {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { renderMarkdown } from '../src/public/markdown.js';
+import { extractLocalFileLinks, renderMarkdown } from '../src/public/markdown.js';
 
 function fakeDom() {
   const mkNode = (tag, text = '') => {
@@ -135,4 +135,33 @@ test('renderMarkdown handles inline escapes, nested ticks, parens URLs, multi-fe
   assert.equal(rows[1].children.length, 2);
   assert.equal(doc.children[1].tag, 'h1');
   assert.equal(textOf(doc.children[1]), '下一步 | 检查');
+});
+
+test('renderMarkdown converts file:/// links to download URLs and extractLocalFileLinks deduplicates deliverables', t => {
+  const prevDocument = globalThis.document;
+  globalThis.document = fakeDom();
+  t.after(() => { globalThis.document = prevDocument; });
+
+  const sample = [
+    '👉 [成稿测试.docx](file:///D:/company/word-review/成稿测试.docx)',
+    '补充参考：[代码](file:///D:/company/app.mjs#L10-L20) 与 `D:\\company\\word-review\\成稿测试.docx` 以及 `D:\\company\\out\\汇总.pdf`',
+    '[拦截](javascript:alert(1))',
+  ].join('\n');
+  const rendered = renderMarkdown(sample);
+  const links = [];
+  const walk = node => {
+    if (node.tag === 'a') links.push(node);
+    for (const c of node.children ?? []) walk(c);
+  };
+  walk(rendered);
+  assert.equal(links.length, 2);
+  assert.equal(links[0].className, 'md-file-link');
+  assert.equal(links[0].download, '成稿测试.docx');
+  assert.equal(links[0].href, '/api/fs/file?path=' + encodeURIComponent('D:/company/word-review/成稿测试.docx') + '&download=1');
+  assert.equal(links[1].href, '/api/fs/file?path=' + encodeURIComponent('D:/company/app.mjs') + '&download=1');
+
+  const files = extractLocalFileLinks(sample);
+  assert.deepEqual(files.map(f => f.name), ['成稿测试.docx', 'app.mjs', '汇总.pdf']);
+  assert.equal(files[0].ext, '.docx');
+  assert.equal(files[2].ext, '.pdf');
 });

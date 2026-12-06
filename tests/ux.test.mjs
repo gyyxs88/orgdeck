@@ -240,3 +240,42 @@ test('general file uploads save metadata, serve safely as downloads, and inject 
   assert.ok(turn.prompt.includes(uploadedCsv.path));
   hub.finish(agent.id);
 });
+
+test('GET /api/fs/file serves workspace files safely by path or file:/// URI and blocks outside or internal dataDir files', async t => {
+  const hub = await testHub(t);
+  const workDir = mkdtempSync(join(tmpdir(), 'orgdeck-ws-dl-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'orgdeck-outside-dl-'));
+  t.after(() => {
+    rmSync(workDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+  const docPath = join(workDir, '全新成稿_测试.docx');
+  const docBytes = Buffer.from('PK\x03\x04fake-docx-content-测试');
+  writeFileSync(docPath, docBytes);
+  const outsidePath = join(outsideDir, 'secret.txt');
+  writeFileSync(outsidePath, 'top-secret');
+
+  hub.db.createAgent({ name: '写作工位', role: 'worker', engine: 'codex', cwd: workDir });
+
+  // Download via file:/// URI with Chinese filename
+  const fileUri = 'file:///' + docPath.replaceAll('\\', '/');
+  const res = await fetch(hub.url + '/api/fs/file?path=' + encodeURIComponent(fileUri) + '&download=1');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/octet-stream');
+  assert.match(res.headers.get('content-disposition'), /^attachment; filename\*=UTF-8''/);
+  assert.ok(decodeURIComponent(res.headers.get('content-disposition')).includes('全新成稿_测试.docx'));
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()), docBytes);
+
+  // Meta endpoint returns size and name
+  const meta = await (await fetch(hub.url + '/api/fs/file?path=' + encodeURIComponent(docPath) + '&meta=1')).json();
+  assert.deepEqual([meta.exists, meta.name, meta.size, meta.ext], [true, '全新成稿_测试.docx', docBytes.length, '.docx']);
+
+  // Outside workspace is blocked with 403
+  assert.equal((await fetch(hub.url + '/api/fs/file?path=' + encodeURIComponent(outsidePath))).status, 403);
+  // OrgDeck internal dataDir SQLite file is blocked with 403
+  const { runtime } = await (await fetch(hub.url + '/api/settings')).json();
+  assert.equal((await fetch(hub.url + '/api/fs/file?path=' + encodeURIComponent(join(runtime.dataDir, 'hub.sqlite')))).status, 403);
+  // Relative path returns 400 and missing file returns 404
+  assert.equal((await fetch(hub.url + '/api/fs/file?path=relative/file.txt')).status, 400);
+  assert.equal((await fetch(hub.url + '/api/fs/file?path=' + encodeURIComponent(join(workDir, 'nope.docx')))).status, 404);
+});
