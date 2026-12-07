@@ -12,11 +12,17 @@ const GROUP_GAP = 56;
 const roleNames = { gm: '总经理', manager: '项目主管', worker: '员工' };
 const stateNames = { idle: '空闲待命', running: '运行中', stopping: '正在停止', error: '运行异常' };
 
+function trimFractionZeros(text) {
+  return text.replace(/\.0+$|(\.\d*[1-9])0+$/, '$1');
+}
+
 export function formatTokens(n) {
   if (!n || n <= 0) return '';
   if (n < 1000) return String(n);
-  if (n < 1_000_000) return (n / 1000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, '') + 'k';
-  return (n / 1_000_000).toFixed(2).replace(/0$/, '').replace(/\.0$/, '') + 'M';
+  if (n < 999_500) return trimFractionZeros((n / 1000).toFixed(n >= 100_000 ? 0 : 1)) + 'k';
+  if (n < 999_995_000) return trimFractionZeros((n / 1_000_000).toFixed(2)) + 'M';
+  if (n < 999_995_000_000) return trimFractionZeros((n / 1_000_000_000).toFixed(2)) + 'B';
+  return trimFractionZeros((n / 1_000_000_000_000).toFixed(2)) + 'T';
 }
 
 export function formatElapsed(startedAt) {

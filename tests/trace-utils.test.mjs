@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { formatTokens } from '../src/public/canvas.js';
 import {
   buildTraceItems,
   buildTurnTimeline,
@@ -205,4 +206,22 @@ test('formatTabStatus prioritizes pending approvals, errors, running, and unseen
     title: '[待审批 2 · 异常 1 · 运行中 1] OrgDeck',
     badgeColor: '#f59e0b',
   });
+});
+
+test('formatTokens scales cleanly across raw, k, M, B, and T without 1000-unit overflow', () => {
+  assert.equal(formatTokens(0), '');
+  assert.equal(formatTokens(-10), '');
+  assert.equal(formatTokens(999), '999');
+  assert.equal(formatTokens(1_000), '1k');
+  assert.equal(formatTokens(1_250), '1.3k');
+  assert.equal(formatTokens(100_000), '100k');
+  assert.equal(formatTokens(999_499), '999k');
+  assert.equal(formatTokens(999_500), '1M');
+  assert.equal(formatTokens(1_048_576), '1.05M');
+  assert.equal(formatTokens(712_050_000), '712.05M');
+  assert.equal(formatTokens(999_995_000), '1B');
+  assert.equal(formatTokens(4_585_240_000), '4.59B');
+  assert.equal(formatTokens(10_000_000_000), '10B');
+  assert.equal(formatTokens(999_995_000_000), '1T');
+  assert.equal(formatTokens(1_250_000_000_000), '1.25T');
 });
