@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import { HubError } from '../hub-error.mjs';
 import { isKeyProxyProvider } from '../key-proxy.mjs';
-import { OpenCodeAdapter, openCodeArguments } from './opencode.mjs';
+import { buildOpenCodeProviderConfig, OpenCodeAdapter, openCodeArguments } from './opencode.mjs';
 import { spawnWithPrompt } from './process-utils.mjs';
 
 export function validateSshHost(sshHost) {
@@ -16,12 +16,17 @@ export function validateRemoteBin(remoteBin) {
   }
 }
 
-export function remoteOpenCodeConfig({ cwd, extra_config_json }) {
+export function remoteOpenCodeConfig({ cwd, model, extra_config_json }) {
   if (typeof cwd !== 'string' || !cwd.startsWith('/') || /[\0\r\n]/.test(cwd)) {
     throw new HubError(400, 'INVALID_INPUT', 'opencode-ssh 的工作目录必须是 POSIX 绝对路径');
   }
-  const { sshHost, remoteBin = 'opencode', useKeyProxy = false, keyProxyProvider = 'opencode-go',
-    standaloneCli = false } = JSON.parse(extra_config_json ?? '{}') ?? {};
+  const extra = JSON.parse(extra_config_json ?? '{}') ?? {};
+  const { sshHost, remoteBin = 'opencode', useKeyProxy = false, standaloneCli = false } = extra;
+  let { keyProxyProvider } = extra;
+  if (keyProxyProvider === undefined) {
+    const modelProvider = typeof model === 'string' && model.includes('/') ? model.split('/')[0].trim() : null;
+    keyProxyProvider = isKeyProxyProvider(modelProvider) ? modelProvider : 'opencode-go';
+  }
   validateSshHost(sshHost);
   validateRemoteBin(remoteBin);
   if (typeof useKeyProxy !== 'boolean') throw new HubError(400, 'INVALID_INPUT', 'useKeyProxy 必须为布尔值');
@@ -70,8 +75,13 @@ export class OpenCodeSshAdapter extends OpenCodeAdapter {
     if (tunnel) {
       const { remotePort, port, provider, token } = tunnel;
       args.push('-o', 'ExitOnForwardFailure=yes', '-R', `127.0.0.1:${remotePort}:127.0.0.1:${port}`);
-      const options = { baseURL: `http://127.0.0.1:${remotePort}/proxy/${provider}`, apiKey: token };
-      env += 'OPENCODE_CONFIG_CONTENT=' + shellQuote(JSON.stringify({ provider: { [provider]: { options } } })) + ' ';
+      const providerMeta = tunnel.providerMeta ?? this.keyProxy?.getProviderConfig?.(provider) ?? null;
+      const providerConfig = buildOpenCodeProviderConfig(provider, providerMeta, {
+        baseURL: `http://127.0.0.1:${remotePort}/proxy/${provider}`,
+        apiKey: token,
+        activeModel: agent.model,
+      });
+      env += 'OPENCODE_CONFIG_CONTENT=' + shellQuote(JSON.stringify({ provider: { [provider]: providerConfig } })) + ' ';
     }
     // Explicit launcher wrappers retain the command format they received before.
     const prefix = /^ssh(?:\.exe)?$/i.test(basename(this.command))

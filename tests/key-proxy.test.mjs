@@ -560,3 +560,152 @@ test('local OpenCodeAdapter auto-routes configured providers through key-proxy a
   adapter.start(optOut, 'direct');
   assert.equal(spawned[1].options.env.OPENCODE_CONFIG_CONTENT, undefined);
 });
+
+test('key proxy supports Anthropic x-api-key protocol, model discovery, and custom OpenCode provider injection', async t => {
+  const seen = [];
+  const proxy = proxyFor(t, {
+    fetchImpl: async (url, init) => {
+      const headers = new Headers(init.headers);
+      seen.push({ url, method: init.method, auth: headers.get('authorization'), xApiKey: headers.get('x-api-key') });
+      if (url.endsWith('/models')) {
+        if (headers.get('x-api-key') === 'bad-key') return new Response('unauthorized', { status: 401 });
+        return new Response(JSON.stringify({
+          data: [
+            { id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5' },
+            { id: 'claude-opus-4-1', display_name: 'Claude Opus 4.1' },
+          ],
+        }), { headers: { 'content-type': 'application/json' } });
+      }
+      if (headers.get('x-api-key') === key('a').apiKey) {
+        return new Response('rate limited', { status: 429, headers: { 'Retry-After': '10' } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { headers: { 'content-type': 'application/json' } });
+    },
+  });
+
+  proxy.saveProviders({
+    [go]: provider(key('g')),
+    'claude-relay': {
+      displayName: '我的中转站',
+      protocol: 'anthropic',
+      upstreamBaseUrl: 'https://relay.test/v1',
+      cooldownMs: 60000,
+      keys: [key('a'), key('b')],
+      models: [{ id: 'claude-sonnet-4-5', label: 'Claude Sonnet 4.5' }],
+    },
+  });
+
+  // Model discovery using saved key and explicit key
+  const fetched = await proxy.fetchUpstreamModels({
+    provider: 'claude-relay',
+    upstreamBaseUrl: 'https://relay.test/v1',
+    protocol: 'anthropic',
+  });
+  assert.equal(fetched.count, 2);
+  assert.deepEqual(fetched.models.map(m => m.id), ['claude-opus-4-1', 'claude-sonnet-4-5']);
+  assert.equal(seen[0].xApiKey, key('a').apiKey);
+  assert.equal(seen[0].auth, null);
+  await assert.rejects(
+    () => proxy.fetchUpstreamModels({ upstreamBaseUrl: 'https://relay.test/v1', protocol: 'anthropic', apiKey: 'bad-key' }),
+    { status: 502, code: 'UPSTREAM_ERROR' }
+  );
+
+  // Anthropic x-api-key incoming token auth + 429 failover to second key via x-api-key
+  const port = await proxy.ensureStarted();
+  const issued = proxy.issueToken({ agentId: 'worker', provider: 'claude-relay' });
+  const okRes = await fetch(`http://127.0.0.1:${port}/proxy/claude-relay/messages`, {
+    method: 'POST',
+    headers: { 'x-api-key': issued.token, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-sonnet-4-5' }),
+  });
+  assert.equal(okRes.status, 200);
+  const proxyCalls = seen.filter(entry => entry.url.endsWith('/messages'));
+  assert.equal(proxyCalls.length, 2);
+  assert.deepEqual(proxyCalls.map(entry => entry.xApiKey), [key('a').apiKey, key('b').apiKey]);
+  assert.deepEqual(proxyCalls.map(entry => entry.auth), [null, null]);
+  issued.revoke();
+
+  // OpenCodeAdapter injects @ai-sdk/anthropic + name + models (including active ad-hoc model)
+  const spawned = [];
+  mockSpawn(t, (_command, args, options) => {
+    const child = fakeChild();
+    spawned.push({ args, options, child });
+    return child;
+  });
+  const localAdapter = new OpenCodeAdapter({ command: 'opencode', keyProxy: proxy });
+  const localAgent = { id: 'a1', cwd: process.cwd(), model: 'claude-relay/claude-opus-4-1', extra_config_json: null };
+  await localAdapter.prepare(localAgent);
+  const localChild = localAdapter.start(localAgent, 'hi');
+  const localCfg = JSON.parse(spawned[0].options.env.OPENCODE_CONFIG_CONTENT);
+  assert.equal(localCfg.provider['claude-relay'].npm, '@ai-sdk/anthropic');
+  assert.equal(localCfg.provider['claude-relay'].name, '我的中转站');
+  assert.equal(localCfg.provider['claude-relay'].models['claude-sonnet-4-5'].name, 'Claude Sonnet 4.5');
+  assert.equal(localCfg.provider['claude-relay'].models['claude-opus-4-1'].name, 'claude-opus-4-1');
+  localChild.emit('close', 0);
+
+  // OpenCodeSshAdapter infers custom provider from model prefix and injects full provider config
+  const sshAdapter = new OpenCodeSshAdapter({ keyProxy: proxy });
+  const sshAgentObj = {
+    id: 'a2', cwd: '/srv/app', model: 'claude-relay/claude-sonnet-4-5',
+    extra_config_json: JSON.stringify({ sshHost: 'compute', useKeyProxy: true }),
+  };
+  await sshAdapter.prepare(sshAgentObj);
+  const sshChild = sshAdapter.start(sshAgentObj, 'hi');
+  const remoteCfg = tunnelArgs(spawned[1].args).config.provider['claude-relay'];
+  assert.equal(remoteCfg.npm, '@ai-sdk/anthropic');
+  assert.equal(remoteCfg.name, '我的中转站');
+  assert.equal(remoteCfg.models['claude-sonnet-4-5'].name, 'Claude Sonnet 4.5');
+  sshChild.emit('close', 0);
+});
+
+test('hub REST merges custom key-proxy models into OpenCode engine options and exposes fetch-models endpoint', async t => {
+  const hub = await testHub(t, {
+    keyProxy: new LocalKeyProxy({
+      dataDir: temp(t),
+      fetchImpl: async () => new Response(JSON.stringify({
+        data: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }],
+      }), { headers: { 'content-type': 'application/json' } }),
+    }),
+    engineOptions: async () => ({
+      opencode: { models: [{ id: 'opencode-go/deepseek-v4-pro', label: 'opencode-go/deepseek-v4-pro' }], efforts: ['high'] },
+      'opencode-ssh': { models: [{ id: 'opencode-go/deepseek-v4-pro', label: 'opencode-go/deepseek-v4-pro' }], efforts: ['high'] },
+    }),
+  });
+  const api = (path, method = 'GET', body) => fetch(hub.url + '/api' + path, {
+    method,
+    headers: { 'content-type': 'application/json' },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+
+  const fetchRes = await api('/key-proxy/fetch-models', 'POST', {
+    upstreamBaseUrl: 'https://api.deepseek.com/v1',
+    protocol: 'openai-compatible',
+    apiKey: 'sk-live-test',
+  });
+  assert.equal(fetchRes.status, 200);
+  const fetched = await fetchRes.json();
+  assert.equal(fetched.count, 2);
+  assert.deepEqual(fetched.models.map(m => m.id), ['deepseek-chat', 'deepseek-reasoner']);
+
+  const saveRes = await api('/key-proxy', 'PUT', {
+    providers: {
+      [go]: provider(key('a')),
+      deepseek: {
+        displayName: 'DeepSeek 官方',
+        protocol: 'openai-compatible',
+        upstreamBaseUrl: 'https://api.deepseek.com/v1',
+        cooldownMs: 60000,
+        keys: [key('d')],
+        models: [{ id: 'deepseek-chat', label: 'DeepSeek V3' }],
+      },
+    },
+  });
+  assert.equal(saveRes.status, 200);
+
+  const optsRes = await api('/engines/options');
+  assert.equal(optsRes.status, 200);
+  const opts = await optsRes.json();
+  assert.deepEqual(opts.opencode.models[0], { id: 'deepseek/deepseek-chat', label: '[DeepSeek 官方] DeepSeek V3' });
+  assert.deepEqual(opts['opencode-ssh'].models[0], { id: 'deepseek/deepseek-chat', label: '[DeepSeek 官方] DeepSeek V3' });
+  assert.ok(opts.opencode.models.some(m => m.id === 'opencode-go/deepseek-v4-pro'));
+});

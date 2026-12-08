@@ -2,6 +2,39 @@ import { HubError } from '../hub-error.mjs';
 import { isKeyProxyProvider } from '../key-proxy.mjs';
 import { hubEnvironment, hubMcpArgsFor, spawnWithPrompt } from './process-utils.mjs';
 
+const protocolNpmMap = {
+  'openai-compatible': '@ai-sdk/openai-compatible',
+  anthropic: '@ai-sdk/anthropic',
+  openai: '@ai-sdk/openai',
+};
+
+export function buildOpenCodeProviderConfig(providerName, providerMeta, { baseURL, apiKey, activeModel, existing } = {}) {
+  const protocol = providerMeta?.protocol ?? 'openai-compatible';
+  const configuredModels = Array.isArray(providerMeta?.models) ? providerMeta.models : [];
+  const isBuiltInDefault = providerName === 'opencode-go' && !configuredModels.length && protocol === 'openai-compatible';
+  if (isBuiltInDefault) {
+    return {
+      ...existing,
+      options: { ...existing?.options, baseURL, apiKey },
+    };
+  }
+  const models = { ...existing?.models };
+  for (const model of configuredModels) {
+    if (model?.id) models[model.id] = { name: model.label || model.id, ...models[model.id] };
+  }
+  if (typeof activeModel === 'string' && activeModel.startsWith(providerName + '/')) {
+    const subId = activeModel.slice(providerName.length + 1).trim();
+    if (subId && !models[subId]) models[subId] = { name: subId };
+  }
+  return {
+    ...existing,
+    npm: protocolNpmMap[protocol] ?? '@ai-sdk/openai-compatible',
+    name: providerMeta?.displayName || existing?.name || providerName,
+    options: { ...existing?.options, baseURL, apiKey },
+    ...(Object.keys(models).length ? { models } : {}),
+  };
+}
+
 export function localOpenCodeProxyConfig(agent, keyProxy = null) {
   const extra = JSON.parse(agent.extra_config_json ?? '{}') ?? {};
   if (extra.useKeyProxy !== undefined && typeof extra.useKeyProxy !== 'boolean') {
@@ -19,7 +52,10 @@ export function localOpenCodeProxyConfig(agent, keyProxy = null) {
     return { use: true, provider };
   }
   const provider = extra.keyProxyProvider ?? (isKeyProxyProvider(modelProvider) ? modelProvider : null);
-  if (provider && keyProxy?.hasUsableKeys?.(provider)) return { use: true, provider };
+  if (provider && (keyProxy?.hasUsableKeys?.(provider) ||
+      (provider !== 'opencode-go' && keyProxy?.hasProvider?.(provider)))) {
+    return { use: true, provider };
+  }
   return { use: false, provider: null };
 }
 
@@ -82,12 +118,15 @@ export class OpenCodeAdapter {
         }
         if (auth) {
           const baseURL = `http://127.0.0.1:${auth.port}/proxy/${auth.provider}`;
+          const providerMeta = this.keyProxy?.getProviderConfig?.(auth.provider) ?? null;
           merged.provider = {
             ...config.provider,
-            [auth.provider]: {
-              ...config.provider?.[auth.provider],
-              options: { ...config.provider?.[auth.provider]?.options, baseURL, apiKey: auth.token },
-            },
+            [auth.provider]: buildOpenCodeProviderConfig(auth.provider, providerMeta, {
+              baseURL,
+              apiKey: auth.token,
+              activeModel: agent.model,
+              existing: config.provider?.[auth.provider],
+            }),
           };
         }
         env.OPENCODE_CONFIG_CONTENT = JSON.stringify(merged);

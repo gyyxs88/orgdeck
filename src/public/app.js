@@ -86,6 +86,21 @@ let keyProxyData = null;
 let keyProxyDraft = null;
 let keyProxyProvider = 'opencode-go';
 let keyProxyDirty = false;
+let keyProxyFetchedModels = [];
+let keyProxySelectedFetched = new Set();
+
+const keyProxyPresets = [
+  { id: 'openrouter', displayName: 'OpenRouter', protocol: 'openai-compatible', upstreamBaseUrl: 'https://openrouter.ai/api/v1' },
+  {
+    id: 'deepseek', displayName: 'DeepSeek 官方', protocol: 'openai-compatible', upstreamBaseUrl: 'https://api.deepseek.com/v1',
+    models: [{ id: 'deepseek-chat', label: 'DeepSeek Chat' }, { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner' }],
+  },
+  { id: 'siliconflow', displayName: '硅基流动', protocol: 'openai-compatible', upstreamBaseUrl: 'https://api.siliconflow.cn/v1' },
+  { id: 'volcengine', displayName: '火山方舟', protocol: 'openai-compatible', upstreamBaseUrl: 'https://ark.cn-beijing.volces.com/api/v3' },
+  { id: 'dashscope', displayName: '阿里百炼', protocol: 'openai-compatible', upstreamBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
+  { id: 'claude-relay', displayName: 'Anthropic 中转站', protocol: 'anthropic', upstreamBaseUrl: 'https://your-relay.example.com/v1' },
+  { id: 'openai-relay', displayName: 'OpenAI 中转站', protocol: 'openai-compatible', upstreamBaseUrl: 'https://your-relay.example.com/v1' },
+];
 let feishuData = null;
 let feishuDirty = false;
 let feishuPollTimer = null;
@@ -4637,11 +4652,38 @@ function renderSettingsTabs() {
   $('platform-settings-form').hidden = !isGeneral;
 }
 
+function formatModelsText(models) {
+  return (models ?? [])
+    .map(m => (m.label && m.label !== m.id ? `${m.id} | ${m.label}` : m.id))
+    .join('\n');
+}
+
+function parseModelsText(text) {
+  const seen = new Set();
+  const models = [];
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const pipe = line.indexOf('|');
+    const id = (pipe >= 0 ? line.slice(0, pipe) : line).trim();
+    const label = (pipe >= 0 ? line.slice(pipe + 1) : '').trim();
+    if (!id) continue;
+    if (!/^[\w./:@+-]+$/.test(id)) throw new Error(`模型 ID 格式无效：${id}`);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    models.push(label && label !== id ? { id, label } : { id });
+  }
+  return models;
+}
+
 function buildKeyProxyDraft(data) {
   const providers = data?.providers ?? {};
   return Object.fromEntries(Object.entries(providers).map(([name, cfg]) => [name, {
+    displayName: cfg.displayName ?? '',
+    protocol: cfg.protocol ?? 'openai-compatible',
     upstreamBaseUrl: cfg.upstreamBaseUrl ?? '',
     cooldownMs: cfg.cooldownMs ?? 3600000,
+    modelsText: formatModelsText(cfg.models),
     keys: (cfg.keys ?? []).map(k => ({
       id: k.id,
       label: k.label ?? '',
@@ -4657,6 +4699,111 @@ function buildKeyProxyDraft(data) {
       isNew: false,
     })),
   }]));
+}
+
+function resetFetchedModelsPicker() {
+  keyProxyFetchedModels = [];
+  keyProxySelectedFetched = new Set();
+  $('kp-fetched-picker').hidden = true;
+  $('kp-fetched-filter').value = '';
+  $('kp-fetched-summary').textContent = '';
+  $('kp-fetched-list').replaceChildren();
+}
+
+function renderFetchedModelsList() {
+  const filter = $('kp-fetched-filter').value.trim().toLowerCase();
+  const filtered = filter
+    ? keyProxyFetchedModels.filter(m => m.id.toLowerCase().includes(filter) || (m.label || '').toLowerCase().includes(filter))
+    : keyProxyFetchedModels;
+  $('kp-fetched-summary').textContent = `共 ${keyProxyFetchedModels.length} 个，已选 ${keyProxySelectedFetched.size} 个`;
+  const listEl = $('kp-fetched-list');
+  if (!filtered.length) {
+    listEl.replaceChildren(el('span', 'field-hint', '没有匹配的模型'));
+    return;
+  }
+  const nodes = filtered.slice(0, 200).map(m => {
+    const labelEl = el('label', 'kp-fetched-item');
+    labelEl.title = m.label ? `${m.id} (${m.label})` : m.id;
+    const chk = el('input');
+    chk.type = 'checkbox';
+    chk.checked = keyProxySelectedFetched.has(m.id);
+    chk.onchange = () => {
+      if (chk.checked) keyProxySelectedFetched.add(m.id);
+      else keyProxySelectedFetched.delete(m.id);
+      $('kp-fetched-summary').textContent = `共 ${keyProxyFetchedModels.length} 个，已选 ${keyProxySelectedFetched.size} 个`;
+    };
+    const text = el('span', '', m.label && m.label !== m.id ? `${m.id} · ${m.label}` : m.id);
+    labelEl.append(chk, text);
+    return labelEl;
+  });
+  if (filtered.length > 200) {
+    nodes.push(el('span', 'field-hint', `仅展示前 200 项，请输入关键词缩小范围…`));
+  }
+  listEl.replaceChildren(...nodes);
+}
+
+function renderKeyProxyPresets() {
+  const wrap = $('kp-presets');
+  if (!wrap || wrap.childElementCount > 0) return;
+  const label = el('span', 'field-hint', '快捷模板：');
+  const chips = keyProxyPresets.map(preset => {
+    const btn = el('button', 'kp-preset-chip', preset.displayName);
+    btn.type = 'button';
+    btn.onclick = () => addKeyProxyProvider(preset);
+    return btn;
+  });
+  wrap.replaceChildren(label, ...chips);
+}
+
+function addKeyProxyProvider(presetOrId) {
+  if (!keyProxyDraft) keyProxyDraft = buildKeyProxyDraft(keyProxyData);
+  const preset = typeof presetOrId === 'string' ? null : presetOrId;
+  const baseId = (preset ? preset.id : presetOrId).trim();
+  if (!baseId || !/^[a-zA-Z0-9._-]+$/.test(baseId)) {
+    report({ message: '供应商 ID 仅支持英文字母、数字、点、下划线或短横线' }, 'key-proxy-notice');
+    return;
+  }
+  let id = baseId;
+  if (preset && keyProxyDraft[id]) {
+    let idx = 2;
+    while (keyProxyDraft[`${baseId}-${idx}`]) idx++;
+    id = `${baseId}-${idx}`;
+  } else if (keyProxyDraft[id]) {
+    keyProxyProvider = id;
+    $('kp-new-provider-box').hidden = true;
+    renderKeyProxyPanel();
+    report({ message: `供应商「${id}」已存在，已自动切换过去` }, 'key-proxy-notice', 'success');
+    return;
+  }
+  keyProxyDraft[id] = {
+    displayName: preset?.displayName ?? '',
+    protocol: preset?.protocol ?? 'openai-compatible',
+    upstreamBaseUrl: preset?.upstreamBaseUrl ?? '',
+    cooldownMs: 3600000,
+    modelsText: formatModelsText(preset?.models ?? []),
+    keys: [{
+      id: 'key_' + Date.now().toString(36) + '_1',
+      label: '主 Key',
+      maskedKey: '',
+      apiKey: '',
+      enabled: true,
+      status: 'active',
+      requests: 0,
+      rateLimits: 0,
+      cooldownRemainingMs: 0,
+      lastError: null,
+      isNew: true,
+    }],
+  };
+  keyProxyProvider = id;
+  keyProxyDirty = true;
+  $('kp-new-provider-box').hidden = true;
+  $('kp-new-provider-id').value = '';
+  resetFetchedModelsPicker();
+  report(null, 'key-proxy-notice');
+  renderKeyProxyPanel();
+  if (!keyProxyDraft[id].upstreamBaseUrl) $('kp-upstream-url').focus();
+  else $('key-proxy-list').querySelector('input[type="password"]')?.focus();
 }
 
 function formatCooldownDuration(ms) {
@@ -4685,21 +4832,33 @@ function renderKeyProxyPanel() {
     : el('span', 'ver-badge is-native', '待命（按需启动）');
   statusWrap.replaceChildren(
     runningBadge,
-    el('span', 'field-hint', `活跃 SSH 隧道：${keyProxyData.activeTunnels ?? 0}`)
+    el('span', 'field-hint', `活跃代理会话：${keyProxyData.activeTunnels ?? 0}`)
   );
 
   const names = Object.keys(keyProxyDraft);
   if (!names.length) {
-    keyProxyDraft['opencode-go'] = { upstreamBaseUrl: 'https://opencode.ai/inference/go/openai/v1', cooldownMs: 3600000, keys: [] };
+    keyProxyDraft['opencode-go'] = {
+      displayName: '', protocol: 'openai-compatible',
+      upstreamBaseUrl: 'https://opencode.ai/inference/go/openai/v1', cooldownMs: 3600000, modelsText: '', keys: [],
+    };
     names.push('opencode-go');
   }
   if (!keyProxyDraft[keyProxyProvider]) keyProxyProvider = names[0];
-  providerSelect.replaceChildren(...names.map(name => new Option(name, name)));
+  providerSelect.replaceChildren(...names.map(name => {
+    const item = keyProxyDraft[name];
+    const label = item.displayName ? `${item.displayName} (${name})` : (name === 'opencode-go' ? 'opencode-go（内置）' : name);
+    return new Option(label, name);
+  }));
   providerSelect.value = keyProxyProvider;
+  $('kp-del-provider').hidden = keyProxyProvider === 'opencode-go';
+  renderKeyProxyPresets();
 
   const cfg = keyProxyDraft[keyProxyProvider];
+  $('kp-display-name').value = cfg.displayName ?? '';
+  $('kp-protocol').value = cfg.protocol || 'openai-compatible';
   $('kp-upstream-url').value = cfg.upstreamBaseUrl;
   $('kp-cooldown-min').value = String(Math.max(1, Math.round((cfg.cooldownMs || 3600000) / 60000)));
+  $('kp-models-input').value = cfg.modelsText ?? '';
 
   if (!cfg.keys.length) {
     list.replaceChildren(el('div', 'drawer-empty', '尚未配置任何 API Key，点击右上角「+ 添加 Key」开始配置'));
@@ -5475,8 +5634,50 @@ $('feishu-form').onsubmit = async event => {
 $('refresh-key-proxy').onclick = () => loadKeyProxy(false);
 $('kp-provider-select').onchange = event => {
   keyProxyProvider = event.currentTarget.value;
+  resetFetchedModelsPicker();
   renderKeyProxyPanel();
 };
+$('kp-add-provider').onclick = () => {
+  const box = $('kp-new-provider-box');
+  box.hidden = !box.hidden;
+  if (!box.hidden) {
+    renderKeyProxyPresets();
+    $('kp-new-provider-id').focus();
+  }
+};
+$('kp-cancel-add-provider').onclick = () => {
+  $('kp-new-provider-box').hidden = true;
+  $('kp-new-provider-id').value = '';
+};
+$('kp-confirm-add-provider').onclick = () => addKeyProxyProvider($('kp-new-provider-id').value);
+$('kp-new-provider-id').addEventListener('keydown', event => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    addKeyProxyProvider(event.currentTarget.value);
+  }
+});
+$('kp-del-provider').onclick = () => {
+  if (!keyProxyDraft || keyProxyProvider === 'opencode-go') return;
+  const label = keyProxyDraft[keyProxyProvider]?.displayName || keyProxyProvider;
+  if (!confirm(`确定删除第三方供应商「${label}」？（点击保存后生效）`)) return;
+  delete keyProxyDraft[keyProxyProvider];
+  keyProxyProvider = Object.keys(keyProxyDraft)[0] ?? 'opencode-go';
+  keyProxyDirty = true;
+  resetFetchedModelsPicker();
+  renderKeyProxyPanel();
+};
+$('kp-display-name').addEventListener('input', event => {
+  if (keyProxyDraft?.[keyProxyProvider]) {
+    keyProxyDraft[keyProxyProvider].displayName = event.currentTarget.value;
+    keyProxyDirty = true;
+  }
+});
+$('kp-protocol').addEventListener('change', event => {
+  if (keyProxyDraft?.[keyProxyProvider]) {
+    keyProxyDraft[keyProxyProvider].protocol = event.currentTarget.value;
+    keyProxyDirty = true;
+  }
+});
 $('kp-upstream-url').addEventListener('input', event => {
   if (keyProxyDraft?.[keyProxyProvider]) {
     keyProxyDraft[keyProxyProvider].upstreamBaseUrl = event.currentTarget.value.trim();
@@ -5490,6 +5691,76 @@ $('kp-cooldown-min').addEventListener('input', event => {
     keyProxyDirty = true;
   }
 });
+$('kp-models-input').addEventListener('input', event => {
+  if (keyProxyDraft?.[keyProxyProvider]) {
+    keyProxyDraft[keyProxyProvider].modelsText = event.currentTarget.value;
+    keyProxyDirty = true;
+  }
+});
+$('kp-fetch-models').onclick = async () => {
+  const cfg = keyProxyDraft?.[keyProxyProvider];
+  if (!cfg) return;
+  const upstreamBaseUrl = cfg.upstreamBaseUrl.trim();
+  if (!upstreamBaseUrl) {
+    report({ message: '请先填写上游 API 地址（Base URL）' }, 'key-proxy-notice');
+    return;
+  }
+  const typedKey = cfg.keys.find(k => k.enabled && k.apiKey.trim())?.apiKey.trim()
+    ?? cfg.keys.find(k => k.apiKey.trim())?.apiKey.trim()
+    ?? '';
+  const btn = $('kp-fetch-models');
+  btn.disabled = true;
+  const origText = btn.textContent;
+  btn.textContent = '拉取中…';
+  report(null, 'key-proxy-notice');
+  try {
+    const res = await api('/key-proxy/fetch-models', 'POST', {
+      provider: keyProxyProvider,
+      upstreamBaseUrl,
+      protocol: cfg.protocol || 'openai-compatible',
+      ...(typedKey ? { apiKey: typedKey } : {}),
+    });
+    keyProxyFetchedModels = res.models ?? [];
+    let existingIds = new Set();
+    try { existingIds = new Set(parseModelsText(cfg.modelsText).map(m => m.id)); } catch { /* ignore */ }
+    keyProxySelectedFetched = new Set(keyProxyFetchedModels.filter(m => existingIds.has(m.id)).map(m => m.id));
+    if (!keyProxyFetchedModels.length) {
+      resetFetchedModelsPicker();
+      report({ message: '连接成功，但上游未返回模型列表，请在下方手动逐行填写模型 ID' }, 'key-proxy-notice');
+      return;
+    }
+    $('kp-fetched-picker').hidden = false;
+    $('kp-fetched-filter').value = '';
+    renderFetchedModelsList();
+    report({ message: `连接成功！拉取到 ${keyProxyFetchedModels.length} 个模型，勾选需要使用的模型后点「导入已选」` }, 'key-proxy-notice', 'success');
+  } catch (error) {
+    report(error, 'key-proxy-notice');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origText;
+  }
+};
+$('kp-fetched-filter').addEventListener('input', renderFetchedModelsList);
+$('kp-close-fetched').onclick = resetFetchedModelsPicker;
+$('kp-import-fetched').onclick = () => {
+  const cfg = keyProxyDraft?.[keyProxyProvider];
+  if (!cfg) return;
+  if (!keyProxySelectedFetched.size) {
+    report({ message: '请先勾选至少一个模型' }, 'key-proxy-notice');
+    return;
+  }
+  let existing = [];
+  try { existing = parseModelsText(cfg.modelsText); } catch { /* ignore invalid draft lines */ }
+  const merged = new Map(existing.map(m => [m.id, m]));
+  for (const m of keyProxyFetchedModels) {
+    if (keyProxySelectedFetched.has(m.id) && !merged.has(m.id)) merged.set(m.id, m);
+  }
+  cfg.modelsText = formatModelsText([...merged.values()]);
+  $('kp-models-input').value = cfg.modelsText;
+  keyProxyDirty = true;
+  resetFetchedModelsPicker();
+  report({ message: `已导入模型列表（共 ${merged.size} 个），请点击右下角「保存代理配置」生效` }, 'key-proxy-notice', 'success');
+};
 $('kp-add-key').onclick = () => {
   if (!keyProxyDraft) keyProxyDraft = buildKeyProxyDraft(keyProxyData);
   const cfg = keyProxyDraft[keyProxyProvider];
@@ -5522,11 +5793,18 @@ $('key-proxy-form').onsubmit = async event => {
     const upstreamBaseUrl = cfg.upstreamBaseUrl.trim();
     const cooldownMs = Math.round(Number(cfg.cooldownMs));
     if (!upstreamBaseUrl) {
-      report({ message: '请填写上游 API 地址' }, 'key-proxy-notice');
+      report({ message: `供应商「${name}」尚未填写上游 API 地址` }, 'key-proxy-notice');
       return;
     }
     if (!Number.isSafeInteger(cooldownMs) || cooldownMs <= 0) {
-      report({ message: '429 冷却时长必须为正整数分钟' }, 'key-proxy-notice');
+      report({ message: `供应商「${name}」的 429 冷却时长必须为正整数分钟` }, 'key-proxy-notice');
+      return;
+    }
+    let models = [];
+    try {
+      models = parseModelsText(cfg.modelsText);
+    } catch (error) {
+      report({ message: `供应商「${name}」${error.message}` }, 'key-proxy-notice');
       return;
     }
     const keys = [];
@@ -5534,7 +5812,7 @@ $('key-proxy-form').onsubmit = async event => {
       const k = cfg.keys[i];
       const typed = k.apiKey.trim();
       if (k.isNew && !typed) {
-        report({ message: `第 ${i + 1} 条新增 Key 尚未填写 API Key` }, 'key-proxy-notice');
+        report({ message: `供应商「${name}」第 ${i + 1} 条新增 Key 尚未填写 API Key` }, 'key-proxy-notice');
         return;
       }
       keys.push({
@@ -5544,7 +5822,13 @@ $('key-proxy-form').onsubmit = async event => {
         ...(typed ? { apiKey: typed } : {}),
       });
     }
-    providers[name] = { upstreamBaseUrl, cooldownMs, keys };
+    const displayName = (cfg.displayName ?? '').trim();
+    const protocol = cfg.protocol || 'openai-compatible';
+    const entry = { upstreamBaseUrl, cooldownMs, keys };
+    if (displayName) entry.displayName = displayName;
+    if (protocol !== 'openai-compatible' || name !== 'opencode-go') entry.protocol = protocol;
+    if (models.length) entry.models = models;
+    providers[name] = entry;
   }
   saveBtn.disabled = true;
   report(null, 'key-proxy-notice');
@@ -5553,9 +5837,11 @@ $('key-proxy-form').onsubmit = async event => {
     keyProxyData = res;
     keyProxyDraft = buildKeyProxyDraft(res);
     keyProxyDirty = false;
+    resetFetchedModelsPicker();
     renderKeyProxyPanel();
-    report({ message: '本机密钥代理配置已保存并生效' }, 'key-proxy-notice', 'success');
-    notifyGlobal('本机密钥代理配置已保存', 'success');
+    loadEngineOptions(false).catch(() => {});
+    report({ message: '供应商与密钥配置已保存，OpenCode 模型列表已同步更新' }, 'key-proxy-notice', 'success');
+    notifyGlobal('供应商与密钥配置已保存', 'success');
   } catch (error) {
     report(error, 'key-proxy-notice');
   } finally {

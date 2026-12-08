@@ -17,6 +17,8 @@ const hopHeaders = [
   'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
 ];
 export const isKeyProxyProvider = name => typeof name === 'string' && /^[a-zA-Z0-9._-]+$/.test(name);
+export const keyProxyProtocols = ['openai-compatible', 'anthropic', 'openai'];
+const validModelId = /^[\w./:@+-]+$/;
 const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
 const maskKey = apiKey => '****' + (apiKey.length > 4 ? apiKey.slice(-4) : '');
 const newStats = () => ({ cooldownUntil: null, requests: 0, rateLimits: 0, lastUsedAt: null, lastError: null });
@@ -35,14 +37,45 @@ function validateProviders(providers, previous = {}) {
   if (!isObject(providers)) invalid('providers');
   return Object.fromEntries(Object.entries(providers).map(([name, provider]) => {
     if (!isKeyProxyProvider(name) || !isObject(provider)) invalid('providers.' + name);
-    const { upstreamBaseUrl, cooldownMs, keys } = provider;
+    const { upstreamBaseUrl, cooldownMs, keys, displayName, protocol, models } = provider;
     const url = typeof upstreamBaseUrl === 'string' && URL.parse(upstreamBaseUrl);
     if (!url || !/^https?:\/\//i.test(upstreamBaseUrl) || url.username || url.password) invalid('upstreamBaseUrl');
     if (!Number.isSafeInteger(cooldownMs) || cooldownMs <= 0) invalid('cooldownMs');
     if (!Array.isArray(keys)) invalid('keys');
+    let cleanDisplayName;
+    if (displayName !== undefined) {
+      if (typeof displayName !== 'string' || /[\0\r\n]/.test(displayName) || displayName.trim().length > 80) {
+        invalid('displayName');
+      }
+      cleanDisplayName = displayName.trim();
+    }
+    let cleanProtocol;
+    if (protocol !== undefined) {
+      if (typeof protocol !== 'string' || !keyProxyProtocols.includes(protocol)) invalid('protocol');
+      cleanProtocol = protocol;
+    }
+    let cleanModels;
+    if (models !== undefined) {
+      if (!Array.isArray(models) || models.length > 200) invalid('models');
+      const seenModels = new Set();
+      cleanModels = models.map(item => {
+        if (!isObject(item)) invalid('models');
+        const id = typeof item.id === 'string' ? item.id.trim() : '';
+        if (!id || !validModelId.test(id) || seenModels.has(id)) invalid('models.id');
+        seenModels.add(id);
+        let label;
+        if (item.label !== undefined) {
+          if (typeof item.label !== 'string' || /[\0\r\n]/.test(item.label) || item.label.trim().length > 120) {
+            invalid('models.label');
+          }
+          label = item.label.trim();
+        }
+        return label && label !== id ? { id, label } : { id };
+      });
+    }
     const oldKeys = new Map(previous[name]?.keys?.map(key => [key.id, key.apiKey]));
     const ids = new Set();
-    return [name, { upstreamBaseUrl, cooldownMs, keys: keys.map(key => {
+    const normalizedKeys = keys.map(key => {
       if (!isObject(key)) invalid('keys');
       const { id, label, enabled } = key;
       let { apiKey } = key;
@@ -54,7 +87,12 @@ function validateProviders(providers, previous = {}) {
       if (typeof apiKey !== 'string' || !apiKey.trim() || /[\0\r\n]/.test(apiKey)) invalid('keys.apiKey');
       ids.add(id);
       return { id, label, apiKey, enabled };
-    }) }];
+    });
+    const entry = { upstreamBaseUrl, cooldownMs, keys: normalizedKeys };
+    if (cleanDisplayName) entry.displayName = cleanDisplayName;
+    if (cleanProtocol) entry.protocol = cleanProtocol;
+    if (cleanModels?.length) entry.models = cleanModels;
+    return [name, entry];
   }));
 }
 
@@ -196,14 +234,123 @@ export class LocalKeyProxy {
   getStatus() {
     const now = this.now();
     const providers = Object.fromEntries(Object.entries(this.#providers).map(([name, provider]) => [
-      name, { ...provider, keys: provider.keys.map(({ id, label, apiKey, enabled }) => {
-        const stats = this.#stats.get(name).get(id);
-        const cooldownRemainingMs = remainingCooldown(stats, now);
-        const status = !enabled ? 'disabled' : cooldownRemainingMs ? 'cooldown' : 'active';
-        return { id, label, maskedKey: maskKey(apiKey), enabled, status, ...stats, cooldownRemainingMs };
-      }) },
+      name, {
+        ...provider,
+        displayName: provider.displayName ?? '',
+        protocol: provider.protocol ?? 'openai-compatible',
+        models: structuredClone(provider.models ?? []),
+        keys: provider.keys.map(({ id, label, apiKey, enabled }) => {
+          const stats = this.#stats.get(name).get(id);
+          const cooldownRemainingMs = remainingCooldown(stats, now);
+          const status = !enabled ? 'disabled' : cooldownRemainingMs ? 'cooldown' : 'active';
+          return { id, label, maskedKey: maskKey(apiKey), enabled, status, ...stats, cooldownRemainingMs };
+        }),
+      },
     ]));
     return { running: this.port !== null, port: this.port, activeTunnels: this.#tokens.size, providers };
+  }
+
+  hasProvider(provider) {
+    return Boolean(isKeyProxyProvider(provider) && Object.hasOwn(this.#providers, provider));
+  }
+
+  getProviderConfig(provider) {
+    if (!this.hasProvider(provider)) return null;
+    const cfg = this.#providers[provider];
+    return {
+      name: provider,
+      displayName: cfg.displayName ?? '',
+      protocol: cfg.protocol ?? 'openai-compatible',
+      upstreamBaseUrl: cfg.upstreamBaseUrl,
+      models: structuredClone(cfg.models ?? []),
+      hasUsableKeys: this.hasUsableKeys(provider),
+    };
+  }
+
+  getCustomModels() {
+    const result = [];
+    for (const [name, cfg] of Object.entries(this.#providers)) {
+      if (!cfg.models?.length) continue;
+      const prefix = cfg.displayName || name;
+      for (const model of cfg.models) {
+        result.push({
+          id: `${name}/${model.id}`,
+          label: `[${prefix}] ${model.label || model.id}`,
+          provider: name,
+          modelId: model.id,
+        });
+      }
+    }
+    return result;
+  }
+
+  async fetchUpstreamModels({ provider, upstreamBaseUrl, protocol = 'openai-compatible', apiKey } = {}) {
+    const urlObj = typeof upstreamBaseUrl === 'string' && URL.parse(upstreamBaseUrl);
+    if (!urlObj || !/^https?:\/\//i.test(upstreamBaseUrl) || urlObj.username || urlObj.password) {
+      invalid('upstreamBaseUrl');
+    }
+    if (typeof protocol !== 'string' || !keyProxyProtocols.includes(protocol)) invalid('protocol');
+    let resolvedKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!resolvedKey || /^\*{4}/.test(resolvedKey)) {
+      const saved = this.hasProvider(provider) ? this.#providers[provider].keys : [];
+      resolvedKey = saved.find(k => k.enabled && k.apiKey)?.apiKey
+        ?? saved.find(k => k.apiKey)?.apiKey
+        ?? '';
+    }
+    if (!resolvedKey || /[\0\r\n]/.test(resolvedKey)) {
+      throw new HubError(400, 'INVALID_INPUT', '请先填写或保存至少一个可用 API Key 再拉取模型');
+    }
+    const targetUrl = upstreamUrl(upstreamBaseUrl, '/models', '');
+    const headers = { accept: 'application/json' };
+    if (protocol === 'anthropic') {
+      headers['x-api-key'] = resolvedKey;
+      headers['anthropic-version'] = '2023-06-01';
+    } else {
+      headers.authorization = 'Bearer ' + resolvedKey;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    let response;
+    try {
+      response = await this.fetch(targetUrl, { method: 'GET', headers, redirect: 'follow', signal: controller.signal });
+    } catch (error) {
+      if (error?.name === 'AbortError') {
+        throw new HubError(504, 'UPSTREAM_TIMEOUT', '拉取模型列表超时（15 秒），请检查网络或代理设置');
+      }
+      throw new HubError(502, 'UPSTREAM_ERROR', '无法连接上游地址：' + (error?.message || '网络错误'));
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const text = (await response.text()).trim();
+        detail = text ? '：' + text.slice(0, 180) : '';
+      } catch { /* ignore */ }
+      throw new HubError(502, 'UPSTREAM_ERROR', `上游返回 HTTP ${response.status}${detail}`);
+    }
+    let payload;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new HubError(502, 'UPSTREAM_ERROR', '上游 /models 返回了非 JSON 内容，请确认 Base URL 是否正确');
+    }
+    const rawList = Array.isArray(payload) ? payload
+      : Array.isArray(payload?.data) ? payload.data
+      : Array.isArray(payload?.models) ? payload.models
+      : [];
+    const seen = new Set();
+    const models = [];
+    for (const item of rawList) {
+      const id = typeof item === 'string' ? item.trim() : String(item?.id ?? item?.name ?? '').trim();
+      if (!id || !validModelId.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      const labelRaw = typeof item === 'object' ? (item?.display_name ?? item?.name) : '';
+      const label = typeof labelRaw === 'string' ? labelRaw.trim() : '';
+      models.push(label && label !== id ? { id, label } : { id });
+    }
+    models.sort((a, b) => a.id.localeCompare(b.id));
+    return { ok: true, count: models.length, models };
   }
 
   hasUsableKeys(provider = 'opencode-go') {
@@ -228,9 +375,13 @@ export class LocalKeyProxy {
     if (!route) throw new HubError(404, 'NOT_FOUND', '代理路径不存在');
     const [, name, path, query] = route;
     const bearer = req.headers.authorization?.match(/^Bearer ([0-9a-f]{64})$/i)?.[1];
+    const xApiKey = typeof req.headers['x-api-key'] === 'string'
+      ? req.headers['x-api-key'].trim().match(/^([0-9a-f]{64})$/i)?.[1]
+      : null;
+    const incomingToken = bearer || xApiKey;
     let authorized = false;
-    if (bearer) {
-      const bytes = Buffer.from(bearer, 'hex');
+    if (incomingToken) {
+      const bytes = Buffer.from(incomingToken, 'hex');
       for (const entry of this.#tokens.values()) {
         if (timingSafeEqual(entry.bytes, bytes) && entry.provider === name) authorized = true;
       }
@@ -245,7 +396,8 @@ export class LocalKeyProxy {
       .sort((a, b) => remainingCooldown(a.stats, now) - remainingCooldown(b.stats, now));
     if (!candidates.length) throw new HubError(400, 'KEY_PROXY_NOT_CONFIGURED', '代理服务商未配置可用密钥');
 
-    const headers = filteredHeaders(new Headers(req.headers), ['host', 'authorization']);
+    const headers = filteredHeaders(new Headers(req.headers), ['host', 'authorization', 'x-api-key']);
+    const isAnthropic = provider.protocol === 'anthropic';
     const controller = new AbortController();
     let clientClosed = false;
     res.once('close', () => {
@@ -264,7 +416,10 @@ export class LocalKeyProxy {
       let response;
       let headerTimedOut = false;
       let headerTimer;
-      const fetchPromise = this.fetch(url, { ...init, headers: { ...headers, authorization: 'Bearer ' + key.apiKey } });
+      const authHeaders = isAnthropic
+        ? { 'x-api-key': key.apiKey }
+        : { authorization: 'Bearer ' + key.apiKey };
+      const fetchPromise = this.fetch(url, { ...init, headers: { ...headers, ...authHeaders } });
       fetchPromise.then(resObj => {
         if (headerTimedOut) void resObj?.body?.cancel?.().catch(() => {});
       }, () => {});

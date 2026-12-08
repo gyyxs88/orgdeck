@@ -745,7 +745,7 @@
             <span>引擎版本与升级</span>
             <span id="settings-updates-count" class="tab-count is-cron" hidden>0</span>
           </button>
-          <button id="settings-tab-key-proxy" class="drawer-tab" type="button" role="tab" aria-selected="false">密钥代理</button>
+          <button id="settings-tab-key-proxy" class="drawer-tab" type="button" role="tab" aria-selected="false">供应商与密钥</button>
           <button id="settings-tab-feishu" class="drawer-tab" type="button" role="tab" aria-selected="false">飞书机器人</button>
           <button id="settings-tab-remote" class="drawer-tab" type="button" role="tab" aria-selected="false">远程访问</button>
           <button id="settings-tab-general" class="drawer-tab" type="button" role="tab" aria-selected="false">平台基本配置</button>
@@ -781,28 +781,76 @@
         </div>
 
         <div class="form-section">
-          <div class="field-grid two">
-            <label class="field">
-              <span>服务提供方（Provider）</span>
+          <div class="kp-provider-bar">
+            <label class="field kp-provider-field">
+              <span>供应商（OpenCode 渠道）</span>
               <select id="kp-provider-select" name="provider"></select>
             </label>
+            <div class="kp-provider-actions">
+              <button id="kp-add-provider" class="btn btn-subtle" type="button">+ 新增供应商</button>
+              <button id="kp-del-provider" class="btn btn-ghost kp-del-provider-btn" type="button" hidden>删除</button>
+            </div>
+          </div>
+
+          <div id="kp-new-provider-box" class="kp-new-provider-box" hidden>
+            <div class="kp-presets" id="kp-presets"></div>
+            <div class="kp-new-provider-row">
+              <input id="kp-new-provider-id" class="mono-input" type="text" placeholder="供应商 ID（仅英文/数字/点/横线，如 openrouter、my-relay）" autocomplete="off">
+              <button id="kp-confirm-add-provider" class="btn btn-primary" type="button">添加</button>
+              <button id="kp-cancel-add-provider" class="btn btn-ghost" type="button">取消</button>
+            </div>
+          </div>
+
+          <div class="field-grid two">
             <label class="field">
-              <span>429 冷却时长（分钟）</span>
+              <span>显示名称（选填）</span>
+              <input id="kp-display-name" name="displayName" type="text" placeholder="如 DeepSeek 官方 / 我的中转站">
+            </label>
+            <label class="field">
+              <span>接口协议</span>
+              <select id="kp-protocol" name="protocol">
+                <option value="openai-compatible">OpenAI 兼容（/chat/completions）</option>
+                <option value="anthropic">Anthropic 兼容（/messages）</option>
+                <option value="openai">OpenAI Responses（/responses）</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="kp-url-grid">
+            <label class="field">
+              <span>上游 API 地址（Base URL）</span>
+              <input id="kp-upstream-url" name="upstreamBaseUrl" class="mono-input" placeholder="https://api.deepseek.com/v1" required>
+            </label>
+            <label class="field">
+              <span>429 冷却（分钟）</span>
               <input id="kp-cooldown-min" name="cooldownMin" type="number" min="1" max="1440" value="60" required>
             </label>
           </div>
-          <label class="field">
-            <span>上游 API 地址（Base URL）</span>
-            <input id="kp-upstream-url" name="upstreamBaseUrl" class="mono-input" placeholder="https://opencode.ai/inference/go/openai/v1" required>
-          </label>
         </div>
 
         <div class="form-section">
           <div class="kp-list-head">
-            <span class="field-hint">按从上到下顺序优先使用；触发 429 自动无感切到下一个可用 Key</span>
+            <span class="field-hint">API Key 池：按顺序优先使用；触发 429 自动无感切到下一个可用 Key</span>
             <button id="kp-add-key" class="btn btn-subtle" type="button">+ 添加 Key</button>
           </div>
           <div id="key-proxy-list" class="kp-list"></div>
+        </div>
+
+        <div class="form-section">
+          <div class="kp-list-head">
+            <span class="field-hint">可用模型（每行一个，可用 <code>模型ID | 显示别名</code>；保存后自动进入 OpenCode 模型列表）</span>
+            <button id="kp-fetch-models" class="btn btn-subtle" type="button">拉取模型列表</button>
+          </div>
+          <div id="kp-fetched-picker" class="kp-fetched-picker" hidden>
+            <div class="kp-fetched-bar">
+              <input id="kp-fetched-filter" type="search" placeholder="筛选模型，如 claude / deepseek / gpt…">
+              <span id="kp-fetched-summary" class="field-hint"></span>
+              <button id="kp-import-fetched" class="btn btn-primary" type="button">导入已选</button>
+              <button id="kp-close-fetched" class="btn btn-ghost" type="button">收起</button>
+            </div>
+            <div id="kp-fetched-list" class="kp-fetched-list"></div>
+          </div>
+          <textarea id="kp-models-input" class="mono-input kp-models-textarea" rows="4" placeholder="opencode-go 可留空沿用内置列表；第三方供应商请点击右上角「拉取模型列表」或手动逐行填写，例如：&#10;deepseek-chat | DeepSeek V3&#10;claude-sonnet-4-5 | Claude Sonnet 4.5"></textarea>
         </div>
 
         <p id="key-proxy-notice" class="dialog-error" role="status"></p>

@@ -16,7 +16,7 @@ const configFields = {
   extra_config_json: {
     type: ['object', 'null'],
     description: 'opencode-ssh 需要 sshHost，可选 remoteBin、useKeyProxy（启用本机密钥代理）、' +
-      'keyProxyProvider（默认 opencode-go）、standaloneCli（启用 OpenCode v2 独立运行模式）；本机 opencode 引擎使用 opencode-go 模型时自动接入本机密钥代理池（可设 useKeyProxy: false 关闭）。',
+      'keyProxyProvider（默认按模型前缀推断，否则 opencode-go）、standaloneCli（启用 OpenCode v2 独立运行模式）；本机 opencode 引擎使用 opencode-go 或已配置的第三方供应商模型时自动接入本机密钥代理池（可设 useKeyProxy: false 关闭）。',
   },
 };
 const scheduleFields = {

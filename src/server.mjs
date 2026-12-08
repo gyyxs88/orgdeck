@@ -445,16 +445,34 @@ export function createHubServer({
     };
   }
 
+  function withCustomOpenCodeModels(options) {
+    const custom = keyProxy.getCustomModels();
+    if (!custom.length || !options) return options;
+    const merge = list => {
+      const merged = new Map();
+      for (const item of custom) merged.set(item.id, { id: item.id, label: item.label });
+      for (const item of list ?? []) {
+        if (!merged.has(item.id)) merged.set(item.id, item);
+      }
+      return [...merged.values()];
+    };
+    return {
+      ...options,
+      ...(options.opencode ? { opencode: { ...options.opencode, models: merge(options.opencode.models) } } : {}),
+      ...(options['opencode-ssh'] ? { 'opencode-ssh': { ...options['opencode-ssh'], models: merge(options['opencode-ssh'].models) } } : {}),
+    };
+  }
+
   async function loadEngineOptions(refresh = false, upgradedEngine) {
     if (cliEngines.some(engine => engine !== upgradedEngine &&
         (scheduler.isEnginePaused(engine) || cliManager.isUpgrading?.(engine)))) {
-      return cachedEngineOptions ?? engineOptionsWithoutProbes();
+      return withCustomOpenCodeModels(cachedEngineOptions ?? engineOptionsWithoutProbes());
     }
     loadingEngineOptions ??= Promise.resolve().then(() => engineOptions(refresh)).then(options => {
       cachedEngineOptions = options;
       return options;
     }).finally(() => { loadingEngineOptions = undefined; });
-    return loadingEngineOptions;
+    return withCustomOpenCodeModels(await loadingEngineOptions);
   }
 
   async function upgradeEngine(engine) {
@@ -1272,6 +1290,9 @@ export function createHubServer({
         await keyProxy.saveProviders(providers);
         return reply(res, 200, keyProxy.getStatus());
       }
+    }
+    if (method === 'POST' && pathname === '/api/key-proxy/fetch-models') {
+      return reply(res, 200, await keyProxy.fetchUpstreamModels(await readBody(req)));
     }
     if (pathname === '/api/feishu') {
       if (method === 'GET') return reply(res, 200, feishu.getStatus());
