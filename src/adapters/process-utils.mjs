@@ -1,12 +1,16 @@
 import { spawn } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const windows = process.platform === 'win32';
 export const hubMcpArgs = [fileURLToPath(new URL('../mcp-server.mjs', import.meta.url))];
-export const hubMcpArgsFor = agent => agent?.role === 'worker' ? [...hubMcpArgs, '--worker'] : hubMcpArgs;
+export const hubMcpArgsFor = (agent, hubContext = null) => {
+  if (hubContext?.scope === 'approval') return [...hubMcpArgs, '--approval'];
+  return agent?.role === 'worker' ? [...hubMcpArgs, '--worker'] : hubMcpArgs;
+};
 export const hubEnvNames = ['AGENT_HUB_URL', 'AGENT_HUB_TOKEN', 'AGENT_HUB_CALLER_ID', 'AGENT_HUB_CALLER_RUN_ID'];
 const isFile = candidate => statSync(candidate, { throwIfNoEntry: false })?.isFile();
 
@@ -33,6 +37,38 @@ export function resolveCommand(command, cwd = process.cwd(), env = process.env) 
   return command;
 }
 
+const codexWinTargets = {
+  x64: { pkg: '@openai/codex-win32-x64', triple: 'x86_64-pc-windows-msvc' },
+  arm64: { pkg: '@openai/codex-win32-arm64', triple: 'aarch64-pc-windows-msvc' },
+};
+
+export function resolveCodexNativeBinary(script) {
+  if (!windows || typeof script !== 'string') return null;
+  if (!/[\\/]@openai[\\/]codex[\\/]bin[\\/]codex\.js$/i.test(script)) return null;
+  const target = codexWinTargets[process.arch];
+  if (!target) return null;
+  const packageRoot = dirname(dirname(script));
+  let executable = null;
+  try {
+    const req = createRequire(script);
+    const pkgJson = req.resolve(target.pkg + '/package.json');
+    const candidate = join(dirname(pkgJson), 'vendor', target.triple, 'bin', 'codex.exe');
+    if (isFile(candidate)) executable = candidate;
+  } catch { /* fall back to vendored layout check */ }
+  if (!executable) {
+    const vendored = join(packageRoot, 'vendor', target.triple, 'bin', 'codex.exe');
+    if (isFile(vendored)) executable = vendored;
+  }
+  if (!executable) return null;
+  let canonicalRoot = packageRoot;
+  try { canonicalRoot = realpathSync(packageRoot); } catch { /* keep lexical path */ }
+  const envOverrides = { CODEX_MANAGED_PACKAGE_ROOT: canonicalRoot };
+  if (/[\\/]node_modules[\\/]/i.test(canonicalRoot) && !/[\\/](?:\.pnpm|bun)[\\/]/i.test(canonicalRoot)) {
+    envOverrides.CODEX_MANAGED_BY_NPM = '1';
+  }
+  return { command: executable, envOverrides };
+}
+
 export function resolveNpmShim(command, env = process.env) {
   if (!/\.cmd$/i.test(command) || !isFile(command)) return null;
   const shim = readFileSync(command, 'utf8');
@@ -47,6 +83,8 @@ export function resolveNpmShim(command, env = process.env) {
   if (!entry) return null;
   const script = join(dir, ...entry.split(/[\\/]/));
   if (!isFile(script)) return null;
+  const codexNative = resolveCodexNativeBinary(script);
+  if (codexNative) return codexNative;
   const bundledNode = join(dir, 'node.exe');
   const node = isFile(bundledNode) ? bundledNode : resolveCommand('node', dir, env);
   return { command: node === 'node' ? process.execPath : node, script };
@@ -63,7 +101,11 @@ function escapeCmdArg(value) {
 }
 
 export function spawnPiped(command, args, { cwd, env = process.env }) {
-  const childEnv = { ...env };
+  const childEnv = {};
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (k.toUpperCase() === 'ORGDECK_APPROVAL_ADMIN_TOKEN') continue;
+    childEnv[k] = v;
+  }
   const options = { cwd, env: childEnv, windowsHide: true, detached: !windows, stdio: 'pipe' };
   if (windows) {
     command = resolveCommand(command, cwd, env);
@@ -71,6 +113,7 @@ export function spawnPiped(command, args, { cwd, env = process.env }) {
     if (shim) {
       command = shim.command;
       if (shim.script) args = [shim.script, ...args];
+      if (shim.envOverrides) Object.assign(childEnv, shim.envOverrides);
     }
     if (/\.(cmd|bat)$/i.test(command)) {
       // Batch shims expand %* again. Embedded quotes can expose shell metacharacters on that pass.

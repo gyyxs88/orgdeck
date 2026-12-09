@@ -255,10 +255,14 @@ export class RemoteAccessManager {
     return timingSafeEqual(Buffer.from(parts[2], 'hex'), Buffer.from(expected, 'hex'));
   }
 
-  isAuthenticated(req) {
-    if (isDirectLocalRequest(req)) return true;
+  hasVerifiedSession(req) {
     const cookies = parseCookies(req.headers?.cookie);
     return this.#verifyToken(cookies[cookieName]);
+  }
+
+  isAuthenticated(req) {
+    if (isDirectLocalRequest(req)) return true;
+    return this.hasVerifiedSession(req);
   }
 
   isAllowedRemoteHost(host) {

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { closeSync, mkdirSync, openSync, writeSync } from 'node:fs';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createAdapterFactory } from './adapters/index.mjs';
 import { killProcessTree, readLines, readNdjson, settlesWithin } from './adapters/process-utils.mjs';
@@ -244,6 +245,15 @@ export class AgentScheduler {
     if (active.stopping || signal?.aborted || this.activeRuns.get(agent.id) !== active) return Promise.resolve(null);
     // An approval or question means the model has already requested a tool interaction.
     active.hasModelActivity = true;
+    const autoHit = this.#approvalHooks.tryAutoApproveInteraction?.(agent, kind, params, validateResponse);
+    if (autoHit) {
+      this.#record(active, 'interaction_auto_approved', {
+        kind, method, rule_id: autoHit.rule.id, rule_note: autoHit.rule.note ?? null,
+        matched: autoHit.matched, response: autoHit.response,
+      });
+      active.resetNoOutputTimer?.();
+      return Promise.resolve(autoHit.response);
+    }
     active.pauseNoOutputTimer?.();
     const info = {
       id: randomUUID(), agent_id: agent.id, agent_name: agent.name, agent_role: agent.role, agent_engine: agent.engine,
@@ -273,8 +283,24 @@ export class AgentScheduler {
     for (const entry of this.pendingInteractions.values()) if (entry.active === active) entry.cancel();
   }
 
-  async steerAgent(agentId, prompt, attachmentIds = [], expectedRunId = null) {
-    if (!this.db.getAgent(agentId)) throw new HubError(404, 'NOT_FOUND', '角色不存在');
+  #formatReplyQuotePrefix(replyRef, { isRemote = false } = {}) {
+    if (!replyRef) return '';
+    const rawBody = (typeof replyRef.final_text === 'string' && replyRef.final_text.trim())
+      ? replyRef.final_text.trim()
+      : String(replyRef.prompt ?? '').trim();
+    const maxChars = 800;
+    const excerpt = rawBody.length > maxChars ? rawBody.slice(0, maxChars) + '…（节选）' : rawBody;
+    const quoted = excerpt ? excerpt.split(/\r?\n/).map(line => '> ' + line).join('\n') : '> （无正文内容）';
+    const ts = (replyRef.finished_at || replyRef.created_at || '').slice(0, 19).replace('T', ' ');
+    const hint = isRemote
+      ? '（老板正在专门针对上述这条历史回复追问或指示，请直接围绕该条内容作答。）'
+      : `（老板正在专门针对上述这条历史回复追问或指示；若节选不够完整，可按需调用 read_run(runId: "${replyRef.id}") 查看完整原文。）`;
+    return `【引用回复历史轮次（runId: ${replyRef.id}｜时间: ${ts || '未知'}｜来源: ${replyRef.source}）】\n${quoted}\n${hint}\n\n`;
+  }
+
+  async steerAgent(agentId, prompt, attachmentIds = [], expectedRunId = null, replyToRunId = null) {
+    const agent = this.db.getAgent(agentId);
+    if (!agent) throw new HubError(404, 'NOT_FOUND', '角色不存在');
     const notRunning = () => new HubError(409, 'NOT_RUNNING', '角色没有运行中的轮次');
     const active = this.activeRuns.get(agentId);
     if (!active || active.stopping) throw notRunning();
@@ -282,15 +308,35 @@ export class AgentScheduler {
       throw new HubError(409, 'TURN_CHANGED', '目标轮次已切换，未发送插话');
     }
     if (!active.steer) throw new HubError(400, 'STEER_UNSUPPORTED', '当前引擎不支持中途插话');
+    let replyRef = null;
+    if (replyToRunId) {
+      replyRef = this.db.getRun(replyToRunId);
+      if (!replyRef || replyRef.agent_id !== agentId) {
+        throw new HubError(404, 'NOT_FOUND', '引用的历史轮次不存在');
+      }
+    }
     const { imagePaths, fileAttachments } = this.#resolveAttachments(attachmentIds);
-    const effectiveSteer = this.#appendFileAttachments(prompt, fileAttachments);
+    const replyPrefix = this.#formatReplyQuotePrefix(replyRef, { isRemote: agent.engine === 'opencode-ssh' });
+    const effectiveSteer = replyPrefix + this.#appendFileAttachments(prompt, fileAttachments);
     try {
       await active.steer(effectiveSteer, imagePaths);
     } catch (error) {
       if (active.stopping || this.activeRuns.get(agentId) !== active) throw notRunning();
       throw new HubError(502, 'STEER_FAILED', error.message);
     }
-    this.#record(active, 'steer', { text: prompt, attachments: attachmentIds });
+    const replyPreview = replyRef
+      ? ((replyRef.final_text?.trim() || replyRef.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 160))
+      : null;
+    this.#record(active, 'steer', {
+      text: prompt,
+      attachments: attachmentIds,
+      ...(replyRef ? {
+        reply_to_run_id: replyRef.id,
+        reply_to_source: replyRef.source,
+        reply_to_created_at: replyRef.finished_at ?? replyRef.created_at,
+        reply_to_preview: replyPreview,
+      } : {}),
+    });
     active.resetNoOutputTimer?.();
     return { ok: true, runId: active.run.id };
   }
@@ -337,7 +383,7 @@ export class AgentScheduler {
 
   #acceptTask(agentId, prompt, {
     idempotencyKey, queue = false, source = 'user', parentRunId = null, chainDepth = 0, attachmentIds = [], priority = 0,
-    sessionMode = 'continue', topicId = null,
+    sessionMode = 'continue', topicId = null, replyToRunId = null,
   } = {}) {
     const agent = this.db.getAgent(agentId);
     if (!agent) throw new HubError(404, 'NOT_FOUND', '角色不存在');
@@ -345,13 +391,20 @@ export class AgentScheduler {
     if (agent.engine === 'opencode-ssh' && attachmentIds.length) {
       throw new HubError(400, 'REMOTE_ATTACHMENTS_UNSUPPORTED', 'opencode-ssh 暂不支持接收本机文件或图片附件');
     }
+    if (replyToRunId !== null && replyToRunId !== undefined) {
+      const refRun = this.db.getRun(replyToRunId);
+      if (!refRun || refRun.agent_id !== agentId) {
+        throw new HubError(404, 'NOT_FOUND', '引用的历史轮次不存在');
+      }
+    }
     const attachments_json = attachmentIds.length ? JSON.stringify(attachmentIds) : null;
     if (idempotencyKey) {
       const existing = this.db.findRunByKey(idempotencyKey);
       if (existing) {
         if (existing.agent_id !== agentId || existing.prompt !== prompt || existing.source !== source ||
             existing.attachments_json !== attachments_json || existing.session_mode !== sessionMode ||
-            (existing.topic_id ?? null) !== (topicId ?? null)) {
+            (existing.topic_id ?? null) !== (topicId ?? null) ||
+            (existing.reply_to_run_id ?? null) !== (replyToRunId ?? null)) {
           throw new HubError(409, 'IDEMPOTENCY_CONFLICT', '幂等键已用于另一条消息');
         }
         return { run: existing, duplicate: true };
@@ -371,7 +424,7 @@ export class AgentScheduler {
     const run = this.db.createRun({
       agent_id: agentId, prompt, source, idempotency_key: idempotencyKey,
       parent_run_id: parentRunId, chain_depth: chainDepth, attachments_json, priority, session_mode: sessionMode,
-      topic_id: topicId,
+      topic_id: topicId, reply_to_run_id: replyToRunId ?? null,
       status: needsApproval ? 'pending_approval' : 'queued',
       ...(routing && { approval_assignee_id: routing.assignee_agent_id, escalation_trail_json: '[]' }),
     });
@@ -480,6 +533,7 @@ export class AgentScheduler {
         const interrupted = active.interrupt();
         this.#cancelInteractions(active);
         await interrupted;
+        if (active.finalizing) await active.done;
       } else if (active.child?.pid) await killProcessTree(active.child.pid);
     } catch (error) {
       if (active.abandoned) return active.run;
@@ -597,17 +651,20 @@ export class AgentScheduler {
   }
 
   warnRun(run, code, message) {
-    const event = this.db.appendEvent(run, this.db.nextEventSeq(run.id), 'error', { code, message });
-    this.#publish(event);
+    const payload = { code, message };
+    const event = this.db.appendEvent(run, this.db.nextEventSeq(run.id), 'error', payload);
+    this.#publish({ ...event, payload });
   }
 
   #publish(event) {
-    this.#stream.emit('event', { ...event, payload: event.payload ?? JSON.parse(event.payload_json) });
+    const { payload_json, ...rest } = event;
+    this.#stream.emit('event', { ...rest, payload: event.payload ?? JSON.parse(payload_json) });
   }
 
   #record(active, type, payload) {
     if (active.abandoned) return;
-    this.#publish(this.db.appendEvent(active.run, ++active.seq, type, payload));
+    const event = this.db.appendEvent(active.run, ++active.seq, type, payload);
+    this.#publish({ ...event, payload });
   }
 
   #recordUsage(agent, active, rawUsage) {
@@ -760,7 +817,15 @@ export class AgentScheduler {
   async #execute(agent, active, logPath) {
     // Let sendTask return the running row even if opening the log or starting the CLI fails.
     await Promise.resolve();
-    let fd;
+    let logOpen = false;
+    let logCreated = false;
+    let logErrored = false;
+    let logTruncated = false;
+    let logDroppedLines = 0;
+    let logQueue = [];
+    let logQueueBytes = 0;
+    let logFlushTimer = null;
+    let logInFlight = null;
     let exitCode = null;
     let sessionId;
     let failure;
@@ -768,22 +833,82 @@ export class AgentScheduler {
     let lastStderr;
     let final;
     let interrupted;
-    const logWrite = line => {
-      if (fd !== undefined) writeSync(fd, line + '\n');
+    const flushLogAsync = () => {
+      if (logFlushTimer) { clearTimeout(logFlushTimer); logFlushTimer = null; }
+      if (logInFlight || !logQueue.length || logErrored) return;
+      const chunk = logQueue.join('');
+      logQueue = [];
+      logQueueBytes = 0;
+      const writeChunk = !logCreated
+        ? (logCreated = true, appendFile(logPath, chunk, 'utf8'))
+        : appendFile(logPath, chunk, 'utf8');
+      logInFlight = writeChunk.catch(error => {
+        logErrored = true;
+        console.error('[Scheduler] logWrite failed:', error.message);
+      }).finally(() => {
+        logInFlight = null;
+        if (logOpen && logQueue.length && !logErrored) flushLogAsync();
+      });
     };
-    const closeLog = () => {
-      if (fd === undefined) return;
-      closeSync(fd);
-      fd = undefined;
+    const logWrite = line => {
+      if (!logOpen || logErrored) return;
+      const entry = line + '\n';
+      if (logQueueBytes + entry.length > 8 * 1024 * 1024) {
+        logTruncated = true;
+        logDroppedLines++;
+        return;
+      }
+      logQueue.push(entry);
+      logQueueBytes += entry.length;
+      if (logQueueBytes >= 64 * 1024) {
+        flushLogAsync();
+      } else if (!logFlushTimer && !logInFlight) {
+        logFlushTimer = setTimeout(flushLogAsync, 50);
+        logFlushTimer.unref?.();
+      }
+    };
+    const flushLogSyncTail = () => {
+      if (logFlushTimer) { clearTimeout(logFlushTimer); logFlushTimer = null; }
+      if (logTruncated || logErrored) {
+        logQueue.push(JSON.stringify({
+          stream: 'system',
+          log_truncated: logTruncated,
+          dropped_lines: logDroppedLines,
+          log_errored: logErrored,
+        }) + '\n');
+      }
+      const chunk = logQueue.join('');
+      logQueue = [];
+      logQueueBytes = 0;
+      try {
+        if (!logCreated) {
+          logCreated = true;
+          writeFileSync(logPath, chunk, 'utf8');
+        } else if (chunk) {
+          appendFileSync(logPath, chunk, 'utf8');
+        }
+      } catch (error) {
+        console.error('[Scheduler] closeLog failed:', error.message);
+      }
+    };
+    const closeLog = ({ wait = true } = {}) => {
+      if (!logOpen) return null;
+      logOpen = false;
+      if (logFlushTimer) { clearTimeout(logFlushTimer); logFlushTimer = null; }
+      if (logInFlight && wait) {
+        return settlesWithin(logInFlight, 2000).finally(() => flushLogSyncTail());
+      }
+      if (!logInFlight) flushLogSyncTail();
+      return null;
     };
     active.abandon = () => {
       active.abandoned = true;
       active.pauseNoOutputTimer?.();
-      closeLog();
+      closeLog({ wait: false });
       this.#finish(agent.id, active, { exitCode, sessionId, interrupted: true });
     };
     try {
-      fd = openSync(logPath, 'w');
+      logOpen = true;
       if (!active.stopping) {
         const isCompact = active.run.source === 'compact';
         if ((active.run.source === 'handoff' || isCompact) && !agent.session_id) throw new Error(noActiveSession);
@@ -827,7 +952,9 @@ export class AgentScheduler {
           ? `【持续议题续聊：${topic.title}（topicId: ${topic.id}）】\n` +
             '（老板正在该持续议题下与你继续沟通；若有新进展/待讨论焦点请调 manage_topic(action: "update") 更新，若已达成明确结论或无需再跟进请调 manage_topic(action: "resolve") 结项。）\n\n'
           : '';
-        const taskPrompt = topicPrefix + this.#appendFileAttachments(active.run.prompt, fileAttachments);
+        const replyRef = active.run.reply_to_run_id ? this.db.getRun(active.run.reply_to_run_id) : null;
+        const replyPrefix = this.#formatReplyQuotePrefix(replyRef, { isRemote: agent.engine === 'opencode-ssh' });
+        const taskPrompt = topicPrefix + replyPrefix + this.#appendFileAttachments(active.run.prompt, fileAttachments);
         const effectivePrompt = isCompact
           ? active.run.prompt
           : (promptSections.length ? [...promptSections, '【本轮任务】\n' + taskPrompt].join('\n\n') : taskPrompt);
@@ -1033,15 +1160,30 @@ export class AgentScheduler {
     } catch (error) {
       failure = error.message;
     } finally {
-      closeLog();
+      active.finalizing = true;
+      const pendingFlush = closeLog({ wait: true });
+      if (pendingFlush) await pendingFlush;
     }
     this.#finish(agent.id, active, { exitCode, failure, sessionId, final, interrupted });
+  }
+
+  #persistTerminalWithRetry(work) {
+    let lastError;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return work();
+      } catch (error) {
+        lastError = error;
+        const msg = String(error?.message ?? '');
+        if (!/SQLITE_BUSY|database is locked|SQLITE_LOCKED/i.test(msg)) throw error;
+      }
+    }
+    throw lastError;
   }
 
   #finish(agentId, active, { exitCode = null, failure, sessionId, final, interrupted }) {
     if (active.parallel) {
       if (this.activeApprovals.get(active.run.id) !== active) return;
-      this.#cancelInteractions(active);
       const status = active.stopping || interrupted ? 'stopped' : failure ? 'failed' : 'completed';
       const errorMessage = status === 'failed' ? failure : null;
       const written = [];
@@ -1050,37 +1192,59 @@ export class AgentScheduler {
       const finishedAt = new Date().toISOString();
       const otherActive = this.activeRuns.has(agentId) ||
         this.#activeApprovalsFor(agentId).some(other => other !== active);
-      const run = this.db.transaction(() => {
-        const updated = this.db.updateRun(active.run.id, {
-          status, exit_code: exitCode, final_text: status === 'completed' ? final?.text ?? null : null,
-          error_message: errorMessage, finished_at: finishedAt,
-          ...usage,
-        });
-        const currentAgent = this.db.getAgent(agentId);
-        let agentStatus = currentAgent?.status ?? 'idle';
-        if (!otherActive && currentAgent && currentAgent.status === 'running') {
-          agentStatus = 'idle';
-          this.db.updateAgent(agentId, { status: 'idle' });
+      let run = null;
+      try {
+        try { this.#cancelInteractions(active); } catch (cancelErr) {
+          console.error('[Scheduler] failed to cancel parallel interactions:', cancelErr);
         }
-        if (status === 'completed' && final) {
-          written.push(this.db.appendEvent(updated, ++active.seq, 'final', final));
-        } else if (errorMessage) {
-          written.push(this.db.appendEvent(updated, ++active.seq, 'error', { message: errorMessage, fatal: true }));
+        const baseSeq = active.seq;
+        run = this.#persistTerminalWithRetry(() => this.db.transaction(() => {
+          written.length = 0;
+          let seq = baseSeq;
+          const updated = this.db.updateRun(active.run.id, {
+            status, exit_code: exitCode, final_text: status === 'completed' ? final?.text ?? null : null,
+            error_message: errorMessage, finished_at: finishedAt,
+            ...usage,
+          });
+          const currentAgent = this.db.getAgent(agentId);
+          let agentStatus = currentAgent?.status ?? 'idle';
+          if (!otherActive && currentAgent && currentAgent.status === 'running') {
+            agentStatus = 'idle';
+            this.db.updateAgent(agentId, { status: 'idle' });
+          }
+          if (status === 'completed' && final) {
+            written.push({ ...this.db.appendEvent(updated, ++seq, 'final', final), payload: final });
+          } else if (errorMessage) {
+            const errPayload = { message: errorMessage, fatal: true };
+            written.push({ ...this.db.appendEvent(updated, ++seq, 'error', errPayload), payload: errPayload });
+          }
+          const stPayload = { status, agentStatus };
+          written.push({ ...this.db.appendEvent(updated, ++seq, 'status', stPayload), payload: stPayload });
+          active.seq = seq;
+          return updated;
+        }));
+      } catch (error) {
+        written.length = 0;
+        console.error('[Scheduler] failed to persist parallel approval terminal state:', error);
+        try {
+          run = this.db.updateRun(active.run.id, {
+            status: 'failed', error_message: errorMessage || error?.message || '终态落库失败', finished_at: finishedAt,
+          });
+        } catch {
+          run = { ...active.run, status: 'failed', error_message: errorMessage || error?.message || '终态落库失败', finished_at: finishedAt };
         }
-        written.push(this.db.appendEvent(updated, ++active.seq, 'status', { status, agentStatus }));
-        return updated;
-      });
+      } finally {
+        this.activeApprovals.delete(active.run.id);
+        if (active.sessionKey) void this.evictSession(active.sessionKey).catch(console.error);
+      }
       active.run = run;
       for (const event of written) this.#publish(event);
-      this.activeApprovals.delete(active.run.id);
-      if (active.sessionKey) void this.evictSession(active.sessionKey).catch(console.error);
       if (!active.stopAll) this.#startNextApprovals(agentId);
       this.#stream.emit('finished', run, status === 'stopped' && active.stopAll);
       return;
     }
 
     if (this.activeRuns.get(agentId) !== active) return;
-    this.#cancelInteractions(active);
     const status = active.stopping || interrupted ? 'stopped' : failure ? 'failed' : 'completed';
     const hasParallel = this.#activeApprovalsFor(agentId).length > 0;
     const agentStatus = status === 'failed' ? 'error' : (hasParallel ? 'running' : 'idle');
@@ -1091,50 +1255,73 @@ export class AgentScheduler {
     const contextUsage = status === 'completed' ? extractContextUsage(final?.usage) : {};
     const saveSession = status === 'completed' || (status === 'stopped' && active.hasModelActivity);
     const finishedAt = new Date().toISOString();
-    const run = this.db.transaction(() => {
-      const updated = this.db.updateRun(active.run.id, {
-        status, exit_code: exitCode, final_text: status === 'completed' ? final?.text ?? null : null,
-        error_message: errorMessage, finished_at: finishedAt,
-        ...usage,
-      });
-      const agentPatch = { status: agentStatus, last_error: errorMessage };
-      if (updated.source === 'handoff') {
-        const summary = status === 'completed' && final?.text?.trim();
-        if (summary) Object.assign(agentPatch, {
-          handoff_summary: summary, handoff_updated_at: finishedAt, handoff_pending: 1,
-          session_id: null, session_turns: 0, session_input_tokens: 0, session_context_window: 0,
+    let run = null;
+    try {
+      try { this.#cancelInteractions(active); } catch (cancelErr) {
+        console.error('[Scheduler] failed to cancel interactions:', cancelErr);
+      }
+      const baseSeq = active.seq;
+      run = this.#persistTerminalWithRetry(() => this.db.transaction(() => {
+        written.length = 0;
+        let seq = baseSeq;
+        const updated = this.db.updateRun(active.run.id, {
+          status, exit_code: exitCode, final_text: status === 'completed' ? final?.text ?? null : null,
+          error_message: errorMessage, finished_at: finishedAt,
+          ...usage,
         });
-      } else if (updated.source === 'compact') {
-        if (status === 'completed') {
+        const agentPatch = { status: agentStatus, last_error: errorMessage };
+        if (updated.source === 'handoff') {
+          const summary = status === 'completed' && final?.text?.trim();
+          if (summary) Object.assign(agentPatch, {
+            handoff_summary: summary, handoff_updated_at: finishedAt, handoff_pending: 1,
+            session_id: null, session_turns: 0, session_input_tokens: 0, session_context_window: 0,
+          });
+        } else if (updated.source === 'compact') {
+          if (status === 'completed') {
+            Object.assign(agentPatch, {
+              ...(sessionId ? { session_id: sessionId } : {}),
+              ...(contextUsage.context_tokens != null ? { session_input_tokens: contextUsage.context_tokens } : {}),
+              ...(contextUsage.context_window != null ? { session_context_window: contextUsage.context_window } : {}),
+            });
+          }
+        } else if (updated.session_mode !== 'ephemeral' && saveSession) {
+          const latestAgent = this.db.getAgent(agentId);
           Object.assign(agentPatch, {
-            ...(sessionId ? { session_id: sessionId } : {}),
-            ...(contextUsage.context_tokens != null ? { session_input_tokens: contextUsage.context_tokens } : {}),
+            session_id: sessionId, session_turns: (latestAgent.session_turns ?? 0) + 1,
+            session_input_tokens: contextUsage.context_tokens ?? undefined,
             ...(contextUsage.context_window != null ? { session_context_window: contextUsage.context_window } : {}),
+            handoff_pending: 0,
+            switched_from_engine: null,
           });
         }
-      } else if (updated.session_mode !== 'ephemeral' && saveSession) {
-        const latestAgent = this.db.getAgent(agentId);
-        Object.assign(agentPatch, {
-          session_id: sessionId, session_turns: (latestAgent.session_turns ?? 0) + 1,
-          session_input_tokens: contextUsage.context_tokens ?? undefined,
-          ...(contextUsage.context_window != null ? { session_context_window: contextUsage.context_window } : {}),
-          handoff_pending: 0,
-          switched_from_engine: null,
-        });
+        this.db.updateAgent(agentId, agentPatch);
+        if (status === 'completed' && final) {
+          written.push({ ...this.db.appendEvent(updated, ++seq, 'final', final), payload: final });
+        } else if (errorMessage) {
+          const errPayload = { message: errorMessage, fatal: true };
+          written.push({ ...this.db.appendEvent(updated, ++seq, 'error', errPayload), payload: errPayload });
+        }
+        const stPayload = { status, agentStatus };
+        written.push({ ...this.db.appendEvent(updated, ++seq, 'status', stPayload), payload: stPayload });
+        active.seq = seq;
+        return updated;
+      }));
+    } catch (error) {
+      written.length = 0;
+      console.error('[Scheduler] failed to persist run terminal state:', error);
+      const fallbackErr = errorMessage || error?.message || '终态落库失败';
+      try {
+        run = this.db.updateRun(active.run.id, { status: 'failed', error_message: fallbackErr, finished_at: finishedAt });
+        this.db.updateAgent(agentId, { status: 'error', last_error: fallbackErr });
+      } catch {
+        run = { ...active.run, status: 'failed', error_message: fallbackErr, finished_at: finishedAt };
       }
-      this.db.updateAgent(agentId, agentPatch);
-      if (status === 'completed' && final) {
-        written.push(this.db.appendEvent(updated, ++active.seq, 'final', final));
-      } else if (errorMessage) {
-        written.push(this.db.appendEvent(updated, ++active.seq, 'error', { message: errorMessage, fatal: true }));
-      }
-      written.push(this.db.appendEvent(updated, ++active.seq, 'status', { status, agentStatus }));
-      return updated;
-    });
+    } finally {
+      this.#handoffAttempted.delete(active.run.id);
+      this.activeRuns.delete(agentId);
+    }
     active.run = run;
-    this.#handoffAttempted.delete(run.id);
     for (const event of written) this.#publish(event);
-    this.activeRuns.delete(agentId);
     if (!active.stopAll || !active.deferredRunId) this.#startNext(agentId, active.deferredRunId);
     this.#stream.emit('finished', run, status === 'stopped' && active.stopAll);
   }

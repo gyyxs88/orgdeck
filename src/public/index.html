@@ -337,6 +337,16 @@
         <p id="notice" class="notice-banner" role="status"></p>
         <form id="composer" class="composer-card">
           <div class="drop-overlay" aria-hidden="true">释放鼠标以添加文件或图片附件</div>
+          <div id="reply-banner" class="reply-banner" hidden>
+            <span class="reply-banner-bar" aria-hidden="true"></span>
+            <div class="reply-banner-body">
+              <div id="reply-banner-meta" class="reply-banner-meta"></div>
+              <div id="reply-banner-text" class="reply-banner-text"></div>
+            </div>
+            <button id="cancel-reply" class="icon-btn reply-banner-close" type="button" title="取消引用回复 (Esc)" aria-label="取消引用回复">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
           <div id="draft-images" class="images draft-images" hidden></div>
           <textarea id="prompt" aria-label="消息输入" placeholder="输入指令或消息… 支持 Ctrl+V 粘贴截图、拖拽文件或图片" rows="2"></textarea>
           <div class="composer-bar">

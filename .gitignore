@@ -7,3 +7,4 @@ config.cmd
 VERSION.json
 .DS_Store
 Thumbs.db
+AGENTS.md

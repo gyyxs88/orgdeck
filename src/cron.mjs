@@ -17,12 +17,17 @@ export function runCheckCommand(command, { cwd, timeoutMs = defaultCheckTimeoutS
       reject(new Error('巡检脚本工作目录不存在：' + cwd));
       return;
     }
+    const childEnv = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (k.toUpperCase() === 'ORGDECK_APPROVAL_ADMIN_TOKEN') continue;
+      childEnv[k] = v;
+    }
     const child = spawn(command, {
       cwd: cwd || process.cwd(),
       shell: true,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+      env: { ...childEnv, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
     });
     let stdout = '';
     let stderr = '';
@@ -159,26 +164,47 @@ export function parseCron(expression) {
 export class CronService {
   #timer;
   #ticking = false;
+  #stopped = false;
   #runningChecks = new Set();
+  #inFlightChecks = new Set();
 
-  constructor(db, scheduler, { intervalMs = 15000, now = () => new Date(), enabled = true, runCheck = runCheckCommand } = {}) {
+  constructor(db, scheduler, {
+    intervalMs = 15000, now = () => new Date(), enabled = true, runCheck = runCheckCommand, maxConcurrentChecks = 8,
+  } = {}) {
     this.db = db;
     this.scheduler = scheduler;
     this.intervalMs = intervalMs;
     this.now = now;
     this.enabled = enabled;
     this.runCheck = runCheck;
+    this.maxConcurrentChecks = Math.max(1, maxConcurrentChecks);
   }
 
   start() {
+    this.#stopped = false;
     if (!this.enabled || this.#timer) return;
     this.#timer = setInterval(() => this.tick().catch(console.error), this.intervalMs);
     this.#timer.unref?.();
   }
 
   stop() {
+    this.#stopped = true;
     clearInterval(this.#timer);
     this.#timer = undefined;
+  }
+
+  async drain(timeoutMs = 3000) {
+    this.stop();
+    if (!this.#inFlightChecks.size) return;
+    let timer;
+    try {
+      await Promise.race([
+        Promise.allSettled([...this.#inFlightChecks]),
+        new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); timer.unref?.(); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   #resolveCheckCwd(schedule) {
@@ -193,42 +219,50 @@ export class CronService {
     }
     this.#runningChecks.add(schedule.id);
     const last_run_at = this.now().toISOString();
-    try {
-      const timeoutSec = Number(schedule.check_timeout_sec) > 0 ? Number(schedule.check_timeout_sec) : defaultCheckTimeoutSec;
-      const { stdout } = await this.runCheck(schedule.check_command, {
-        cwd: this.#resolveCheckCwd(schedule),
-        timeoutMs: timeoutSec * 1000,
-      });
-      const notify = schedule.notify_on_output !== 0;
-      if (notify && stdout) {
-        const prompt = formatCheckPrompt(schedule, stdout);
-        const { run } = this.scheduler.sendTask(schedule.agent_id, prompt, {
-          source: 'cron', queue: true,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-          sessionMode: schedule.session_mode ?? 'ephemeral',
+    const runPromise = (async () => {
+      try {
+        const timeoutSec = Number(schedule.check_timeout_sec) > 0 ? Number(schedule.check_timeout_sec) : defaultCheckTimeoutSec;
+        const { stdout } = await this.runCheck(schedule.check_command, {
+          cwd: this.#resolveCheckCwd(schedule),
+          timeoutMs: timeoutSec * 1000,
         });
+        if (this.#stopped) return { schedule, run: null, checkStatus: 'stopped', output: stdout };
+        const notify = schedule.notify_on_output !== 0;
+        if (notify && stdout) {
+          const prompt = formatCheckPrompt(schedule, stdout);
+          const { run } = this.scheduler.sendTask(schedule.agent_id, prompt, {
+            source: 'cron', queue: true,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            sessionMode: schedule.session_mode ?? 'ephemeral',
+          });
+          const updated = this.db.updateSchedule(schedule.id, {
+            ...extraFields,
+            last_run_at, last_run_id: run.id, last_check_status: 'notified', last_error: null,
+          });
+          return { schedule: updated, run, checkStatus: 'notified', output: stdout };
+        }
+        const checkStatus = notify ? 'skipped' : 'ok';
         const updated = this.db.updateSchedule(schedule.id, {
           ...extraFields,
-          last_run_at, last_run_id: run.id, last_check_status: 'notified', last_error: null,
+          last_run_at, last_check_status: checkStatus, last_error: null,
         });
-        return { schedule: updated, run, checkStatus: 'notified', output: stdout };
+        return { schedule: updated, run: null, checkStatus, output: stdout };
+      } catch (error) {
+        if (this.#stopped) return { schedule, run: null, checkStatus: 'stopped', output: '' };
+        const message = error instanceof Error ? error.message : String(error);
+        this.db.updateSchedule(schedule.id, {
+          ...extraFields,
+          last_run_at, last_check_status: 'error', last_error: message,
+        });
+        throw error;
+      } finally {
+        this.#runningChecks.delete(schedule.id);
       }
-      const checkStatus = notify ? 'skipped' : 'ok';
-      const updated = this.db.updateSchedule(schedule.id, {
-        ...extraFields,
-        last_run_at, last_check_status: checkStatus, last_error: null,
-      });
-      return { schedule: updated, run: null, checkStatus, output: stdout };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.db.updateSchedule(schedule.id, {
-        ...extraFields,
-        last_run_at, last_check_status: 'error', last_error: message,
-      });
-      throw error;
-    } finally {
-      this.#runningChecks.delete(schedule.id);
-    }
+    })();
+    this.#inFlightChecks.add(runPromise);
+    const cleanup = () => this.#inFlightChecks.delete(runPromise);
+    runPromise.then(cleanup, cleanup);
+    return runPromise;
   }
 
   async tick(referenceDate = this.now()) {
@@ -237,6 +271,7 @@ export class CronService {
     try {
       const last_run_at = referenceDate.toISOString();
       const referenceTime = referenceDate.getTime();
+      const pendingChecks = [];
       for (const schedule of this.db.listEnabledSchedules()) {
         let fields = {};
         const isOneShot = Boolean(schedule.one_shot || schedule.cron_expr === '@once');
@@ -253,10 +288,12 @@ export class CronService {
               const idempotencyKey = 'once:' + schedule.id + ':' + Math.floor(dueTime / 1000);
               if (hasCheck) {
                 if (this.#runningChecks.has(schedule.id)) continue;
-                this.db.updateSchedule(schedule.id, { enabled: 0, next_run_at: null });
-                try {
-                  await this.#runCheckSchedule(schedule, { idempotencyKey });
-                } catch { /* error persisted to schedule.last_error */ }
+                pendingChecks.push({
+                  scheduleId: schedule.id,
+                  expectedUpdatedAt: schedule.updated_at,
+                  claimFields: { enabled: 0, next_run_at: null },
+                  idempotencyKey,
+                });
                 continue;
               }
               fields = { enabled: 0, last_run_at, next_run_at: null, last_error: null };
@@ -276,10 +313,12 @@ export class CronService {
               const idempotencyKey = 'cron:' + schedule.id + ':' + Math.floor(dueTime / minuteMs);
               if (hasCheck) {
                 if (this.#runningChecks.has(schedule.id)) continue;
-                this.db.updateSchedule(schedule.id, { next_run_at });
-                try {
-                  await this.#runCheckSchedule(schedule, { idempotencyKey });
-                } catch { /* error persisted to schedule.last_error */ }
+                pendingChecks.push({
+                  scheduleId: schedule.id,
+                  expectedUpdatedAt: schedule.updated_at,
+                  claimFields: { next_run_at },
+                  idempotencyKey,
+                });
                 continue;
               }
               fields = { last_run_at, next_run_at, last_error: null };
@@ -298,6 +337,24 @@ export class CronService {
         }
 
         this.db.updateSchedule(schedule.id, fields);
+      }
+
+      if (pendingChecks.length) {
+        let cursor = 0;
+        const workerCount = Math.min(this.maxConcurrentChecks, pendingChecks.length);
+        await Promise.all(Array.from({ length: workerCount }, async () => {
+          while (cursor < pendingChecks.length && !this.#stopped) {
+            const item = pendingChecks[cursor++];
+            if (this.#runningChecks.has(item.scheduleId)) continue;
+            const latest = this.db.getSchedule(item.scheduleId);
+            if (!latest || !latest.enabled || !latest.check_command?.trim()) continue;
+            if (latest.updated_at !== item.expectedUpdatedAt) continue;
+            this.db.updateSchedule(latest.id, item.claimFields);
+            try {
+              await this.#runCheckSchedule(latest, { idempotencyKey: item.idempotencyKey });
+            } catch { /* error persisted to schedule.last_error */ }
+          }
+        }));
       }
     } finally {
       this.#ticking = false;

@@ -292,7 +292,7 @@ test('read_run returns complete prompt and output with optional parsed events an
   assert.equal(withoutEvents.run.final_text, text);
   const detailed = await gmMcp.call('read_run', { runId, includeEvents: true });
   assert.deepEqual(detailed.run, withoutEvents.run);
-  assert.deepEqual(detailed.events, hub.db.listEvents(runId).map(event => ({ ...event, payload: JSON.parse(event.payload_json) })));
+  assert.deepEqual(detailed.events, hub.db.listEvents(runId).map(({ payload_json, ...event }) => ({ ...event, payload: JSON.parse(payload_json) })));
   assert.equal(detailed.events.find(event => event.type === 'final').payload.text, text);
   assert.deepEqual(await managerMcp.call('read_run', { runId, includeEvents: false }), withoutEvents);
 

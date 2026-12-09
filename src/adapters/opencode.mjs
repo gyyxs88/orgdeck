@@ -112,7 +112,7 @@ export class OpenCodeAdapter {
         if (hubContext) {
           merged.mcp = {
             ...config.mcp,
-            agent_hub: { type: 'local', command: [process.execPath, ...hubMcpArgsFor(agent)], enabled: true },
+            agent_hub: { type: 'local', command: [process.execPath, ...hubMcpArgsFor(agent, hubContext)], enabled: true },
           };
           env = hubEnvironment(hubContext, env);
         }

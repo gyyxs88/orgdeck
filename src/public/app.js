@@ -1,6 +1,6 @@
 import { FlowCanvas, formatElapsed, formatTokens } from './canvas.js';
 import { extractLocalFileLinks, renderMarkdown } from './markdown.js';
-import { buildTurnTimeline, extractRunDiagnostics, formatShortDuration, formatTabStatus, formatToolInput, formatToolOutput, isCommandTool, isTerminalRunStatus, resolveRunStatus, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
+import { buildTurnTimeline, extractRunDiagnostics, findBlobRefs, formatShortDuration, formatTabStatus, formatToolInput, formatToolOutput, isCommandTool, isTerminalRunStatus, resolveRunStatus, summarizeToolStatus, summarizeToolTitle } from './trace-utils.js';
 
 const $ = id => document.getElementById(id);
 const fields = ['model', 'effort', 'service_tier', 'permission_mode'];
@@ -28,6 +28,7 @@ const CHAT_PAGE_SIZE = 15;
 const AUTO_TRACE_RECENT_COUNT = 4;
 let runs = new Map();
 let events = new Map();
+let runEventRevs = new Map();
 let historyHasMore = false;
 let historyLoadingMore = false;
 let historyScrollPreserve = null;
@@ -41,6 +42,7 @@ let showResolvedTopics = false;
 let editing;
 let sending = false;
 let pendingMessage;
+let replyTarget = null;
 let engineOptions = {};
 let sshHosts = [];
 let draftImages = [];
@@ -65,7 +67,11 @@ let savingAgent = false;
 let savingSchedule = false;
 const retryingRuns = new Map();
 const expandedApprovals = new Set();
-const liveRunProgress = new Map();
+const liveRunProgress = new Map(); // Map<agentId, Map<runId, { runId, stepCount, note }>>
+const renderedTurnCache = new Map(); // Map<runId, { sig, node }>
+let agentsRefreshTimer = null;
+let chatStream = null;
+let chatStreamAgentId = null;
 
 function generateId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
@@ -578,6 +584,42 @@ function setChatConfigDrawerOpen(open) {
   if (btn) btn.classList.toggle('is-open', open);
 }
 
+function scheduleLoadAgents(delayMs = 120) {
+  if (agentsRefreshTimer) return;
+  agentsRefreshTimer = setTimeout(() => {
+    agentsRefreshTimer = null;
+    loadAgents().catch(err => notifyGlobal(err.message));
+  }, delayMs);
+}
+
+function closeChatStream() {
+  if (chatStream) {
+    try { chatStream.close(); } catch { /* ignore */ }
+    chatStream = null;
+    chatStreamAgentId = null;
+  }
+}
+
+function openChatStream(agentId) {
+  if (!agentId) return closeChatStream();
+  if (chatStream && chatStreamAgentId === agentId) return;
+  closeChatStream();
+  chatStreamAgentId = agentId;
+  let connectedOnce = false;
+  const sub = new EventSource('/api/events?agentId=' + encodeURIComponent(agentId));
+  sub.onopen = () => {
+    if (chatStream !== sub || agentId !== activeChatId || !$('chat-dialog').open) return;
+    if (connectedOnce) loadHistory().catch(report);
+    connectedOnce = true;
+  };
+  sub.onmessage = ({ data }) => {
+    if (chatStream !== sub || agentId !== activeChatId || !$('chat-dialog').open) return;
+    const event = JSON.parse(data);
+    handleChatStreamEvent(event);
+  };
+  chatStream = sub;
+}
+
 /* ---------- Chat Modal ---------- */
 function openChatModal(agentId) {
   if (activeChatId !== agentId) {
@@ -586,6 +628,8 @@ function openChatModal(agentId) {
     removeDraftImages(draftImages);
     runs = new Map();
     events = new Map();
+    runEventRevs = new Map();
+    renderedTurnCache.clear();
     historyHasMore = false;
     historyLoadingMore = false;
     historyScrollPreserve = null;
@@ -598,6 +642,7 @@ function openChatModal(agentId) {
     showResolvedTopics = false;
     setChatConfigDrawerOpen(false);
     closeChatSearch();
+    clearReplyTarget();
   }
   activeChatId = agentId;
   report();
@@ -605,6 +650,8 @@ function openChatModal(agentId) {
   renderChatToolbar();
   renderHistory();
   if (!$('chat-dialog').open) $('chat-dialog').showModal();
+  openChatStream(agentId);
+  scheduleLoadAgents();
   loadTopics().catch(() => {});
   loadHistory().catch(report);
 }
@@ -622,9 +669,11 @@ function bindBackdropClose(dialog, onClose = () => dialog.close()) {
 }
 
 function closeChatModal() {
+  closeChatStream();
   if ($('chat-dialog').open) $('chat-dialog').close();
 }
 
+$('chat-dialog').addEventListener('close', closeChatStream);
 $('close-chat').onclick = closeChatModal;
 bindBackdropClose($('chat-dialog'), closeChatModal);
 
@@ -761,6 +810,7 @@ function renderChatHeader(force = false) {
 function remember(event) {
   if (!events.has(event.run_id)) events.set(event.run_id, new Map());
   events.get(event.run_id).set(event.id, event);
+  runEventRevs.set(event.run_id, (runEventRevs.get(event.run_id) ?? 0) + 1);
 }
 
 function isFoldableRun(run, status = run.status) {
@@ -1218,11 +1268,92 @@ async function copyTextToClipboard(text) {
 
 const copyIconSvg = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 const checkIconSvg = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+const replyIconSvg = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
 
-function buildAnswerFooter(finishedAt, status, copyText) {
+function renderReplyBanner() {
+  const banner = $('reply-banner');
+  if (!banner) return;
+  if (!replyTarget) {
+    banner.hidden = true;
+    return;
+  }
+  const srcLabel = runSources[replyTarget.source] ?? replyTarget.source ?? '历史消息';
+  const timeLabel = replyTarget.createdAt ? formatChatTimestamp(replyTarget.createdAt) : '';
+  $('reply-banner-meta').textContent = ['回复', srcLabel, timeLabel].filter(Boolean).join(' · ');
+  $('reply-banner-text').textContent = replyTarget.preview || '（无文字摘要）';
+  banner.hidden = false;
+}
+
+function setReplyTarget(run, replyText = '') {
+  if (!run?.id) return;
+  const raw = (typeof replyText === 'string' && replyText.trim())
+    ? replyText
+    : (run.final_text?.trim() || run.prompt || '');
+  const flat = raw.replace(/\s+/g, ' ').trim();
+  replyTarget = {
+    runId: run.id,
+    source: run.source,
+    createdAt: run.finished_at ?? run.created_at ?? null,
+    preview: flat.length > 140 ? flat.slice(0, 140) + '…' : flat,
+  };
+  renderReplyBanner();
+  const promptEl = $('prompt');
+  if (promptEl && !promptEl.disabled) promptEl.focus();
+}
+
+function clearReplyTarget() {
+  if (!replyTarget) return;
+  replyTarget = null;
+  renderReplyBanner();
+}
+
+function jumpToRunInHistory(runId) {
+  if (!runId) return;
+  const history = $('history');
+  if (!history) return;
+  const selector = `article.turn[data-run-id="${typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(runId) : runId}"]`;
+  const target = history.querySelector(selector);
+  if (!target) {
+    report({ message: '引用的消息在更早历史中，可向上滚动加载或点击顶部搜索查看' }, 'notice', 'info');
+    setTimeout(() => { if ($('notice').textContent.includes('引用的消息在更早历史中')) report(); }, 2800);
+    return;
+  }
+  const parentFold = target.closest('details.turn-ephemeral-fold');
+  if (parentFold && !parentFold.open) parentFold.open = true;
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  target.classList.remove('is-reply-target');
+  void target.offsetWidth;
+  target.classList.add('is-reply-target');
+  setTimeout(() => target.classList.remove('is-reply-target'), 1800);
+}
+
+function buildReplyQuoteChip({ runId, source, createdAt, preview }) {
+  const localRef = runs.get(runId);
+  const resolvedSource = source ?? localRef?.source ?? null;
+  const resolvedTime = createdAt ?? localRef?.finished_at ?? localRef?.created_at ?? null;
+  const rawPreview = preview || localRef?.final_text?.trim() || localRef?.prompt || '';
+  const flat = rawPreview.replace(/\s+/g, ' ').trim();
+  const clipped = flat.length > 120 ? flat.slice(0, 120) + '…' : (flat || '点击定位原消息');
+
+  const btn = el('button', 'reply-quote-chip');
+  btn.type = 'button';
+  btn.title = '点击跳转到被引用的历史回复';
+  const metaParts = ['↩ 回复'];
+  if (resolvedSource) metaParts.push(runSources[resolvedSource] ?? resolvedSource);
+  if (resolvedTime) metaParts.push(formatChatTimestamp(resolvedTime));
+  btn.append(
+    el('span', 'reply-quote-meta', metaParts.join(' · ')),
+    el('span', 'reply-quote-text', clipped)
+  );
+  btn.onclick = () => jumpToRunInHistory(runId);
+  return btn;
+}
+
+function buildAnswerFooter(finishedAt, status, copyText, run = null) {
   const hasTime = Boolean(finishedAt && !['running', 'queued', 'pending_approval'].includes(status));
   const cleanCopy = (copyText ?? '').trim();
-  if (!hasTime && !cleanCopy) return null;
+  const canReply = Boolean(run?.id && (cleanCopy || hasTime));
+  if (!hasTime && !cleanCopy && !canReply) return null;
 
   const foot = el('div', 'answer-foot');
   if (hasTime) {
@@ -1230,6 +1361,14 @@ function buildAnswerFooter(finishedAt, status, copyText) {
     const timeEl = el('span', 'answer-time', prefix + formatChatTimestamp(finishedAt));
     timeEl.title = new Date(finishedAt).toLocaleString();
     foot.append(timeEl);
+  }
+  if (canReply) {
+    const replyBtn = el('button', 'answer-copy-btn answer-reply-btn');
+    replyBtn.type = 'button';
+    replyBtn.title = '引用并针对此条回复追问';
+    replyBtn.innerHTML = replyIconSvg + '<span>回复</span>';
+    replyBtn.onclick = () => setReplyTarget(run, cleanCopy);
+    foot.append(replyBtn);
   }
   if (cleanCopy) {
     const copyBtn = el('button', 'answer-copy-btn');
@@ -1267,6 +1406,86 @@ function summarizeEphemeralTurn(run, replyText) {
   return raw.length > 56 ? raw.slice(0, 56) + '…' : raw;
 }
 
+const TRACE_PREVIEW_CHAR_LIMIT = 65536;
+
+function buildTruncatedPre(text) {
+  const str = String(text ?? '');
+  if (str.length <= TRACE_PREVIEW_CHAR_LIMIT) return el('pre', '', str);
+  const wrap = document.createDocumentFragment();
+  const pre = el('pre', '', str.slice(0, TRACE_PREVIEW_CHAR_LIMIT) + `\n…（内容较长，共 ${Math.round(str.length / 1024)} KB，已折叠后半部分）`);
+  const expandBtn = el('button', 'lazy-trace-btn', `展开全部内容（${Math.round(str.length / 1024)} KB）`);
+  expandBtn.type = 'button';
+  expandBtn.onclick = () => {
+    pre.textContent = str;
+    expandBtn.remove();
+  };
+  wrap.append(pre, expandBtn);
+  return wrap;
+}
+
+function appendBlobFetchButtons(container, runId, payload) {
+  if (!runId || !payload) return;
+  const refs = findBlobRefs(payload);
+  if (!refs.length) return;
+  const seen = new Set();
+  for (const ref of refs) {
+    if (seen.has(ref.hash)) continue;
+    seen.add(ref.hash);
+    const kb = Math.max(1, Math.round(ref.rawBytes / 1024));
+    const slot = el('div', 'trace-blob-slot');
+    const btn = el('button', 'lazy-trace-btn', `下载完整外置内容（${kb} KB · ${ref.hash.slice(0, 8)}）`);
+    btn.type = 'button';
+    btn.onclick = async () => {
+      btn.disabled = true;
+      btn.textContent = '正在加载完整内容…';
+      try {
+        const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/blobs/${encodeURIComponent(ref.hash)}`);
+        if (!res.ok) throw new Error('加载外置内容失败（HTTP ' + res.status + '）');
+        const fullText = await res.text();
+        slot.replaceChildren(el('pre', 'trace-blob-full', fullText));
+      } catch (error) {
+        btn.disabled = false;
+        btn.textContent = `重试加载（${kb} KB · ${ref.hash.slice(0, 8)}）`;
+        report(error);
+      }
+    };
+    slot.append(btn);
+    container.append(slot);
+  }
+}
+
+function populateTraceDetailBody(detail, item, kindLabel, runId = '') {
+  if (detail.dataset.bodyRendered === '1') return;
+  detail.dataset.bodyRendered = '1';
+  if (item.kind === 'thought') {
+    detail.append(buildTruncatedPre(item.text ?? ''));
+    return;
+  }
+  const body = el('div', 'trace-body');
+  if (item.call) {
+    body.append(
+      el('div', 'trace-section-label', kindLabel === '命令' ? '执行命令' : '调用参数'),
+      buildTruncatedPre(formatToolInput(item.call, item.result))
+    );
+    appendBlobFetchButtons(body, runId, item.call);
+  }
+  body.append(
+    el('div', 'trace-section-label', '执行结果'),
+    buildTruncatedPre(item.result ? formatToolOutput(item.result) : '等待返回结果…')
+  );
+  appendBlobFetchButtons(body, runId, item.result);
+  detail.append(body);
+}
+
+function terminalTurnCacheSignature(run, status, recordCount, eventRev, hasLoadedEvents, isLoadingEvents, isRetrying, hasInteraction) {
+  if (!isTerminalRunStatus(status) || hasInteraction) return null;
+  return [
+    run.id, status, run.finished_at ?? '', run.final_text?.length ?? 0, run.error_message ?? '',
+    run.total_tokens ?? 0, run.has_trace ? 1 : 0, run.reply_to_run_id ?? '', recordCount, eventRev,
+    hasLoadedEvents ? 1 : 0, isLoadingEvents ? 1 : 0, isRetrying ? 1 : 0,
+  ].join('|');
+}
+
 function renderHistory() {
   const history = $('history');
   if (hasActiveSelectionIn(history)) {
@@ -1291,9 +1510,23 @@ function renderHistory() {
   const traceListsToRestore = [];
 
   for (const run of runs.values()) {
-    const records = [...(events.get(run.id)?.values() ?? [])].sort((a, b) => a.seq - b.seq);
+    const runEventMap = events.get(run.id);
+    const recordCount = runEventMap?.size ?? 0;
+    const hasRunInteractions = interactionItems.some(item => item.run_id === run.id);
+    const quickSig = terminalTurnCacheSignature(
+      run, run.status, recordCount, runEventRevs.get(run.id) ?? 0, loadedEventsRuns.has(run.id), loadingEventsRuns.has(run.id),
+      retryingRuns.has(run.id), hasRunInteractions
+    );
+    const cachedTurn = quickSig && !autoOpenTraceRuns.has(run.id) ? renderedTurnCache.get(run.id) : null;
+    if (cachedTurn && cachedTurn.sig === quickSig) {
+      turns.push(cachedTurn.node);
+      continue;
+    }
+
+    const records = [...(runEventMap?.values() ?? [])].sort((a, b) => a.seq - b.seq);
     const status = resolveRunStatus(run, records);
-    const final = records.find(e => e.type === 'final')?.payload.text ?? run.final_text;
+    const finalEventText = records.find(e => e.type === 'final')?.payload?.text;
+    const final = typeof finalEventText === 'string' ? finalEventText : run.final_text;
     const { failures, activeRetryNotice } = extractRunDiagnostics(records, status);
 
     const { blocks: timeline, totalToolCalls, latestStep } = buildTurnTimeline(records, { finalText: final, status });
@@ -1326,6 +1559,14 @@ function renderHistory() {
     meta.append(createdSpan);
     userBlock.append(meta);
 
+    if (run.reply_to_run_id) {
+      userBlock.append(buildReplyQuoteChip({
+        runId: run.reply_to_run_id,
+        source: run.reply_to_source,
+        createdAt: run.reply_to_created_at,
+        preview: run.reply_to_preview,
+      }));
+    }
     if (run.prompt) userBlock.append(buildPromptBubble(run));
 
     const ids = JSON.parse(run.attachments_json ?? '[]');
@@ -1356,6 +1597,14 @@ function renderHistory() {
       } else if (block.kind === 'steer') {
         const bubble = el('div', 'steer-bubble');
         bubble.append(el('span', 'steer-tag', '⚡ 运行中插话纠偏'));
+        if (block.payload?.reply_to_run_id) {
+          bubble.append(buildReplyQuoteChip({
+            runId: block.payload.reply_to_run_id,
+            source: block.payload.reply_to_source,
+            createdAt: block.payload.reply_to_created_at,
+            preview: block.payload.reply_to_preview,
+          }));
+        }
         if (block.payload?.text) bubble.append(el('div', 'steer-text', block.payload.text));
         if (Array.isArray(block.payload?.attachments) && block.payload.attachments.length) {
           bubble.append(buildImageThumbs(block.payload.attachments));
@@ -1399,7 +1648,9 @@ function renderHistory() {
               el('span', 'trace-verb', '思考'),
               el('span', 'trace-name', item.title || '推理思考')
             );
-            detail.append(itemSummary, el('pre', '', item.text ?? ''));
+            detail.append(itemSummary);
+            if (detail.open) populateTraceDetailBody(detail, item, '', run.id);
+            else detail.addEventListener('toggle', () => { if (detail.open) populateTraceDetailBody(detail, item, '', run.id); }, { once: true });
           } else {
             const st = summarizeToolStatus(item.call, item.result);
             detail.dataset.status = st.status;
@@ -1413,18 +1664,9 @@ function renderHistory() {
               el('span', 'trace-name', title),
               el('span', 'trace-meta', cleanMeta)
             );
-            const body = el('div', 'trace-body');
-            if (item.call) {
-              body.append(
-                el('div', 'trace-section-label', kindLabel === '命令' ? '执行命令' : '调用参数'),
-                el('pre', '', formatToolInput(item.call, item.result))
-              );
-            }
-            body.append(
-              el('div', 'trace-section-label', '执行结果'),
-              el('pre', '', item.result ? formatToolOutput(item.result) : '等待返回结果…')
-            );
-            detail.append(itemSummary, body);
+            detail.append(itemSummary);
+            if (detail.open) populateTraceDetailBody(detail, item, kindLabel, run.id);
+            else detail.addEventListener('toggle', () => { if (detail.open) populateTraceDetailBody(detail, item, kindLabel, run.id); }, { once: true });
           }
           traceList.append(detail);
         }
@@ -1495,10 +1737,10 @@ function renderHistory() {
 
     const terminalStatusEvent = records.filter(e => e.type === 'status' && !['running', 'queued', 'pending_approval'].includes(e.payload?.status)).at(-1);
     const finishedAt = run.finished_at ?? terminalStatusEvent?.created_at ?? null;
-    const replyText = (final && final.trim())
+    const replyText = (typeof final === 'string' && final.trim())
       ? final
-      : timeline.filter(b => b.kind === 'text' && b.text?.trim()).map(b => b.text.trim()).join('\n\n');
-    const answerFoot = buildAnswerFooter(finishedAt, status, replyText);
+      : timeline.filter(b => b.kind === 'text' && typeof b.text === 'string' && b.text.trim()).map(b => b.text.trim()).join('\n\n');
+    const answerFoot = buildAnswerFooter(finishedAt, status, replyText, run);
     if (answerFoot) assistantBlock.append(answerFoot);
 
     if (['failed', 'stopped', 'rejected'].includes(status)) {
@@ -1540,10 +1782,15 @@ function renderHistory() {
       body.append(article);
       fold.append(summary, body);
       turns.push(fold);
+      if (quickSig) renderedTurnCache.set(run.id, { sig: quickSig, node: fold });
     } else {
       turns.push(article);
+      if (quickSig) renderedTurnCache.set(run.id, { sig: quickSig, node: article });
     }
     if (autoOpenThisRun) autoOpenTraceRuns.delete(run.id);
+  }
+  for (const cachedId of [...renderedTurnCache.keys()]) {
+    if (!runs.has(cachedId)) renderedTurnCache.delete(cachedId);
   }
 
   const children = [];
@@ -1645,11 +1892,75 @@ if ($('desktop-notify-btn')) {
 }
 
 /* ---------- SSE Real-Time Events + Canvas Signal Animation ---------- */
-const stream = new EventSource('/api/events');
+function setRunLiveNote(agentId, runId, note) {
+  if (!agentId) return;
+  let perAgent = liveRunProgress.get(agentId);
+  if (!perAgent) {
+    perAgent = new Map();
+    liveRunProgress.set(agentId, perAgent);
+  }
+  const key = runId || '__default__';
+  perAgent.set(key, { runId: key, note, updatedAt: Date.now() });
+  canvas.setLiveNote(agentId, note);
+}
+
+function clearRunLiveNote(agentId, runId) {
+  const perAgent = liveRunProgress.get(agentId);
+  if (!perAgent) {
+    canvas.setLiveNote(agentId, '');
+    return;
+  }
+  if (runId) perAgent.delete(runId);
+  else perAgent.clear();
+  if (!perAgent.size) {
+    liveRunProgress.delete(agentId);
+    canvas.setLiveNote(agentId, '');
+    return;
+  }
+  let latest = null;
+  for (const entry of perAgent.values()) {
+    if (!latest || entry.updatedAt >= latest.updatedAt) latest = entry;
+  }
+  canvas.setLiveNote(agentId, latest?.note || '');
+}
+
+function handleChatStreamEvent(event) {
+  if (event.agent_id !== activeChatId || !$('chat-dialog').open) return;
+  if (event.type === 'stream_gap') {
+    const gapRuns = Array.isArray(event.payload?.runIds) ? event.payload.runIds : (event.run_id ? [event.run_id] : []);
+    for (const rid of gapRuns) loadedEventsRuns.delete(rid);
+    loadHistory().catch(report);
+    return;
+  }
+  if (['live_note', 'usage', 'steer_ready', 'agent_updated', 'topic_updated', 'decision_created', 'decision_updated'].includes(event.type)) {
+    return;
+  }
+  remember(event);
+  if (event.type === 'status' && !runs.has(event.run_id)) {
+    const src = event.payload?.source;
+    const matchesFilter = !activeTopicId && (
+      chatSourceFilter === 'all' ||
+      (chatSourceFilter === 'user' && (!src || src === 'user')) ||
+      (chatSourceFilter === 'auto' && src && src !== 'user')
+    );
+    if (matchesFilter) loadHistory().catch(report);
+  }
+  scheduleHistory();
+}
+
+const stream = new EventSource('/api/events?scope=overview');
 stream.onopen = () => {
   $('connection').textContent = '实时已连';
   $('connection').dataset.state = 'running';
   loadAgents().then(() => {
+    const byId = new Map(allAgents.map(a => [a.id, a]));
+    for (const agentId of [...liveRunProgress.keys()]) {
+      const ag = byId.get(agentId);
+      if (!ag || (ag.status !== 'running' && ag.status !== 'stopping')) {
+        liveRunProgress.delete(agentId);
+        canvas.setLiveNote(agentId, '');
+      }
+    }
     const tasks = [];
     if (activeChatId && $('chat-dialog').open) tasks.push(loadHistory());
     if ($('activity-drawer').classList.contains('is-open')) tasks.push(loadActivityPanel());
@@ -1660,6 +1971,15 @@ stream.onerror = () => {
   $('connection').textContent = '重连中';
   $('connection').dataset.state = 'stopping';
 };
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) scheduleLoadAgents();
+});
+setInterval(() => {
+  if (document.hidden) return;
+  if (allAgents.some(a => a.status === 'running' || a.status === 'stopping')) {
+    scheduleLoadAgents();
+  }
+}, 30000);
 stream.onmessage = ({ data }) => {
   const event = JSON.parse(data);
   const payload = event.payload ?? {};
@@ -1672,16 +1992,21 @@ stream.onmessage = ({ data }) => {
     sendDesktopNotification('Agent Hub · 链深熔断', msg, event.agent_id);
   }
 
+  if (event.type === 'live_note') {
+    if (payload.note) setRunLiveNote(event.agent_id, event.run_id, payload.note);
+    return;
+  }
+
   if (event.type === 'approval_required') {
     if (payload.assignee_type === 'agent' && payload.assignee_agent_id) {
       canvas.triggerSignal(payload.fromAgentId || event.agent_id, payload.assignee_agent_id, 'callback');
-      canvas.setLiveNote(event.agent_id, `派发待「${payload.assignee_name || '上级'}」审批…`);
+      setRunLiveNote(event.agent_id, event.run_id, `派发待「${payload.assignee_name || '上级'}」审批…`);
     } else {
       const msg = (payload.agentName || '角色') + ' 有新派发任务等待你审批';
       notifyGlobal(msg);
       sendDesktopNotification('Agent Hub · 待审批任务', msg, event.agent_id);
     }
-    loadAgents().catch(err => notifyGlobal(err.message));
+    scheduleLoadAgents();
     if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
   }
 
@@ -1689,14 +2014,14 @@ stream.onmessage = ({ data }) => {
     const label = interactionLabels[payload.kind] ?? '运行中交互确认';
     if (payload.assignee_type === 'agent' && payload.assignee_agent_id) {
       canvas.triggerSignal(event.agent_id, payload.assignee_agent_id, 'callback');
-      canvas.setLiveNote(event.agent_id, `已提交给「${payload.assignee_name || '上级'}」审批…`);
+      setRunLiveNote(event.agent_id, event.run_id, `已提交给「${payload.assignee_name || '上级'}」审批…`);
     } else {
       const msg = `${payload.agent_name || '角色'} 等待你确认：${label}`;
       notifyGlobal(msg, 'info');
       sendDesktopNotification('Agent Hub · ' + label, msg, event.agent_id);
-      canvas.setLiveNote(event.agent_id, '等待你确认：' + label);
+      setRunLiveNote(event.agent_id, event.run_id, '等待你确认：' + label);
     }
-    loadAgents().catch(err => notifyGlobal(err.message));
+    scheduleLoadAgents();
     if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
   } else if (event.type === 'approval_escalated') {
     if (payload.toHuman) {
@@ -1705,12 +2030,12 @@ stream.onmessage = ({ data }) => {
       const msg = `${from} 将「${who}」的审批升级给你${payload.note ? '：' + payload.note.slice(0, 60) : ''}`;
       notifyGlobal(msg, 'info');
       sendDesktopNotification('Agent Hub · 审批已升级至人工', msg, payload.agentId || event.agent_id);
-      canvas.setLiveNote(payload.agentId || event.agent_id, '已升级，等待你最终拍板…');
+      setRunLiveNote(payload.agentId || event.agent_id, event.run_id, '已升级，等待你最终拍板…');
     } else if (payload.toAgentId) {
       canvas.triggerSignal(payload.fromAgentId || event.agent_id, payload.toAgentId, 'callback');
-      canvas.setLiveNote(payload.agentId || event.agent_id, `审批已升级给「${payload.toAgentName || '上级'}」…`);
+      setRunLiveNote(payload.agentId || event.agent_id, event.run_id, `审批已升级给「${payload.toAgentName || '上级'}」…`);
     }
-    loadAgents().catch(err => notifyGlobal(err.message));
+    scheduleLoadAgents();
     if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
     if (activeChatId && $('chat-dialog').open && (activeChatId === event.agent_id || activeChatId === payload.agentId)) {
       loadHistory().catch(() => {});
@@ -1718,8 +2043,8 @@ stream.onmessage = ({ data }) => {
   } else if (event.type === 'interaction_resolved') {
     const resolvedId = payload.id ?? payload.interactionId;
     if (resolvedId) clearInteractionDrafts(resolvedId);
-    canvas.setLiveNote(event.agent_id, '继续执行中…');
-    loadAgents().catch(err => notifyGlobal(err.message));
+    setRunLiveNote(event.agent_id, event.run_id, '继续执行中…');
+    scheduleLoadAgents();
     if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
   } else if (event.type === 'decision_created') {
     const d = payload.decision;
@@ -1727,7 +2052,7 @@ stream.onmessage = ({ data }) => {
     const msg = `${d?.agent_name || '总经理'} 登记了新的待拍板事项${title}`;
     notifyGlobal(msg, 'info');
     sendDesktopNotification('OrgDeck · 待老板拍板', msg, event.agent_id);
-    loadAgents().catch(err => notifyGlobal(err.message));
+    scheduleLoadAgents();
     if ($('activity-drawer').classList.contains('is-open') && activityTab === 'approvals') {
       loadActivityPanel({ tab: 'approvals' }).catch(() => {});
     }
@@ -1737,19 +2062,19 @@ stream.onmessage = ({ data }) => {
       draftDecisionNotes.delete(dId);
       draftDecisionChoices.delete(dId);
     }
-    loadAgents().catch(err => notifyGlobal(err.message));
+    scheduleLoadAgents();
     if ($('activity-drawer').classList.contains('is-open') && activityTab === 'approvals') {
       loadActivityPanel({ tab: 'approvals' }).catch(() => {});
     }
   } else if (event.type === 'topic_updated') {
-    loadAgents().catch(err => notifyGlobal(err.message));
+    scheduleLoadAgents();
     if (event.agent_id === activeChatId && $('chat-dialog').open) {
       loadTopics().catch(() => {});
       if (activeTopicId && payload.topic?.id === activeTopicId) loadHistory().catch(() => {});
     }
     return;
   } else if (event.type === 'agent_updated') {
-    loadAgents().catch(err => notifyGlobal(err.message));
+    scheduleLoadAgents();
     return;
   } else if (event.type === 'session' && payload.sessionId) {
     if (runs.get(event.run_id)?.session_mode !== 'ephemeral') {
@@ -1788,51 +2113,20 @@ stream.onmessage = ({ data }) => {
     }
     return;
   } else if (event.type === 'steer') {
-    canvas.setLiveNote(event.agent_id, '收到插话纠偏，调整执行中…');
+    setRunLiveNote(event.agent_id, event.run_id, '收到插话纠偏，调整执行中…');
   }
 
-  // Update live node activity indicator on the canvas
-  const ensureProgress = () => {
-    let prog = liveRunProgress.get(event.agent_id);
-    if (!prog || (event.run_id && prog.runId !== event.run_id)) {
-      prog = { runId: event.run_id, stepCount: 0, textByItem: new Map() };
-      liveRunProgress.set(event.agent_id, prog);
-    }
-    return prog;
-  };
-  if (event.type === 'tool_call') {
-    const prog = ensureProgress();
-    prog.stepCount++;
-    const prefix = isCommandTool(payload) ? '命令' : '工具';
-    const title = summarizeToolTitle(payload, null, 34);
-    canvas.setLiveNote(event.agent_id, `#${prog.stepCount} ${prefix}: ${title}`);
-  } else if (event.type === 'thought') {
-    const prog = ensureProgress();
-    canvas.setLiveNote(event.agent_id, prog.stepCount ? `#${prog.stepCount} 深度思考中…` : '深度思考中…');
-  } else if (event.type === 'text') {
-    const prog = ensureProgress();
-    const key = payload.itemId ?? 'delta';
-    const prev = prog.textByItem.get(key) ?? '';
-    const full = payload.delta ? prev + (payload.text ?? '') : (payload.text ?? '');
-    prog.textByItem.set(key, full);
-    const lines = full.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-    const snippet = lines.at(-1) ?? '';
-    canvas.setLiveNote(event.agent_id, snippet
-      ? '💬 ' + (snippet.length > 34 ? snippet.slice(0, 33) + '…' : snippet)
-      : '正在输出回复…');
-  } else if (event.type === 'status') {
+  if (event.type === 'status') {
     if (payload.status === 'running' || payload.status === 'queued') {
-      ensureProgress();
       const target = allAgents.find(a => a.id === event.agent_id);
       const fromId = payload.fromAgentId || (payload.source === 'gm' ? allAgents.find(a => a.role === 'gm')?.id : target?.parent_agent_id);
       if (fromId && fromId !== event.agent_id && ['gm', 'manager', 'callback'].includes(payload.source)) {
         canvas.triggerSignal(fromId, event.agent_id, payload.source === 'callback' ? 'callback' : 'dispatch');
       }
-      canvas.setLiveNote(event.agent_id, payload.status === 'queued' ? '排队中…' : '正在执行任务…');
+      setRunLiveNote(event.agent_id, event.run_id, payload.status === 'queued' ? '排队中…' : '正在执行任务…');
     } else if (['completed', 'failed', 'stopped', 'rejected'].includes(payload.status)) {
       if (liveSessionIds.get(event.agent_id)?.runId === event.run_id) liveSessionIds.delete(event.agent_id);
-      if (liveRunProgress.get(event.agent_id)?.runId === event.run_id) liveRunProgress.delete(event.agent_id);
-      canvas.setLiveNote(event.agent_id, '');
+      clearRunLiveNote(event.agent_id, event.run_id);
       if (payload.status === 'completed' || payload.status === 'failed') {
         if (payload.status === 'completed' && (document.hidden || !document.hasFocus())) {
           unseenCompleted++;
@@ -1846,22 +2140,8 @@ stream.onmessage = ({ data }) => {
         );
       }
     }
-    loadAgents().catch(err => notifyGlobal(err.message));
+    scheduleLoadAgents();
     if ($('activity-drawer').classList.contains('is-open')) loadActivityPanel().catch(() => {});
-  }
-
-  if (event.agent_id === activeChatId && $('chat-dialog').open) {
-    remember(event);
-    if (event.type === 'status' && !runs.has(event.run_id)) {
-      const src = event.payload?.source;
-      const matchesFilter = !activeTopicId && (
-        chatSourceFilter === 'all' ||
-        (chatSourceFilter === 'user' && (!src || src === 'user')) ||
-        (chatSourceFilter === 'auto' && src && src !== 'user')
-      );
-      if (matchesFilter) loadHistory().catch(report);
-    }
-    scheduleHistory();
   }
 };
 
@@ -2100,6 +2380,7 @@ async function submitPrompt({ forceSteer = false, interrupt = false } = {}) {
   const agentId = activeChatId;
   const agent = currentAgent();
   const images = [...draftImages];
+  const activeReply = replyTarget ? { ...replyTarget } : null;
   if (sending || !agentId || !agent || (!prompt.trim() && !images.length)) return;
   const busy = agent.status === 'running' || agent.status === 'stopping';
   const canSteer = Boolean(agent.can_steer && !agent.archived);
@@ -2118,7 +2399,11 @@ async function submitPrompt({ forceSteer = false, interrupt = false } = {}) {
     if (images.some(draft => !draft.id)) report({ message: '正在上传附件…' }, 'notice', 'info');
     for (const image of images) attachments.push(await uploadDraft(image));
     if (doSteer) {
-      await api('/agents/' + agentId + '/steer', 'POST', { prompt, attachments, ...(steerRunId ? { runId: steerRunId } : {}) });
+      await api('/agents/' + agentId + '/steer', 'POST', {
+        prompt, attachments,
+        ...(steerRunId ? { runId: steerRunId } : {}),
+        ...(activeReply?.runId ? { replyToRunId: activeReply.runId } : {}),
+      });
       if (agentId === activeChatId) {
         report({ message: '已发送实时插话纠偏' }, 'notice', 'info');
         setTimeout(() => { if ($('notice').textContent === '已发送实时插话纠偏') report(); }, 1800);
@@ -2126,16 +2411,19 @@ async function submitPrompt({ forceSteer = false, interrupt = false } = {}) {
           $('prompt').value = '';
           autoResizePrompt();
         }
+        if (replyTarget?.runId === activeReply?.runId) clearReplyTarget();
         removeDraftImages(images);
       }
       return;
     }
     const topicId = activeTopicId || undefined;
-    const signature = JSON.stringify([agentId, prompt, attachments, topicId ?? null, interrupt]);
+    const replyToRunId = activeReply?.runId || undefined;
+    const signature = JSON.stringify([agentId, prompt, attachments, topicId ?? null, replyToRunId ?? null, interrupt]);
     if (pendingMessage?.signature !== signature) pendingMessage = { signature, key: generateId() };
     const run = await api('/agents/' + agentId + '/send', 'POST', {
       prompt, queue, interrupt, attachments, idempotencyKey: pendingMessage.key,
       ...(topicId ? { topicId } : {}),
+      ...(replyToRunId ? { replyToRunId } : {}),
     });
     pendingMessage = undefined;
     if (agentId === activeChatId) {
@@ -2153,6 +2441,7 @@ async function submitPrompt({ forceSteer = false, interrupt = false } = {}) {
         $('prompt').value = '';
         autoResizePrompt();
       }
+      if (replyTarget?.runId === activeReply?.runId) clearReplyTarget();
       removeDraftImages(images);
       if (!runs.has(run.id)) runs.set(run.id, run);
       scheduleHistory();
@@ -2172,7 +2461,18 @@ $('steer').onclick = () => void submitPrompt({ forceSteer: true });
 $('interrupt-send').onclick = () => void submitPrompt({ interrupt: true });
 $('queue').onchange = () => renderChatHeader(false);
 
+$('cancel-reply')?.addEventListener('click', () => {
+  clearReplyTarget();
+  $('prompt')?.focus();
+});
+
 $('prompt').onkeydown = event => {
+  if (event.key === 'Escape' && replyTarget && !event.isComposing) {
+    event.preventDefault();
+    event.stopPropagation();
+    clearReplyTarget();
+    return;
+  }
   if (event.key === 'Enter' && event.ctrlKey && !event.isComposing) {
     event.preventDefault();
     composer.requestSubmit();

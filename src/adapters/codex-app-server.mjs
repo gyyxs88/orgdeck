@@ -26,6 +26,7 @@ const tokenFields = ['inputTokens', 'outputTokens', 'totalTokens'];
 
 const defaultCodexHome = env => env.CODEX_HOME || join(homedir(), '.codex');
 const isolatedSyncFiles = ['auth.json', '.credentials.json', '.env', 'config.toml', 'opencodex-catalog.json', 'models_cache.json'];
+const isolatedRolloutCache = new Map();
 
 function findRolloutFile(dir, sessionId) {
   let entries;
@@ -58,12 +59,26 @@ export function prepareIsolatedCodexHome(sourceHome, isolatedHome, resumeSession
       copyFileSync(src, dst);
     }
   }
-  if (resumeSessionId && !findRolloutFile(join(isolatedHome, 'sessions'), resumeSessionId)) {
-    const srcRollout = findRolloutFile(join(sourceHome, 'sessions'), resumeSessionId);
-    if (srcRollout) {
-      const dstRollout = join(isolatedHome, relative(sourceHome, srcRollout));
-      mkdirSync(dirname(dstRollout), { recursive: true });
-      copyFileSync(srcRollout, dstRollout);
+  if (resumeSessionId) {
+    const cacheKey = resolve(isolatedHome) + '\0' + resumeSessionId;
+    const cachedPath = isolatedRolloutCache.get(cacheKey);
+    const cachedValid = cachedPath && statSync(cachedPath, { throwIfNoEntry: false })?.isFile();
+    if (!cachedValid) {
+      if (cachedPath) isolatedRolloutCache.delete(cacheKey);
+      const existing = findRolloutFile(join(isolatedHome, 'sessions'), resumeSessionId);
+      if (existing) {
+        if (isolatedRolloutCache.size > 4096) isolatedRolloutCache.clear();
+        isolatedRolloutCache.set(cacheKey, existing);
+      } else {
+        const srcRollout = findRolloutFile(join(sourceHome, 'sessions'), resumeSessionId);
+        if (srcRollout) {
+          const dstRollout = join(isolatedHome, relative(sourceHome, srcRollout));
+          mkdirSync(dirname(dstRollout), { recursive: true });
+          copyFileSync(srcRollout, dstRollout);
+          if (isolatedRolloutCache.size > 4096) isolatedRolloutCache.clear();
+          isolatedRolloutCache.set(cacheKey, dstRollout);
+        }
+      }
     }
   }
 }
@@ -74,40 +89,257 @@ const tomlString = value => JSON.stringify(value).replaceAll('\x7f', '\\u007f');
 export const isMcpName = name => typeof name === 'string' && name.trim().length > 0;
 const isThreadControl = name => name.startsWith('codex-thread-control');
 
-function discoverMcpNames(codexHome) {
+function parseTomlQuoted(text, pos) {
+  const quote = text[pos];
+  if (quote === "'") {
+    const end = text.indexOf("'", pos + 1);
+    if (end < 0) return null;
+    return { value: text.slice(pos + 1, end), next: end + 1 };
+  }
+  if (quote === '"') {
+    let i = pos + 1;
+    while (i < text.length) {
+      if (text[i] === '\\') { i += 2; continue; }
+      if (text[i] === '"') {
+        const raw = text.slice(pos, i + 1);
+        try {
+          const value = JSON.parse(raw.replace(/\\(?:U([\da-fA-F]{8})|.)/g, (escape, unicode) =>
+            unicode ? JSON.stringify(String.fromCodePoint(parseInt(unicode, 16))).slice(1, -1) : escape));
+          return { value, next: i + 1 };
+        } catch {
+          return null;
+        }
+      }
+      i++;
+    }
+  }
+  return null;
+}
+
+function parseTomlKeyPath(text, start = 0, stopChars = '=]') {
+  const keys = [];
+  let i = start;
+  while (i < text.length) {
+    while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+    if (i >= text.length || stopChars.includes(text[i])) break;
+    let key;
+    if (text[i] === '"' || text[i] === "'") {
+      const parsed = parseTomlQuoted(text, i);
+      if (!parsed) return null;
+      key = parsed.value;
+      i = parsed.next;
+    } else {
+      const m = /^[\w-]+/.exec(text.slice(i));
+      if (!m) return null;
+      key = m[0];
+      i += key.length;
+    }
+    keys.push(key);
+    while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i++;
+    if (text[i] === '.') { i++; continue; }
+    break;
+  }
+  return keys.length ? { keys, next: i } : null;
+}
+
+function stripTomlComment(line) {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inDouble) {
+      if (ch === '\\') i++;
+      else if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function applyInlineTableFields(info, rhs) {
+  const trimmed = rhs.trim();
+  if (!trimmed.startsWith('{')) return;
+  const inner = trimmed.slice(1, trimmed.lastIndexOf('}') >= 0 ? trimmed.lastIndexOf('}') : undefined);
+  let i = 0;
+  while (i < inner.length) {
+    while (i < inner.length && /[\s,]/.test(inner[i])) i++;
+    if (i >= inner.length) break;
+    const kp = parseTomlKeyPath(inner, i, '=');
+    if (!kp || inner[kp.next] !== '=') break;
+    const field = kp.keys.join('.');
+    let valStart = kp.next + 1;
+    while (valStart < inner.length && (inner[valStart] === ' ' || inner[valStart] === '\t')) valStart++;
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    let j = valStart;
+    while (j < inner.length) {
+      const ch = inner[j];
+      if (inDouble) {
+        if (ch === '\\') j++;
+        else if (ch === '"') inDouble = false;
+      } else if (inSingle) {
+        if (ch === "'") inSingle = false;
+      } else if (ch === '"') inDouble = true;
+      else if (ch === "'") inSingle = true;
+      else if (ch === '[' || ch === '{') depth++;
+      else if (ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+      else if (ch === ',' && depth === 0) break;
+      j++;
+    }
+    const val = inner.slice(valStart, j).trim();
+    if (field === 'command') info.hasCommand = true;
+    else if (field === 'url') info.hasUrl = true;
+    else if (field === 'enabled' && /^false(?:\s|$)/.test(val)) info.disabled = true;
+    else if (field === 'enabled' && /^true(?:\s|$)/.test(val)) info.disabled = false;
+    i = j + 1;
+  }
+}
+
+function parseTopLevelMcpInlineTable(rhs, ensureInfo) {
+  const trimmed = rhs.trim();
+  if (!trimmed.startsWith('{')) return;
+  const inner = trimmed.slice(1, trimmed.lastIndexOf('}') >= 0 ? trimmed.lastIndexOf('}') : undefined);
+  let i = 0;
+  while (i < inner.length) {
+    while (i < inner.length && /[\s,]/.test(inner[i])) i++;
+    if (i >= inner.length) break;
+    const kp = parseTomlKeyPath(inner, i, '=');
+    if (!kp || inner[kp.next] !== '=') break;
+    let valStart = kp.next + 1;
+    while (valStart < inner.length && (inner[valStart] === ' ' || inner[valStart] === '\t')) valStart++;
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    let j = valStart;
+    while (j < inner.length) {
+      const ch = inner[j];
+      if (inDouble) {
+        if (ch === '\\') j++;
+        else if (ch === '"') inDouble = false;
+      } else if (inSingle) {
+        if (ch === "'") inSingle = false;
+      } else if (ch === '"') inDouble = true;
+      else if (ch === "'") inSingle = true;
+      else if (ch === '[' || ch === '{') depth++;
+      else if (ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+      else if (ch === ',' && depth === 0) break;
+      j++;
+    }
+    const val = inner.slice(valStart, j).trim();
+    const info = ensureInfo(kp.keys[0]);
+    if (kp.keys.length === 1) {
+      applyInlineTableFields(info, val);
+    } else if (kp.keys.length === 2) {
+      const field = kp.keys[1];
+      if (field === 'command') info.hasCommand = true;
+      else if (field === 'url') info.hasUrl = true;
+      else if (field === 'enabled' && /^false(?:\s|$)/.test(val)) info.disabled = true;
+      else if (field === 'enabled' && /^true(?:\s|$)/.test(val)) info.disabled = false;
+    }
+    i = j + 1;
+  }
+}
+
+function parseMcpServerSections(codexHome) {
   let config;
   try {
     config = readFileSync(join(codexHome, 'config.toml'), 'utf8');
   } catch (error) {
-    if (error.code === 'ENOENT') return [];
+    if (error.code === 'ENOENT') return new Map();
     throw error;
   }
-  const names = new Set();
-  const headers = /^[\t ]*\[[\t ]*mcp_servers[\t ]*\.[\t ]*(?:("(?:[^"\\\r\n]|\\.)*")|'([^'\r\n]*)'|([\w-]+))[\t ]*\][\t ]*(?:#[^\r\n]*)?$/gm;
-  for (const [, quoted, literal, bare] of config.matchAll(headers)) {
-    try {
-      const name = quoted ? JSON.parse(quoted.replace(/\\(?:U([\da-fA-F]{8})|.)/g, (escape, unicode) =>
-        unicode ? JSON.stringify(String.fromCodePoint(parseInt(unicode, 16))).slice(1, -1) : escape)) : literal ?? bare;
-      names.add(name);
-    } catch { /* Skip a table name with an unsupported escape. */ }
+  const sections = new Map();
+  const ensureInfo = name => {
+    let info = sections.get(name);
+    if (!info) {
+      info = { name, hasCommand: false, hasUrl: false, disabled: false };
+      sections.set(name, info);
+    }
+    return info;
+  };
+  let tablePrefix = [];
+  for (const rawLine of config.split(/\r?\n/)) {
+    const clean = stripTomlComment(rawLine).trim();
+    if (!clean) continue;
+    if (clean.startsWith('[')) {
+      const isArrayTable = clean.startsWith('[[');
+      const start = isArrayTable ? 2 : 1;
+      const parsed = parseTomlKeyPath(clean, start, ']');
+      const expectedClose = isArrayTable ? ']]' : ']';
+      if (parsed && clean.slice(parsed.next).trim() === expectedClose) {
+        tablePrefix = parsed.keys;
+        if (tablePrefix[0] === 'mcp_servers' && tablePrefix.length >= 2) {
+          ensureInfo(tablePrefix[1]);
+        }
+      } else {
+        tablePrefix = [];
+      }
+      continue;
+    }
+    const kp = parseTomlKeyPath(clean, 0, '=');
+    if (!kp || clean[kp.next] !== '=') continue;
+    const rhs = clean.slice(kp.next + 1).trim();
+    const fullPath = [...tablePrefix, ...kp.keys];
+    if (fullPath[0] !== 'mcp_servers') continue;
+    if (fullPath.length === 1) {
+      parseTopLevelMcpInlineTable(rhs, ensureInfo);
+      continue;
+    }
+    const info = ensureInfo(fullPath[1]);
+    if (fullPath.length === 2) {
+      applyInlineTableFields(info, rhs);
+    } else if (fullPath.length === 3) {
+      const field = fullPath[2];
+      if (field === 'command') info.hasCommand = true;
+      else if (field === 'url') info.hasUrl = true;
+      else if (field === 'enabled' && /^false(?:\s|$)/.test(rhs)) info.disabled = true;
+      else if (field === 'enabled' && /^true(?:\s|$)/.test(rhs)) info.disabled = false;
+    }
   }
-  return [...names];
+  return sections;
+}
+
+function discoverMcpNames(codexHome) {
+  return [...parseMcpServerSections(codexHome).keys()];
 }
 
 export function discoverThreadControlMcps(codexHome) {
   return discoverMcpNames(codexHome).filter(isThreadControl);
 }
 
+export function discoverLocalStdioMcps(codexHome) {
+  return [...parseMcpServerSections(codexHome).values()]
+    .filter(info => info.hasCommand && !info.hasUrl && !info.disabled)
+    .map(info => info.name);
+}
+
 export function buildAppServerArgs(agent, { hubContext, codexHome = defaultCodexHome(process.env) } = {}) {
   const args = ['app-server', '--stdio'];
   const extra = extraConfig(agent);
-  const registered = new Set(discoverMcpNames(codexHome));
+  const sections = parseMcpServerSections(codexHome);
+  const registered = new Set(sections.keys());
+  const allowed = new Set(Array.isArray(extra.allowedMcps) ? extra.allowedMcps : []);
   const disabled = new Set([...registered].filter(isThreadControl));
   if (extra.keepDesktopPlugins !== true) {
     args.push('--disable', 'computer_use', '--disable', 'browser_use');
     // The CLI treats quotes in the override path as literal key characters.
     for (const id of desktopPlugins) args.push('-c', 'plugins.' + id + '.enabled=false');
     disabled.add('node_repl');
+    // Disable heavy local stdio MCP child processes (e.g. rea) by default unless explicitly allowlisted.
+    for (const info of sections.values()) {
+      if (info.name === 'agent_hub') continue;
+      if (info.hasCommand && !info.hasUrl && !info.disabled && !allowed.has(info.name)) {
+        disabled.add(info.name);
+      }
+    }
   }
   // Isolate OrgDeck Codex turns from desktop global memories, ultrafast defaults, and desktop turn-ended hooks.
   args.push('--disable', 'memories', '--disable', 'ultrafast_mode', '-c', 'notify=[]');
@@ -116,6 +348,7 @@ export function buildAppServerArgs(agent, { hubContext, codexHome = defaultCodex
   args.push('--enable', 'default_mode_request_user_input', '--enable', 'request_permissions_tool');
   if (extra.disableApps === true) args.push('--disable', 'apps');
   if (Array.isArray(extra.disabledMcps)) for (const name of extra.disabledMcps) disabled.add(name);
+  if (hubContext) disabled.delete('agent_hub');
   const dottedOverrides = [];
   const tableOverrides = [];
   for (const name of disabled) {
@@ -135,7 +368,7 @@ export function buildAppServerArgs(agent, { hubContext, codexHome = defaultCodex
   if (tableOverrides.length) args.push('-c', 'mcp_servers={' + tableOverrides.join(',') + '}');
   args.push(...dottedOverrides);
   if (hubContext) {
-    const server = { command: process.execPath, args: hubMcpArgsFor(agent), env_vars: hubEnvNames, default_tools_approval_mode: 'approve' };
+    const server = { enabled: true, command: process.execPath, args: hubMcpArgsFor(agent, hubContext), env_vars: hubEnvNames, default_tools_approval_mode: 'approve' };
     for (const [key, value] of Object.entries(server)) {
       args.push('-c', 'mcp_servers.agent_hub.' + key + '=' + JSON.stringify(value));
     }
@@ -314,7 +547,7 @@ export class CodexAppServerAdapter extends CodexAdapter {
 
   #launch(agent, sessionKey, args, hubContext, signature) {
     const child = spawnPiped(this.command, args, { cwd: agent.cwd, env: hubEnvironment(hubContext, this.env) });
-    const session = { sessionKey, child, signature, threadId: null, pendingRpc: new Map(), activeTurn: null, nextId: 0 };
+    const session = { sessionKey, child, signature, threadId: null, pendingRpc: new Map(), activeTurn: null, nextId: 0, isReady: false };
     this.sessions.set(sessionKey, session);
     child.on('error', error => { session.spawnError = error; });
     const exited = new Promise(resolve => child.once('close', resolve));
@@ -331,7 +564,10 @@ export class CodexAppServerAdapter extends CodexAdapter {
     session.initialized = this.#rpc(session, 'initialize', {
       clientInfo: { name: 'agent_hub', title: 'Agent Hub', version: '0.2.0' },
       capabilities: { experimentalApi: true },
-    }).then(() => this.#write(session, { method: 'initialized' })).catch(error => {
+    }).then(() => {
+      this.#write(session, { method: 'initialized' });
+      session.isReady = true;
+    }).catch(error => {
       void this.#shutdown(session).catch(console.error);
       throw error;
     });
@@ -377,12 +613,12 @@ export class CodexAppServerAdapter extends CodexAdapter {
     stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
   }
 
-  #rpc(session, method, params) {
+  #rpc(session, method, params, timeoutMs = this.rpcTimeoutMs) {
     const id = ++session.nextId;
     const pending = Promise.withResolvers();
     const timer = setTimeout(() => {
       pending.reject(Object.assign(new Error(method + ': Codex app-server did not respond'), { code: 'CODEX_RPC_TIMEOUT' }));
-    }, this.rpcTimeoutMs);
+    }, timeoutMs);
     session.pendingRpc.set(id, { ...pending, method });
     try { this.#write(session, { id, method, params }); } catch (error) { pending.reject(error); }
     return pending.promise.finally(() => {
@@ -612,6 +848,30 @@ export class CodexAppServerAdapter extends CodexAdapter {
   evictSession(agentId) {
     const session = this.sessions.get(agentId);
     if (session && !session.activeTurn) return this.#shutdown(session);
+  }
+
+  async readRateLimits({ timeoutMs = 3000 } = {}) {
+    if (this.#closing) return null;
+    const deadline = Date.now() + Math.max(200, timeoutMs);
+    const candidates = [...this.sessions.values()]
+      .filter(s => !s.closing && s.initialized)
+      .sort((a, b) => Number(b.isReady) - Number(a.isReady));
+    for (const session of candidates) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 100) break;
+      try {
+        if (!session.isReady) {
+          const ok = await settlesWithin(session.initialized, remaining);
+          if (!ok || !session.isReady || session.closing) continue;
+        }
+        const rpcLeft = deadline - Date.now();
+        if (rpcLeft <= 100) break;
+        return await this.#rpc(session, 'account/rateLimits/read', {}, rpcLeft);
+      } catch {
+        // Fall through to next live session or caller fallback.
+      }
+    }
+    return null;
   }
 
   async close() {

@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from 'node:zlib';
 
 const now = () => new Date().toISOString();
 const agentFields = [
@@ -36,14 +37,137 @@ const runAgentNames = `
 const runOrderAsc = `CASE WHEN status = 'queued' AND started_at IS NULL THEN 1 ELSE 0 END, COALESCE(started_at, created_at), created_at, rowid`;
 const runOrderDesc = `CASE WHEN status = 'queued' AND started_at IS NULL THEN 1 ELSE 0 END DESC, COALESCE(started_at, created_at) DESC, created_at DESC, rowid DESC`;
 
+const traceEventTypes = new Set(['thought', 'tool_call', 'tool_result', 'steer']);
+const externalizableEventTypes = new Set(['tool_call', 'tool_result']);
+export const BLOB_FIELD_THRESHOLD = 16 * 1024;
+const BLOB_PREVIEW_CHARS = 1024;
+const SEARCH_BLOB_DECOMPRESS_BUDGET = 64 * 1024 * 1024;
+
+function isLosslessUtf8(str) {
+  return Buffer.from(str, 'utf8').toString('utf8') === str;
+}
+
+function defineOwnProp(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function externalizeWithRefs(value, storeBlob, threshold = BLOB_FIELD_THRESHOLD, path = [], refs = []) {
+  if (typeof value === 'string') {
+    if (value.length <= threshold) return value;
+    const rawBuf = Buffer.from(value, 'utf8');
+    if (rawBuf.length <= threshold) return value;
+    if (!isLosslessUtf8(value)) return value;
+    const hash = storeBlob(rawBuf);
+    refs.push({ field_path: JSON.stringify(path), blob_hash: hash, raw_bytes: rawBuf.length });
+    return {
+      $orgdeck_blob: hash,
+      raw_bytes: rawBuf.length,
+      preview: value.slice(0, BLOB_PREVIEW_CHARS),
+    };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      path.push(i);
+      const next = externalizeWithRefs(value[i], storeBlob, threshold, path, refs);
+      path.pop();
+      if (next !== value[i]) changed = true;
+      out[i] = next;
+    }
+    return changed ? out : value;
+  }
+  if (value && typeof value === 'object') {
+    let changed = false;
+    const out = {};
+    for (const k of Object.keys(value)) {
+      const v = value[k];
+      path.push(k);
+      const next = externalizeWithRefs(v, storeBlob, threshold, path, refs);
+      path.pop();
+      if (next !== v) changed = true;
+      defineOwnProp(out, k, next);
+    }
+    return changed ? out : value;
+  }
+  return value;
+}
+
+function hydrateByRefs(parsed, refs, readBlob, maxHydrateBytes = Infinity) {
+  if (!refs?.length) return { value: parsed, changed: false };
+  let root = parsed;
+  let changed = false;
+  for (const ref of refs) {
+    if (Number.isFinite(ref.raw_bytes) && ref.raw_bytes > maxHydrateBytes) continue;
+    let segments;
+    try { segments = JSON.parse(ref.field_path); } catch { continue; }
+    if (!Array.isArray(segments)) continue;
+    if (segments.length === 0) {
+      if (root && typeof root === 'object' && root.$orgdeck_blob === ref.blob_hash) {
+        const text = readBlob(ref.blob_hash);
+        if (text !== null) {
+          root = text;
+          changed = true;
+        }
+      }
+      continue;
+    }
+    let parent = root;
+    let valid = true;
+    for (let i = 0; i < segments.length - 1; i++) {
+      const seg = segments[i];
+      if (Array.isArray(parent) && Number.isInteger(seg) && seg >= 0 && seg < parent.length) {
+        parent = parent[seg];
+      } else if (parent && typeof parent === 'object' && typeof seg === 'string' && Object.prototype.hasOwnProperty.call(parent, seg)) {
+        parent = parent[seg];
+      } else {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid || !parent || typeof parent !== 'object') continue;
+    const leafKey = segments[segments.length - 1];
+    const hasLeaf = Array.isArray(parent)
+      ? Number.isInteger(leafKey) && leafKey >= 0 && leafKey < parent.length
+      : typeof leafKey === 'string' && Object.prototype.hasOwnProperty.call(parent, leafKey);
+    if (!hasLeaf) continue;
+    const leaf = parent[leafKey];
+    if (!leaf || typeof leaf !== 'object' || Array.isArray(leaf) || leaf.$orgdeck_blob !== ref.blob_hash) continue;
+    const text = readBlob(ref.blob_hash);
+    if (text === null) continue;
+    if (Array.isArray(parent)) parent[leafKey] = text;
+    else defineOwnProp(parent, leafKey, text);
+    changed = true;
+  }
+  return { value: root, changed };
+}
+
 export class HubDatabase {
-  constructor(filename) {
+  #stmtCache = new Map();
+  #txDepth = 0;
+
+  constructor(filename, { exclusive = false } = {}) {
     if (filename !== ':memory:') mkdirSync(dirname(filename), { recursive: true });
     this.sqlite = new DatabaseSync(filename);
+    if (exclusive) {
+      this.sqlite.exec(`
+        PRAGMA busy_timeout = 1000;
+        PRAGMA locking_mode = EXCLUSIVE;
+        BEGIN EXCLUSIVE;
+        COMMIT;
+      `);
+    }
     this.sqlite.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA cache_size = -16384;
       CREATE TABLE IF NOT EXISTS agents (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -97,6 +221,7 @@ export class HubDatabase {
         approval_assignee_id TEXT,
         escalation_trail_json TEXT,
         topic_id TEXT,
+        reply_to_run_id TEXT,
         input_tokens INTEGER,
         output_tokens INTEGER,
         total_tokens INTEGER,
@@ -174,12 +299,47 @@ export class HubDatabase {
         updated_at TEXT NOT NULL,
         resolved_at TEXT
       );
+      CREATE TABLE IF NOT EXISTS approval_rules (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        match_json TEXT NOT NULL,
+        response_json TEXT NOT NULL,
+        note TEXT,
+        created_by TEXT NOT NULL DEFAULT 'human',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        hit_count INTEGER NOT NULL DEFAULT 0,
+        last_hit_at TEXT,
+        expires_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS event_blobs (
+        hash TEXT PRIMARY KEY,
+        codec TEXT NOT NULL,
+        raw_bytes INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS event_blob_refs (
+        event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL,
+        field_path TEXT NOT NULL,
+        blob_hash TEXT NOT NULL REFERENCES event_blobs(hash),
+        raw_bytes INTEGER NOT NULL,
+        PRIMARY KEY (event_id, field_path)
+      );
       CREATE INDEX IF NOT EXISTS runs_by_agent ON runs(agent_id, created_at);
+      CREATE INDEX IF NOT EXISTS runs_by_agent_status ON runs(agent_id, status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS runs_by_status ON runs(status, created_at);
       CREATE INDEX IF NOT EXISTS runs_by_created ON runs(created_at);
+      CREATE INDEX IF NOT EXISTS events_by_run_type ON events(run_id, type, seq);
+      CREATE INDEX IF NOT EXISTS event_blob_refs_by_run_hash ON event_blob_refs(run_id, blob_hash);
+      CREATE INDEX IF NOT EXISTS event_blob_refs_by_hash ON event_blob_refs(blob_hash);
       CREATE INDEX IF NOT EXISTS schedules_by_agent ON schedules(agent_id);
       CREATE INDEX IF NOT EXISTS decisions_by_status ON decisions(status, created_at);
       CREATE INDEX IF NOT EXISTS decisions_by_agent ON decisions(agent_id, status);
       CREATE INDEX IF NOT EXISTS topics_by_agent_status ON topics(agent_id, status, updated_at);
+      CREATE INDEX IF NOT EXISTS approval_rules_lookup ON approval_rules(enabled, kind, agent_id);
     `);
     this.transaction(() => {
       this.#addColumns('agents', {
@@ -189,13 +349,28 @@ export class HubDatabase {
         handoff_summary: 'TEXT', handoff_updated_at: 'TEXT', handoff_pending: 'INTEGER NOT NULL DEFAULT 0',
         switched_from_engine: 'TEXT',
       });
-      this.#addColumns('runs', {
+      const addedRunsCols = this.#addColumns('runs', {
         parent_run_id: 'TEXT', chain_depth: 'INTEGER NOT NULL DEFAULT 0', attachments_json: 'TEXT', approval_reason: 'TEXT',
         engine_used: 'TEXT', input_tokens: 'INTEGER', output_tokens: 'INTEGER', total_tokens: 'INTEGER',
         priority: 'INTEGER NOT NULL DEFAULT 0', approval_assignee_id: 'TEXT', escalation_trail_json: 'TEXT',
         session_mode: "TEXT NOT NULL DEFAULT 'continue'",
         topic_id: 'TEXT',
+        reply_to_run_id: 'TEXT',
+        has_trace: 'INTEGER NOT NULL DEFAULT 0',
       });
+      this.sqlite.exec(`
+        CREATE INDEX IF NOT EXISTS runs_by_topic ON runs(topic_id) WHERE topic_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS runs_tokens_cover ON runs(agent_id, input_tokens, output_tokens, total_tokens);
+      `);
+      if (addedRunsCols.has('has_trace')) {
+        this.sqlite.exec(`
+          UPDATE runs SET has_trace = 1
+          WHERE EXISTS (
+            SELECT 1 FROM events
+            WHERE events.run_id = runs.id AND events.type IN ('thought', 'tool_call', 'tool_result', 'steer')
+          )
+        `);
+      }
       this.#addColumns('schedules', {
         session_mode: "TEXT NOT NULL DEFAULT 'ephemeral'",
         one_shot: 'INTEGER NOT NULL DEFAULT 0',
@@ -211,24 +386,64 @@ export class HubDatabase {
     });
   }
 
-  close() { this.sqlite.close(); }
+  #stmt(sql) {
+    let cached = this.#stmtCache.get(sql);
+    if (!cached) {
+      if (this.#stmtCache.size >= 128) this.#stmtCache.clear();
+      cached = this.sqlite.prepare(sql);
+      this.#stmtCache.set(sql, cached);
+    }
+    return cached;
+  }
+
+  close() {
+    this.#stmtCache.clear();
+    this.sqlite.close();
+  }
 
   #addColumns(table, definitions) {
     const columns = new Set(this.sqlite.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name));
+    const added = new Set();
     for (const [column, definition] of Object.entries(definitions)) {
-      if (!columns.has(column)) this.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      if (!columns.has(column)) {
+        this.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+        added.add(column);
+      }
     }
+    return added;
   }
 
   transaction(work) {
-    this.sqlite.exec('BEGIN IMMEDIATE');
+    const depth = this.#txDepth;
+    if (depth === 0) {
+      this.sqlite.exec('BEGIN IMMEDIATE');
+      this.#txDepth = 1;
+      try {
+        const result = work();
+        this.sqlite.exec('COMMIT');
+        return result;
+      } catch (error) {
+        try { this.sqlite.exec('ROLLBACK'); } catch { /* ignore */ }
+        throw error;
+      } finally {
+        this.#txDepth = 0;
+      }
+    }
+    const sp = 'sp_' + depth;
+    this.sqlite.exec('SAVEPOINT ' + sp);
+    this.#txDepth = depth + 1;
     try {
       const result = work();
-      this.sqlite.exec('COMMIT');
+      this.sqlite.exec('RELEASE SAVEPOINT ' + sp);
       return result;
     } catch (error) {
-      this.sqlite.exec('ROLLBACK');
+      try {
+        this.sqlite.exec('ROLLBACK TO SAVEPOINT ' + sp);
+        this.sqlite.exec('RELEASE SAVEPOINT ' + sp);
+      } catch { /* ignore */ }
       throw error;
+    } finally {
+      this.#txDepth = depth;
     }
   }
 
@@ -274,10 +489,10 @@ export class HubDatabase {
     return this.getAgent(id);
   }
 
-  getAgent(id) { return this.sqlite.prepare('SELECT * FROM agents WHERE id = ?').get(id); }
+  getAgent(id) { return this.#stmt('SELECT * FROM agents WHERE id = ?').get(id); }
 
   getAgentTokenTotals(agentId) {
-    return this.sqlite.prepare(`
+    return this.#stmt(`
       SELECT coalesce(sum(input_tokens), 0) AS input_tokens,
         coalesce(sum(output_tokens), 0) AS output_tokens,
         coalesce(sum(total_tokens), 0) AS total_tokens
@@ -286,20 +501,58 @@ export class HubDatabase {
   }
 
   listAgents(includeArchived = false) {
-    return this.sqlite.prepare(`
+    return this.#stmt(`
+      WITH token_stats AS (
+        SELECT agent_id,
+          coalesce(sum(input_tokens), 0) AS input_tokens,
+          coalesce(sum(output_tokens), 0) AS output_tokens,
+          coalesce(sum(total_tokens), 0) AS total_tokens
+        FROM runs
+        GROUP BY agent_id
+      ),
+      active_run_stats AS (
+        SELECT agent_id,
+          sum(CASE WHEN status = 'pending_approval' AND approval_assignee_id IS NULL THEN 1 ELSE 0 END) AS pending_approvals,
+          sum(CASE WHEN status = 'pending_approval' AND approval_assignee_id IS NOT NULL THEN 1 ELSE 0 END) AS internal_approvals,
+          sum(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued_runs
+        FROM runs
+        WHERE status IN ('pending_approval', 'queued')
+        GROUP BY agent_id
+      ),
+      decision_stats AS (
+        SELECT agent_id, count(*) AS pending_decisions
+        FROM decisions WHERE status = 'pending'
+        GROUP BY agent_id
+      ),
+      topic_stats AS (
+        SELECT agent_id, count(*) AS open_topics
+        FROM topics WHERE status = 'open'
+        GROUP BY agent_id
+      ),
+      schedule_stats AS (
+        SELECT agent_id, count(*) AS active_schedules
+        FROM schedules WHERE enabled = 1
+        GROUP BY agent_id
+      )
       SELECT agents.*,
-        (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'pending_approval' AND approval_assignee_id IS NULL) AS pending_approvals,
-        (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'pending_approval' AND approval_assignee_id IS NOT NULL) AS internal_approvals,
-        (SELECT count(*) FROM decisions WHERE agent_id = agents.id AND status = 'pending') AS pending_decisions,
-        (SELECT count(*) FROM topics WHERE agent_id = agents.id AND status = 'open') AS open_topics,
-        (SELECT count(*) FROM runs WHERE agent_id = agents.id AND status = 'queued') AS queued_runs,
-        (SELECT count(*) FROM schedules WHERE agent_id = agents.id AND enabled = 1) AS active_schedules,
+        coalesce(ars.pending_approvals, 0) AS pending_approvals,
+        coalesce(ars.internal_approvals, 0) AS internal_approvals,
+        coalesce(ds.pending_decisions, 0) AS pending_decisions,
+        coalesce(ts.open_topics, 0) AS open_topics,
+        coalesce(ars.queued_runs, 0) AS queued_runs,
+        coalesce(ss.active_schedules, 0) AS active_schedules,
         (SELECT started_at FROM runs WHERE agent_id = agents.id AND status = 'running' ORDER BY created_at DESC, rowid DESC LIMIT 1) AS active_started_at,
-        (SELECT coalesce(sum(input_tokens), 0) FROM runs WHERE agent_id = agents.id) AS input_tokens,
-        (SELECT coalesce(sum(output_tokens), 0) FROM runs WHERE agent_id = agents.id) AS output_tokens,
-        (SELECT coalesce(sum(total_tokens), 0) FROM runs WHERE agent_id = agents.id) AS total_tokens
-      FROM agents WHERE (? = 1 OR archived = 0)
-      ORDER BY pinned DESC, created_at, rowid
+        coalesce(tk.input_tokens, 0) AS input_tokens,
+        coalesce(tk.output_tokens, 0) AS output_tokens,
+        coalesce(tk.total_tokens, 0) AS total_tokens
+      FROM agents
+      LEFT JOIN token_stats tk ON tk.agent_id = agents.id
+      LEFT JOIN active_run_stats ars ON ars.agent_id = agents.id
+      LEFT JOIN decision_stats ds ON ds.agent_id = agents.id
+      LEFT JOIN topic_stats ts ON ts.agent_id = agents.id
+      LEFT JOIN schedule_stats ss ON ss.agent_id = agents.id
+      WHERE (? = 1 OR agents.archived = 0)
+      ORDER BY agents.pinned DESC, agents.created_at, agents.rowid
     `).all(Number(includeArchived));
   }
 
@@ -353,30 +606,56 @@ export class HubDatabase {
     agent_id, idempotency_key = null, source = 'user', session_mode = 'continue',
     parent_run_id = null, chain_depth = 0, prompt, status = 'queued',
     attachments_json = null, priority = 0, approval_assignee_id = null, escalation_trail_json = null,
-    topic_id = null,
+    topic_id = null, reply_to_run_id = null,
   }) {
     const id = randomUUID();
     this.insert('runs', {
       id, agent_id, idempotency_key, source, session_mode, parent_run_id, chain_depth, prompt, attachments_json, status,
-      priority, approval_assignee_id, escalation_trail_json, topic_id, created_at: now(),
+      priority, approval_assignee_id, escalation_trail_json, topic_id, reply_to_run_id, created_at: now(),
     });
     return this.getRun(id);
   }
 
-  getRun(id) { return this.sqlite.prepare('SELECT * FROM runs WHERE id = ?').get(id); }
+  getRun(id) { return this.#stmt('SELECT * FROM runs WHERE id = ?').get(id); }
+
+  attachReplyMeta(runsOrRun) {
+    if (!runsOrRun) return runsOrRun;
+    const isArray = Array.isArray(runsOrRun);
+    const list = isArray ? runsOrRun : [runsOrRun];
+    const refIds = [...new Set(list.map(r => r?.reply_to_run_id).filter(Boolean))];
+    if (!refIds.length) return runsOrRun;
+    const refRows = this.#stmt(`
+      SELECT id, source, created_at, finished_at,
+        substr(coalesce(nullif(trim(final_text), ''), prompt), 1, 200) AS preview
+      FROM runs WHERE id IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify(refIds));
+    const byId = new Map(refRows.map(r => [r.id, r]));
+    const enriched = list.map(row => {
+      if (!row?.reply_to_run_id) return row;
+      const ref = byId.get(row.reply_to_run_id);
+      if (!ref) return row;
+      return {
+        ...row,
+        reply_to_source: ref.source,
+        reply_to_created_at: ref.finished_at ?? ref.created_at,
+        reply_to_preview: ref.preview ?? '',
+      };
+    });
+    return isArray ? enriched : enriched[0];
+  }
 
   getLatestEngineLogPath(engine) {
-    return this.sqlite.prepare(
+    return this.#stmt(
       'SELECT log_path FROM runs WHERE engine_used = ? AND log_path IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT 1'
     ).get(engine)?.log_path ?? null;
   }
 
   findRunByKey(key) {
-    return this.sqlite.prepare('SELECT * FROM runs WHERE idempotency_key = ?').get(key);
+    return this.#stmt('SELECT * FROM runs WHERE idempotency_key = ?').get(key);
   }
 
   listRuns(agentId, limit = null, { before = null, sourceGroup = null, topicId = null } = {}) {
-    const selectCols = `runs.*, EXISTS(SELECT 1 FROM events WHERE events.run_id = runs.id AND events.type IN ('thought', 'tool_call', 'tool_result', 'steer')) AS has_trace`;
+    const selectCols = `runs.*`;
     const clauses = ['agent_id = ?'];
     const baseParams = [agentId];
     if (sourceGroup === 'user') clauses.push("source = 'user'");
@@ -397,19 +676,23 @@ export class HubDatabase {
       const limitClause = limit == null ? '' : ' LIMIT ?';
       const params = [...baseParams, anchor.q_rank, anchor.sort_at, anchor.created_at, anchor.rowid];
       if (limit != null) params.push(limit);
-      return this.sqlite.prepare(`
+      return this.attachReplyMeta(this.sqlite.prepare(`
         SELECT ${selectCols} FROM runs
         WHERE ${clauses.join(' AND ')}
           AND (CASE WHEN status = 'queued' AND started_at IS NULL THEN 1 ELSE 0 END,
                COALESCE(started_at, created_at), created_at, rowid) < (?, ?, ?, ?)
         ORDER BY ${runOrderDesc}${limitClause}
-      `).all(...params).reverse();
+      `).all(...params).reverse());
     }
     if (limit == null) {
-      return this.sqlite.prepare(`SELECT ${selectCols} FROM runs WHERE ${clauses.join(' AND ')} ORDER BY ${runOrderAsc}`).all(...baseParams);
+      return this.attachReplyMeta(
+        this.sqlite.prepare(`SELECT ${selectCols} FROM runs WHERE ${clauses.join(' AND ')} ORDER BY ${runOrderAsc}`).all(...baseParams)
+      );
     }
-    return this.sqlite.prepare(`SELECT ${selectCols} FROM runs WHERE ${clauses.join(' AND ')} ORDER BY ${runOrderDesc} LIMIT ?`)
-      .all(...baseParams, limit).reverse();
+    return this.attachReplyMeta(
+      this.sqlite.prepare(`SELECT ${selectCols} FROM runs WHERE ${clauses.join(' AND ')} ORDER BY ${runOrderDesc} LIMIT ?`)
+        .all(...baseParams, limit).reverse()
+    );
   }
 
   createTopic({
@@ -564,7 +847,7 @@ export class HubDatabase {
   }
 
   nextQueued(agentId) {
-    return this.sqlite.prepare(`
+    return this.#stmt(`
       SELECT * FROM runs
       WHERE agent_id = ? AND status = 'queued' AND NOT (source = 'approval' AND session_mode = 'ephemeral')
       ORDER BY priority DESC, created_at, rowid LIMIT 1
@@ -572,7 +855,7 @@ export class HubDatabase {
   }
 
   nextQueuedApproval(agentId) {
-    return this.sqlite.prepare(`
+    return this.#stmt(`
       SELECT * FROM runs
       WHERE agent_id = ? AND status = 'queued' AND source = 'approval' AND session_mode = 'ephemeral'
       ORDER BY priority DESC, created_at, rowid LIMIT 1
@@ -644,28 +927,202 @@ export class HubDatabase {
     return this.getRun(id);
   }
 
+  #storeBlob(rawBuf) {
+    const hash = createHash('sha256').update(rawBuf).digest('hex');
+    const exists = this.#stmt('SELECT 1 FROM event_blobs WHERE hash = ?').get(hash);
+    if (!exists) {
+      const compressed = brotliCompressSync(rawBuf, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } });
+      this.#stmt(
+        'INSERT OR IGNORE INTO event_blobs (hash, codec, raw_bytes, data, created_at) VALUES (?, ?, ?, ?, ?)'
+      ).run(hash, 'br', rawBuf.length, compressed, now());
+    }
+    return hash;
+  }
+
+  getBlobText(hash) {
+    if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) return null;
+    const row = this.#stmt('SELECT codec, data FROM event_blobs WHERE hash = ?').get(hash);
+    if (!row) return null;
+    const buf = Buffer.from(row.data);
+    return row.codec === 'br' ? brotliDecompressSync(buf).toString('utf8') : buf.toString('utf8');
+  }
+
+  runHasBlob(runId, hash) {
+    if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) return false;
+    return Boolean(this.#stmt(
+      'SELECT 1 FROM event_blob_refs WHERE run_id = ? AND blob_hash = ? LIMIT 1'
+    ).get(runId, hash));
+  }
+
+  #hydrateEventRowWithRefs(row, refs, maxHydrateBytes = Infinity) {
+    if (!row || !refs?.length) return row;
+    try {
+      const parsed = JSON.parse(row.payload_json);
+      const { value, changed } = hydrateByRefs(parsed, refs, hash => this.getBlobText(hash), maxHydrateBytes);
+      if (!changed) return row;
+      return { ...row, payload_json: JSON.stringify(value) };
+    } catch {
+      return row;
+    }
+  }
+
+  #refsByEventIdForRun(runId) {
+    const refRows = this.#stmt(
+      'SELECT event_id, field_path, blob_hash, raw_bytes FROM event_blob_refs WHERE run_id = ?'
+    ).all(runId);
+    if (!refRows.length) return null;
+    const byEvent = new Map();
+    for (const r of refRows) {
+      let list = byEvent.get(r.event_id);
+      if (!list) { list = []; byEvent.set(r.event_id, list); }
+      list.push(r);
+    }
+    return byEvent;
+  }
+
   appendEvent(run, seq, type, payload) {
-    const event = {
-      run_id: run.id, agent_id: run.agent_id, seq, type, payload_json: JSON.stringify(payload), created_at: now(),
+    const created_at = now();
+    const rawJson = JSON.stringify(payload);
+    const shouldExternalize = externalizableEventTypes.has(type) && rawJson.length > BLOB_FIELD_THRESHOLD;
+    const needsHasTrace = traceEventTypes.has(type) && !run.has_trace;
+
+    const persist = () => {
+      let payload_json = rawJson;
+      const refs = [];
+      if (shouldExternalize) {
+        const externalized = externalizeWithRefs(payload, rawBuf => this.#storeBlob(rawBuf), BLOB_FIELD_THRESHOLD, [], refs);
+        if (refs.length > 0 && externalized !== payload) {
+          payload_json = JSON.stringify(externalized);
+        } else {
+          refs.length = 0;
+        }
+      }
+      const { lastInsertRowid } = this.#stmt(
+        'INSERT INTO events (run_id, agent_id, seq, type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run(run.id, run.agent_id, seq, type, payload_json, created_at);
+      if (refs.length > 0) {
+        const insertRef = this.#stmt(
+          'INSERT OR REPLACE INTO event_blob_refs (event_id, run_id, field_path, blob_hash, raw_bytes) VALUES (?, ?, ?, ?, ?)'
+        );
+        for (const ref of refs) {
+          insertRef.run(lastInsertRowid, run.id, ref.field_path, ref.blob_hash, ref.raw_bytes);
+        }
+      }
+      if (needsHasTrace) {
+        this.#stmt('UPDATE runs SET has_trace = 1 WHERE id = ? AND has_trace = 0').run(run.id);
+        run.has_trace = 1;
+      }
+      return { id: lastInsertRowid, payload_json };
     };
-    const { lastInsertRowid } = this.insert('events', event);
-    return { id: lastInsertRowid, ...event };
+
+    const { id, payload_json } = (shouldExternalize || needsHasTrace)
+      ? this.transaction(persist)
+      : persist();
+
+    return { id, run_id: run.id, agent_id: run.agent_id, seq, type, payload_json, created_at };
   }
 
-  listEvents(runId) {
-    return this.sqlite.prepare('SELECT * FROM events WHERE run_id = ? ORDER BY seq').all(runId);
+  listEvents(runId, { maxHydrateBytes = Infinity } = {}) {
+    const rows = this.#stmt('SELECT * FROM events WHERE run_id = ? ORDER BY seq').all(runId);
+    if (maxHydrateBytes === 0 || !rows.length) return rows;
+    const byEvent = this.#refsByEventIdForRun(runId);
+    if (!byEvent) return rows;
+    return rows.map(row => this.#hydrateEventRowWithRefs(row, byEvent.get(row.id), maxHydrateBytes));
   }
 
-  listEventsPage(runId, { offset = 0, limit = 50, types = null } = {}) {
+  hasEventAfterSeq(runId, afterSeq, type) {
+    return Boolean(this.#stmt(
+      'SELECT 1 FROM events WHERE run_id = ? AND type = ? AND seq > ? LIMIT 1'
+    ).get(runId, type, afterSeq));
+  }
+
+  listEventsPage(runId, { offset = 0, limit = 50, types = null, maxHydrateBytes = Infinity } = {}) {
     const typeFilter = Array.isArray(types) && types.length ? types : null;
     const where = typeFilter
       ? `run_id = ? AND type IN (${typeFilter.map(() => '?').join(', ')})`
       : 'run_id = ?';
     const baseParams = typeFilter ? [runId, ...typeFilter] : [runId];
     const total = this.sqlite.prepare(`SELECT count(*) AS total FROM events WHERE ${where}`).get(...baseParams).total;
-    const items = this.sqlite.prepare(`SELECT * FROM events WHERE ${where} ORDER BY seq LIMIT ? OFFSET ?`)
+    const rawItems = this.sqlite.prepare(`SELECT * FROM events WHERE ${where} ORDER BY seq LIMIT ? OFFSET ?`)
       .all(...baseParams, limit, offset);
+    if (maxHydrateBytes === 0 || !rawItems.length) return { total, offset, limit, items: rawItems };
+    const byEvent = this.#refsByEventIdForRun(runId);
+    const items = byEvent
+      ? rawItems.map(row => this.#hydrateEventRowWithRefs(row, byEvent.get(row.id), maxHydrateBytes))
+      : rawItems;
     return { total, offset, limit, items };
+  }
+
+  compactLargeEvents({ threshold = BLOB_FIELD_THRESHOLD, batchSize = 200, maxBatchBytes = 8 * 1024 * 1024, verify = false } = {}) {
+    const selectBatch = this.sqlite.prepare(
+      `SELECT id, run_id, payload_json FROM events
+       WHERE id > ? AND type IN ('tool_call', 'tool_result') AND length(payload_json) > ?
+       ORDER BY id LIMIT ?`
+    );
+    const hasExistingRefs = this.sqlite.prepare('SELECT 1 FROM event_blob_refs WHERE event_id = ? LIMIT 1');
+    const updateRow = this.sqlite.prepare('UPDATE events SET payload_json = ? WHERE id = ?');
+    const insertRef = this.sqlite.prepare(
+      'INSERT OR REPLACE INTO event_blob_refs (event_id, run_id, field_path, blob_hash, raw_bytes) VALUES (?, ?, ?, ?, ?)'
+    );
+    let lastId = 0;
+    let scanned = 0;
+    let compacted = 0;
+    let rawBytesBefore = 0;
+    let rawBytesAfter = 0;
+    while (true) {
+      const rows = selectBatch.all(lastId, threshold, batchSize);
+      if (!rows.length) break;
+      let idx = 0;
+      while (idx < rows.length) {
+        const chunk = [];
+        let chunkBytes = 0;
+        while (idx < rows.length) {
+          const row = rows[idx];
+          const rowBytes = Buffer.byteLength(row.payload_json, 'utf8');
+          if (chunk.length > 0 && chunkBytes + rowBytes > maxBatchBytes) break;
+          chunk.push(row);
+          chunkBytes += rowBytes;
+          idx++;
+        }
+        this.transaction(() => {
+          for (const row of chunk) {
+            lastId = row.id;
+            scanned++;
+            if (hasExistingRefs.get(row.id)) continue;
+            let parsed;
+            try { parsed = JSON.parse(row.payload_json); } catch { continue; }
+            const refs = [];
+            const externalized = externalizeWithRefs(parsed, rawBuf => this.#storeBlob(rawBuf), threshold, [], refs);
+            if (!refs.length || externalized === parsed) continue;
+            const nextJson = JSON.stringify(externalized);
+            if (nextJson.length >= row.payload_json.length) continue;
+            if (verify) {
+              const roundTripped = hydrateByRefs(JSON.parse(nextJson), refs, hash => this.getBlobText(hash), Infinity);
+              if (!roundTripped.changed || JSON.stringify(roundTripped.value) !== row.payload_json) {
+                throw new Error(`Lossless verification failed for event ${row.id} in run ${row.run_id}`);
+              }
+            }
+            updateRow.run(nextJson, row.id);
+            for (const ref of refs) {
+              insertRef.run(row.id, row.run_id, ref.field_path, ref.blob_hash, ref.raw_bytes);
+            }
+            compacted++;
+            rawBytesBefore += Buffer.byteLength(row.payload_json, 'utf8');
+            rawBytesAfter += Buffer.byteLength(nextJson, 'utf8');
+          }
+        });
+      }
+    }
+    return { scanned, compacted, rawBytesBefore, rawBytesAfter };
+  }
+
+  pruneOrphanBlobs() {
+    return this.transaction(() => {
+      const info = this.#stmt(
+        'DELETE FROM event_blobs WHERE NOT EXISTS (SELECT 1 FROM event_blob_refs r WHERE r.blob_hash = event_blobs.hash)'
+      ).run();
+      return Number(info.changes ?? 0);
+    });
   }
 
   getHistoryIndex(agentId, { limit = 8, excludeRunId = null } = {}) {
@@ -690,8 +1147,8 @@ export class HubDatabase {
     includeEvents = false, limit = 20, offset = 0,
   }) {
     if (!Array.isArray(agentIds) || !agentIds.length) return { total: 0, offset, limit, items: [] };
-    const clauses = [`run.agent_id IN (${agentIds.map(() => '?').join(', ')})`];
-    const params = [...agentIds];
+    const clauses = ['run.agent_id IN (SELECT value FROM json_each(?))'];
+    const params = [JSON.stringify(agentIds)];
     if (source) { clauses.push('run.source = ?'); params.push(source); }
     if (sourceGroup === 'user') clauses.push("run.source = 'user'");
     else if (sourceGroup === 'auto') clauses.push("run.source != 'user'");
@@ -699,15 +1156,59 @@ export class HubDatabase {
     if (since) { clauses.push('run.created_at >= ?'); params.push(since); }
     if (until) { clauses.push('run.created_at <= ?'); params.push(until); }
     const needle = typeof query === 'string' && query.trim() ? query.trim().toLowerCase() : null;
+    let blobSearchTruncated = false;
     if (needle) {
       if (includeEvents) {
-        clauses.push(`(
-          instr(lower(coalesce(run.prompt, '')), ?) > 0 OR
-          instr(lower(coalesce(run.final_text, '')), ?) > 0 OR
-          instr(lower(coalesce(run.error_message, '')), ?) > 0 OR
-          EXISTS(SELECT 1 FROM events e WHERE e.run_id = run.id AND instr(lower(e.payload_json), ?) > 0)
-        )`);
-        params.push(needle, needle, needle, needle);
+        const baseWhere = clauses.join(' AND ');
+        const baseParams = [...params];
+        const blobMatchedRunIds = [];
+        const blobRows = this.sqlite.prepare(
+          `SELECT DISTINCT r.run_id, r.blob_hash, r.raw_bytes
+           FROM event_blob_refs r
+           JOIN runs AS run ON run.id = r.run_id
+           WHERE ${baseWhere}
+           ORDER BY run.created_at DESC`
+        ).all(...baseParams);
+        const blobHitCache = new Map();
+        const seenBlobRuns = new Set();
+        let decompressedBytes = 0;
+        for (const ref of blobRows) {
+          if (seenBlobRuns.has(ref.run_id)) continue;
+          let matched = blobHitCache.get(ref.blob_hash);
+          if (matched === undefined) {
+            const nextBytes = Number(ref.raw_bytes ?? 0);
+            if (decompressedBytes + nextBytes > SEARCH_BLOB_DECOMPRESS_BUDGET) {
+              blobSearchTruncated = true;
+              continue;
+            }
+            decompressedBytes += nextBytes;
+            const text = this.getBlobText(ref.blob_hash);
+            matched = Boolean(text && text.toLowerCase().includes(needle));
+            blobHitCache.set(ref.blob_hash, matched);
+          }
+          if (matched) {
+            seenBlobRuns.add(ref.run_id);
+            blobMatchedRunIds.push(ref.run_id);
+          }
+        }
+        if (blobMatchedRunIds.length) {
+          clauses.push(`(
+            instr(lower(coalesce(run.prompt, '')), ?) > 0 OR
+            instr(lower(coalesce(run.final_text, '')), ?) > 0 OR
+            instr(lower(coalesce(run.error_message, '')), ?) > 0 OR
+            EXISTS(SELECT 1 FROM events e WHERE e.run_id = run.id AND instr(lower(e.payload_json), ?) > 0) OR
+            run.id IN (SELECT value FROM json_each(?))
+          )`);
+          params.push(needle, needle, needle, needle, JSON.stringify(blobMatchedRunIds));
+        } else {
+          clauses.push(`(
+            instr(lower(coalesce(run.prompt, '')), ?) > 0 OR
+            instr(lower(coalesce(run.final_text, '')), ?) > 0 OR
+            instr(lower(coalesce(run.error_message, '')), ?) > 0 OR
+            EXISTS(SELECT 1 FROM events e WHERE e.run_id = run.id AND instr(lower(e.payload_json), ?) > 0)
+          )`);
+          params.push(needle, needle, needle, needle);
+        }
       } else {
         clauses.push(`(
           instr(lower(coalesce(run.prompt, '')), ?) > 0 OR
@@ -750,9 +1251,33 @@ export class HubDatabase {
         }
       }
       if (includeEvents) {
-        const hit = this.sqlite.prepare(
+        let hit = this.sqlite.prepare(
           'SELECT seq, type, payload_json FROM events WHERE run_id = ? AND instr(lower(payload_json), ?) > 0 ORDER BY seq LIMIT 1',
         ).get(row.id, needle);
+        if (!hit) {
+          const byEvent = this.#refsByEventIdForRun(row.id);
+          if (byEvent) {
+            const blobRows = this.sqlite.prepare(
+              `SELECT DISTINCT e.id, e.seq, e.type, e.payload_json
+               FROM events e
+               JOIN event_blob_refs r ON r.event_id = e.id
+               WHERE e.run_id = ?
+               ORDER BY e.seq`
+            ).all(row.id);
+            let snippetBudget = 4 * 1024 * 1024;
+            for (const candidate of blobRows) {
+              const refs = byEvent.get(candidate.id) ?? [];
+              const needBytes = refs.reduce((sum, r) => sum + Number(r.raw_bytes ?? 0), 0);
+              if (needBytes > snippetBudget) continue;
+              snippetBudget -= needBytes;
+              const hydrated = this.#hydrateEventRowWithRefs(candidate, refs, Infinity);
+              if (hydrated.payload_json.toLowerCase().includes(needle)) {
+                hit = hydrated;
+                break;
+              }
+            }
+          }
+        }
         if (hit) {
           const idx = hit.payload_json.toLowerCase().indexOf(needle);
           const start = Math.max(0, idx - 60);
@@ -781,11 +1306,11 @@ export class HubDatabase {
       ...(row.error_message ? { error: clip(row.error_message, 200) } : {}),
       ...(needle ? { matchedSnippet: snippetFor(row) } : {}),
     }));
-    return { total, offset, limit, items };
+    return { total, offset, limit, items, ...(blobSearchTruncated ? { truncated: true } : {}) };
   }
 
   nextEventSeq(runId) {
-    return this.sqlite.prepare('SELECT coalesce(max(seq), 0) + 1 AS seq FROM events WHERE run_id = ?').get(runId).seq;
+    return this.#stmt('SELECT coalesce(max(seq), 0) + 1 AS seq FROM events WHERE run_id = ?').get(runId).seq;
   }
 
   #hydrateDecision(row) {
@@ -888,6 +1413,52 @@ export class HubDatabase {
       WHERE id = ? AND status = 'pending'
     `).run(note, timestamp, timestamp, id);
     return updated.changes > 0 ? this.getDecision(id) : null;
+  }
+
+  #hydrateApprovalRule(row) {
+    if (!row) return null;
+    let match = {};
+    let response = {};
+    try { match = JSON.parse(row.match_json); } catch {}
+    try { response = JSON.parse(row.response_json); } catch {}
+    return { ...row, enabled: Boolean(row.enabled), match, response };
+  }
+
+  createApprovalRule({ agent_id = '*', kind, match, response, note = null, created_by = 'human', expires_at = null }) {
+    const id = randomUUID();
+    const created_at = now();
+    this.insert('approval_rules', {
+      id, agent_id, kind,
+      match_json: JSON.stringify(match),
+      response_json: JSON.stringify(response),
+      note, created_by, enabled: 1, hit_count: 0, last_hit_at: null, expires_at, created_at,
+    });
+    return this.getApprovalRule(id);
+  }
+
+  getApprovalRule(id) {
+    return this.#hydrateApprovalRule(this.#stmt('SELECT * FROM approval_rules WHERE id = ?').get(id));
+  }
+
+  listApprovalRules({ agentId = null, enabledOnly = false, kind = null } = {}) {
+    const clauses = [];
+    const params = [];
+    if (enabledOnly) clauses.push('enabled = 1');
+    if (kind) { clauses.push('kind = ?'); params.push(kind); }
+    if (agentId) { clauses.push("(agent_id = ? OR agent_id = '*')"); params.push(agentId); }
+    const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
+    return this.sqlite.prepare(`
+      SELECT * FROM approval_rules ${where}
+      ORDER BY CASE WHEN agent_id = '*' THEN 1 ELSE 0 END, created_at DESC, rowid DESC
+    `).all(...params).map(row => this.#hydrateApprovalRule(row));
+  }
+
+  deleteApprovalRule(id) {
+    return this.#stmt('DELETE FROM approval_rules WHERE id = ?').run(id).changes > 0;
+  }
+
+  recordApprovalRuleHit(id) {
+    this.#stmt('UPDATE approval_rules SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?').run(now(), id);
   }
 
   recoverInterrupted() {

@@ -110,27 +110,48 @@ export function formatToolInput(callPayload, resultPayload) {
   return JSON.stringify(src, null, 2);
 }
 
+function formatBlobOrString(value) {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && typeof value.$orgdeck_blob === 'string') {
+    const kb = Math.max(1, Math.round((value.raw_bytes ?? 0) / 1024));
+    return `${value.preview ?? ''}\n…（大内容已压缩外置存储，原始约 ${kb} KB，hash: ${value.$orgdeck_blob.slice(0, 12)}）`;
+  }
+  return null;
+}
+
+export function findBlobRefs(value, out = []) {
+  if (!value || typeof value !== 'object') return out;
+  if (Array.isArray(value)) {
+    for (const item of value) findBlobRefs(item, out);
+    return out;
+  }
+  if (typeof value.$orgdeck_blob === 'string' && /^[0-9a-f]{64}$/.test(value.$orgdeck_blob)) {
+    out.push({ hash: value.$orgdeck_blob, rawBytes: Number(value.raw_bytes ?? 0) });
+    return out;
+  }
+  for (const v of Object.values(value)) findBlobRefs(v, out);
+  return out;
+}
+
 export function formatToolOutput(resultPayload) {
   if (!resultPayload) return '';
-  if (typeof resultPayload.aggregatedOutput === 'string') {
-    return resultPayload.aggregatedOutput.trim() || '(无输出)';
-  }
-  if (typeof resultPayload.state?.output === 'string') {
-    return resultPayload.state.output.trim() || '(无输出)';
-  }
-  if (typeof resultPayload.output === 'string') {
-    return resultPayload.output.trim() || '(无输出)';
-  }
-  if (typeof resultPayload.content === 'string') {
-    return resultPayload.content.trim() || '(无输出)';
+  for (const candidate of [
+    resultPayload.aggregatedOutput,
+    resultPayload.state?.output,
+    resultPayload.output,
+    resultPayload.content,
+    resultPayload.text,
+  ]) {
+    const formatted = formatBlobOrString(candidate);
+    if (formatted !== null) return formatted.trim() || '(无输出)';
   }
   if (Array.isArray(resultPayload.content)) {
-    const texts = resultPayload.content.map(block => (typeof block === 'string' ? block : block?.text ?? JSON.stringify(block)));
+    const texts = resultPayload.content.map(block => {
+      const direct = formatBlobOrString(block) ?? formatBlobOrString(block?.text);
+      return direct !== null ? direct : JSON.stringify(block);
+    });
     const joined = texts.join('\n').trim();
     return joined || '(无输出)';
-  }
-  if (typeof resultPayload.text === 'string') {
-    return resultPayload.text.trim() || '(无输出)';
   }
   return JSON.stringify(resultPayload, null, 2);
 }
@@ -153,12 +174,12 @@ export function buildTraceItems(records) {
           thoughtByItem.set(payload.itemId, block);
           items.push(block);
         }
-        block.text += payload.text ?? '';
+        block.text += formatBlobOrString(payload.text) ?? '';
         const preview = firstLine(block.text);
         if (preview) block.title = truncate(preview, 88);
       } else {
         thoughtCount++;
-        const text = payload.text ?? (payload.tokens ? payload.tokens + ' tokens' : JSON.stringify(payload, null, 2));
+        const text = formatBlobOrString(payload.text) ?? (payload.tokens ? payload.tokens + ' tokens' : JSON.stringify(payload, null, 2));
         items.push({
           kind: 'thought',
           key: 'thought-ev:' + event.id,
@@ -252,7 +273,7 @@ export function buildTurnTimeline(records, { finalText = null, status = 'complet
     const payload = event.payload ?? {};
     if (event.type === 'text') {
       const itemId = payload.itemId ?? null;
-      const chunk = payload.text ?? '';
+      const chunk = formatBlobOrString(payload.text) ?? '';
       if (itemId && !payload.delta && textByItemId.has(itemId)) {
         textByItemId.get(itemId).text = chunk;
         continue;
@@ -278,13 +299,13 @@ export function buildTurnTimeline(records, { finalText = null, status = 'complet
           batch.thoughtByItem.set(payload.itemId, item);
           batch.items.push(item);
         }
-        item.text += payload.text ?? '';
+        item.text += formatBlobOrString(payload.text) ?? '';
         const preview = firstLine(item.text);
         if (preview) item.title = truncate(preview, 88);
       } else {
         batch.thoughtCount++;
         totalThoughts++;
-        const text = payload.text ?? (payload.tokens ? payload.tokens + ' tokens' : JSON.stringify(payload, null, 2));
+        const text = formatBlobOrString(payload.text) ?? (payload.tokens ? payload.tokens + ' tokens' : JSON.stringify(payload, null, 2));
         batch.items.push({
           kind: 'thought',
           key: 'thought-ev:' + event.id,

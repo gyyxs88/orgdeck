@@ -180,9 +180,19 @@ const tools = [
     limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
   }),
 ];
-const isWorkerRole = process.argv.includes('--worker') || process.env.AGENT_HUB_CALLER_ROLE === 'worker';
-const activeTools = isWorkerRole ? tools.filter(item => item.name === 'search_history' || item.name === 'read_run') : tools;
+const isApprovalScope = process.argv.includes('--approval') || process.env.AGENT_HUB_CALLER_SCOPE === 'approval';
+const isWorkerRole = !isApprovalScope && (process.argv.includes('--worker') || process.env.AGENT_HUB_CALLER_ROLE === 'worker');
+const approvalToolNames = new Set(['list_pending_approvals', 'decide_approval', 'escalate_approval', 'read_run', 'read_agent']);
+const workerToolNames = new Set(['search_history', 'read_run']);
+const activeTools = isApprovalScope
+  ? tools.filter(item => approvalToolNames.has(item.name))
+  : (isWorkerRole ? tools.filter(item => workerToolNames.has(item.name)) : tools);
 const protocolVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+const approvalInstructions = '你正在 OrgDeck 独立临时审批会话中审理下属的权限/派发请求（不会污染你的主线程）。' +
+  '1) 常规安全操作直接调用 decide_approval 放行（常规重复安全操作可按需选 acceptForSession 或 _meta.persist="session"）；' +
+  '2) 需要核对上下文时，按提示中的 runId/agentId 调用 read_run 或 read_agent 按需查阅；' +
+  '3) 涉及高风险生产变更、真实资金支出、对外不可撤回发送或超出授权范围时，附简洁分析调用 escalate_approval 升级给上级或人工老板；' +
+  '4) 做出结论后立即结束本轮。';
 const workerInstructions = '你是 OrgDeck 平台内的执行员工。当需要核对本角色此前的执行记录、历史结论或跨引擎切换前的工具输出时，可调用 search_history 检索全量历史，再用 read_run 读取完整原文与分页事件明细（仅限本角色自身记录，只读）。';
 const instructions = '总经理负责派发、验收与决定后续安排，项目主管负责所辖项目与下属团队（可按需下设子项目主管或员工）。派发任务给下属后立即结束本轮待命，禁止轮询等待，下属完成后平台会自动回调通知你。' +
   '【老板拍板铁律】总经理凡是遇到需要老板做决定/拍板的事项（方案取舍、费用授权、对外发送、高危变更、优先级确认等），必须调用 request_decision 登记到老板的审批看板，结合实际场景设计 2~6 个具体可落地的 options（不要偷懒只给同意/否决，推荐项标 recommended: true，多选场景传 multiSelect: true），严禁只在聊天文字里口头提问等待回复；登记前可按需调 list_decisions 防重，情况变化不再需要拍板时调 cancel_decision 撤回。老板在看板拍板后平台会自动通知你执行。' +
@@ -243,7 +253,7 @@ async function handle(line) {
         protocolVersion: protocolVersions.includes(params?.protocolVersion) ? params.protocolVersion : protocolVersions[0],
         capabilities: { tools: {} },
         serverInfo: { name: 'agent_hub', version: '0.2.0' },
-        instructions: isWorkerRole ? workerInstructions : instructions,
+        instructions: isApprovalScope ? approvalInstructions : (isWorkerRole ? workerInstructions : instructions),
       };
       break;
     case 'ping':

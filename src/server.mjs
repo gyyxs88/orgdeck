@@ -1,13 +1,15 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { basename, extname, isAbsolute, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import { createAdapterFactory, engines } from './adapters/index.mjs';
 import { isMcpName } from './adapters/codex-app-server.mjs';
 import { localOpenCodeProxyConfig } from './adapters/opencode.mjs';
 import { remoteOpenCodeConfig, validateRemoteBin, validateSshHost } from './adapters/opencode-ssh.mjs';
+import { buildRuleFromInteraction, validateApprovalRuleInput } from './approval-policy.mjs';
 import { ApprovalRouter } from './approval-router.mjs';
 import { cliEngines, createCliManager } from './cli-manager.mjs';
 import { HubCoordinator } from './coordinator.mjs';
@@ -39,6 +41,89 @@ const assets = new Map([
   ['/trace-utils.js', ['trace-utils.js', 'text/javascript; charset=utf-8']],
 ]);
 const publicRemoteAssets = new Set(['/favicon.svg', '/manifest.json', '/icon-180.png', '/icon-512.png']);
+const compressibleMimes = /^(?:text\/|application\/javascript|application\/json|image\/svg\+xml)/i;
+const staticAssetCache = new Map();
+
+function loadStaticAsset(file, mime) {
+  const url = new URL('public/' + file, import.meta.url);
+  const stat = statSync(url);
+  const cached = staticAssetCache.get(file);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached;
+  const raw = readFileSync(url);
+  const baseHash = createHash('sha1').update(raw).digest('hex').slice(0, 16);
+  const compress = compressibleMimes.test(mime) && raw.length >= 1024;
+  const entry = {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    etagRaw: `"${baseHash}-raw"`,
+    etagBr: `"${baseHash}-br"`,
+    etagGzip: `"${baseHash}-gz"`,
+    raw,
+    br: compress ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } }) : null,
+    gzip: compress ? gzipSync(raw, { level: 6 }) : null,
+  };
+  staticAssetCache.set(file, entry);
+  return entry;
+}
+
+function negotiateStaticEncoding(acceptHeader, asset) {
+  const weights = new Map();
+  let wildcardQ = null;
+  for (const part of String(acceptHeader ?? '').split(',')) {
+    const [rawName, ...params] = part.trim().toLowerCase().split(';');
+    const name = rawName.trim();
+    if (!name) continue;
+    let q = 1;
+    for (const param of params) {
+      const match = param.trim().match(/^q\s*=\s*([0-9.]+)$/);
+      if (match) {
+        const parsed = Number(match[1]);
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (name === '*') wildcardQ = q;
+    else weights.set(name, q);
+  }
+  const qOf = enc => weights.has(enc) ? weights.get(enc) : (wildcardQ ?? 0);
+  const qIdentity = weights.has('identity') ? weights.get('identity') : (wildcardQ ?? 1);
+  const qBr = asset.br ? qOf('br') : 0;
+  const qGzip = asset.gzip ? qOf('gzip') : 0;
+  if (qBr > 0 && qBr >= qGzip) return 'br';
+  if (qGzip > 0) return 'gzip';
+  if (qIdentity > 0) return 'identity';
+  return null;
+}
+
+function serveStaticAsset(req, res, file, mime) {
+  const asset = loadStaticAsset(file, mime);
+  const encoding = negotiateStaticEncoding(req.headers['accept-encoding'], asset);
+  if (!encoding) {
+    res.writeHead(406, { 'Content-Type': 'text/plain; charset=utf-8', Vary: 'Accept-Encoding' });
+    return res.end('Not Acceptable');
+  }
+  const etag = encoding === 'br' ? asset.etagBr : encoding === 'gzip' ? asset.etagGzip : asset.etagRaw;
+  const body = encoding === 'br' ? asset.br : encoding === 'gzip' ? asset.gzip : asset.raw;
+  const headers = {
+    'Content-Type': mime,
+    ETag: etag,
+    'Cache-Control': 'no-cache',
+    Vary: 'Accept-Encoding',
+  };
+  if (encoding !== 'identity') headers['Content-Encoding'] = encoding;
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (typeof ifNoneMatch === 'string' && ifNoneMatch.split(',').some(tag => tag.trim() === etag || tag.trim() === 'W/' + etag || tag.trim() === '*')) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+  headers['Content-Length'] = body.length;
+  res.writeHead(200, headers);
+  return res.end(body);
+}
+
+function serializeEvent(event) {
+  const { payload_json, ...rest } = event;
+  return { ...rest, payload: event.payload ?? JSON.parse(payload_json) };
+}
 const choices = {
   role: ['gm', 'manager', 'worker'],
   engine: engines,
@@ -184,6 +269,8 @@ function agentFields(body, current) {
     }
     if (extra?.disabledMcps !== undefined && (!Array.isArray(extra.disabledMcps) ||
       !extra.disabledMcps.every(isMcpName))) invalid('disabledMcps');
+    if (extra?.allowedMcps !== undefined && (!Array.isArray(extra.allowedMcps) ||
+      !extra.allowedMcps.every(isMcpName))) invalid('allowedMcps');
     fields.extra_config_json = extra === null ? null : JSON.stringify(extra);
   }
   const engine = fields.engine ?? current?.engine;
@@ -235,18 +322,32 @@ export const defaultGmSystemPrompt = `你是本公司的「总经理（GM）」�
 4. 仅在老板明确要求修订你的规则时，先调 read_agent 读取你当前的 system_prompt，再调用 update_agent（仅传 agentId 和 system_prompt）更新自己的岗位说明书，绝不擅自删除或放宽既有红线。`;
 
 export function createHubServer({
-  dataDir = resolve(root, 'data'), getAdapter, heartbeatMs = 15000, defaultCwd = resolve(root), maxChainDepth, sshHome,
+  dataDir = resolve(root, 'data'), getAdapter, heartbeatMs = 15000, maxSseBufferedBytes = 4 * 1024 * 1024,
+  defaultCwd = resolve(root), maxChainDepth, sshHome,
   cronIntervalMs, enableCron = true, engineOptions = createEngineOptions(), cliManager = createCliManager(),
   quotaService, gmSystemPrompt = defaultGmSystemPrompt,
   keyProxy = new LocalKeyProxy({ dataDir }), remoteBootstrap = { probeRemoteOpenCode, bootstrapRemoteOpenCode },
   feishuBridge, enableFeishu = true, remoteAccess, enableRemoteTunnel = true,
+  approvalAdminToken = process.env.ORGDECK_APPROVAL_ADMIN_TOKEN || randomBytes(32).toString('hex'),
 } = {}) {
   const internalToken = randomBytes(32).toString('hex');
+  const resolvedApprovalAdminToken = typeof approvalAdminToken === 'string' && approvalAdminToken.trim()
+    ? approvalAdminToken.trim()
+    : randomBytes(32).toString('hex');
   const uploadDir = resolve(dataDir, 'uploads');
   const db = new HubDatabase(resolve(dataDir, 'hub.sqlite'));
+  const adapterFactory = getAdapter ?? createAdapterFactory({}, { codexIsolatedHome: resolve(dataDir, 'codex-home'), keyProxy });
   quotaService ??= createQuotaService({
     dataDir,
     findLatestClaudeLog: () => db.getLatestEngineLogPath('claude'),
+    readLiveCodexRateLimits: opts => {
+      try {
+        const codex = adapterFactory('codex');
+        return typeof codex?.readRateLimits === 'function' ? codex.readRateLimits(opts) : null;
+      } catch {
+        return null;
+      }
+    },
   });
   const defaults = {
     max_chain_depth: maxChainDepth ?? Number(process.env.AGENT_HUB_MAX_CHAIN_DEPTH ?? 12),
@@ -258,7 +359,7 @@ export function createHubServer({
   delete settings.wecom_webhook;
   const scheduler = new AgentScheduler(db, {
     logDir: resolve(dataDir, 'logs'), uploadDir,
-    getAdapter: getAdapter ?? createAdapterFactory({}, { codexIsolatedHome: resolve(dataDir, 'codex-home'), keyProxy }),
+    getAdapter: adapterFactory,
     getHubContext,
     onEngineRateLimit: (engine, info) => {
       if (engine === 'claude') quotaService.recordClaudeRateLimit?.(info);
@@ -433,6 +534,11 @@ export function createHubServer({
     });
   }
   const streams = new Set();
+  const sseClients = new Set();
+  const droppableSseTypes = new Set(['text', 'thought', 'usage', 'live_note']);
+  const overviewSkipTypes = new Set(['text', 'thought', 'tool_result', 'final']);
+  const overviewNoteState = new Map();
+  const overviewNoteFlushTimers = new Map();
   let picker;
   let cachedEngineOptions;
   let loadingEngineOptions;
@@ -494,35 +600,194 @@ export function createHubServer({
     return createHmac('sha256', internalToken).update(JSON.stringify([callerId, runId])).digest('hex');
   }
 
+  function requireApprovalAdmin(req) {
+    const raw = req.headers?.['x-orgdeck-admin-token'];
+    if (typeof raw === 'string' && raw) {
+      const provided = Buffer.from(raw, 'utf8');
+      const expected = Buffer.from(resolvedApprovalAdminToken, 'utf8');
+      if (provided.length === expected.length && timingSafeEqual(provided, expected)) {
+        return 'human:admin-token';
+      }
+    }
+    throw new HubError(403, 'ADMIN_AUTH_REQUIRED', '管理自动审批规则或持久化规则需要独立的管理员凭证（X-OrgDeck-Admin-Token）');
+  }
+
   function getHubContext(agent, run, { persistent = false } = {}) {
     const address = server.address();
     if (!address || typeof address === 'string') return;
     const host = { '127.0.0.1': '127.0.0.1', '0.0.0.0': '127.0.0.1', '::1': '[::1]', '::': '[::1]' }[address.address];
     const runId = persistent ? 'active' : run.id;
+    const scope = run?.source === 'approval' && run?.session_mode === 'ephemeral' ? 'approval' : undefined;
     if (host) return {
       url: 'http://' + host + ':' + address.port, token: tokenFor(agent.id, runId),
       callerId: agent.id, runId, role: agent.role,
+      ...(scope ? { scope } : {}),
     };
   }
 
-  function sse(res, agentId) {
+  function flushSseGapNotice(client) {
+    if (!client.gapPending || client.res.writableEnded || client.res.destroyed) return;
+    if ((client.res.writableLength ?? 0) > maxSseBufferedBytes) return;
+    const runIds = [...client.gapRunIds];
+    client.gapPending = false;
+    client.gapRunIds.clear();
+    const frame = 'id: 0\ndata: ' + JSON.stringify({
+      id: 0, run_id: runIds[0] ?? null, agent_id: client.agentId ?? null, seq: 0,
+      type: 'stream_gap', payload: { reason: 'backpressure', runIds }, created_at: new Date().toISOString(),
+    }) + '\n\n';
+    client.res.write(frame);
+  }
+
+  function writeSseFrame(client, frame, droppable = false, eventMeta = null) {
+    const { res } = client;
+    if (res.writableEnded || res.destroyed) return;
+    const queued = res.writableLength ?? 0;
+    if (queued > maxSseBufferedBytes) {
+      if (droppable && queued <= maxSseBufferedBytes * 2) {
+        if (!client.overview && eventMeta && (eventMeta.type === 'text' || eventMeta.type === 'thought')) {
+          if (eventMeta.run_id) client.gapRunIds.add(eventMeta.run_id);
+          if (!client.gapPending) {
+            client.gapPending = true;
+            res.once('drain', () => flushSseGapNotice(client));
+          }
+        }
+        return;
+      }
+      res.destroy();
+      return;
+    }
+    if (client.gapPending) flushSseGapNotice(client);
+    res.write(frame);
+  }
+
+  function extractLastLineSnippet(text, maxLen = 40) {
+    const lines = String(text ?? '').split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const trimmed = lines[i].trim();
+      if (trimmed) return trimmed.length > maxLen ? trimmed.slice(0, maxLen - 1) + '…' : trimmed;
+    }
+    return '';
+  }
+
+  function summarizeOverviewTool(payload) {
+    const rawCmd = payload?.commandActions?.[0]?.command ?? payload?.command ?? payload?.input?.command ?? payload?.state?.input?.command;
+    if (typeof rawCmd === 'string' && rawCmd.trim()) {
+      const clean = rawCmd.trim().split(/\r?\n/)[0].replace(/\s+/g, ' ');
+      return '命令: ' + (clean.length > 34 ? clean.slice(0, 33) + '…' : clean);
+    }
+    const name = payload?.tool_name ?? payload?.name ?? payload?.tool ?? payload?.title ?? payload?.type ?? '工具';
+    const cleanName = String(name);
+    return '工具: ' + (cleanName.length > 34 ? cleanName.slice(0, 33) + '…' : cleanName);
+  }
+
+  function pushOverviewLiveNote(agentId, runId, note) {
+    const hasOverview = [...sseClients].some(c => c.overview && (!c.agentId || c.agentId === agentId));
+    if (!hasOverview) return;
+    const frame = 'id: 0\ndata: ' + JSON.stringify({
+      id: 0, run_id: runId ?? null, agent_id: agentId, seq: 0,
+      type: 'live_note', payload: { note }, created_at: new Date().toISOString(),
+    }) + '\n\n';
+    for (const client of sseClients) {
+      if (client.overview && (!client.agentId || client.agentId === agentId)) {
+        writeSseFrame(client, frame, true);
+      }
+    }
+  }
+
+  function overviewStateKey(agentId, runId) {
+    return `${agentId}:${runId || ''}`;
+  }
+
+  function scheduleOverviewNote(agentId, runId, note) {
+    const key = overviewStateKey(agentId, runId);
+    const state = overviewNoteState.get(key) ?? { agentId, runId, tail: '', stepCount: 0, pendingNote: null };
+    state.pendingNote = note;
+    overviewNoteState.set(key, state);
+    if (overviewNoteFlushTimers.has(key)) return;
+    const timer = setTimeout(() => {
+      overviewNoteFlushTimers.delete(key);
+      const current = overviewNoteState.get(key);
+      if (!current?.pendingNote) return;
+      const text = current.pendingNote;
+      current.pendingNote = null;
+      pushOverviewLiveNote(current.agentId, current.runId, text);
+    }, 200);
+    timer.unref?.();
+    overviewNoteFlushTimers.set(key, timer);
+  }
+
+  const unsubscribeSse = scheduler.subscribe(event => {
+    if (!sseClients.size) return;
+    const clean = serializeEvent(event);
+    const droppable = droppableSseTypes.has(clean.type);
+    let fullFrame = null;
+    let overviewFrame = null;
+    let hasOverviewClients = false;
+
+    for (const client of sseClients) {
+      if (client.agentId && clean.agent_id !== client.agentId) continue;
+      if (!client.overview) {
+        fullFrame ??= 'id: ' + clean.id + '\ndata: ' + JSON.stringify(clean) + '\n\n';
+        writeSseFrame(client, fullFrame, droppable, clean);
+        continue;
+      }
+      hasOverviewClients = true;
+      if (overviewSkipTypes.has(clean.type)) continue;
+      if (clean.type === 'tool_call') continue;
+      overviewFrame ??= fullFrame ?? ('id: ' + clean.id + '\ndata: ' + JSON.stringify(clean) + '\n\n');
+      writeSseFrame(client, overviewFrame, droppable, clean);
+    }
+
+    if (!hasOverviewClients || !clean.agent_id) return;
+    const payload = clean.payload ?? {};
+    const key = overviewStateKey(clean.agent_id, clean.run_id);
+    if (clean.type === 'status' && ['completed', 'failed', 'stopped', 'rejected'].includes(payload.status)) {
+      clearTimeout(overviewNoteFlushTimers.get(key));
+      overviewNoteFlushTimers.delete(key);
+      overviewNoteState.delete(key);
+      return;
+    }
+    if (clean.type === 'tool_call') {
+      const state = overviewNoteState.get(key) ?? { agentId: clean.agent_id, runId: clean.run_id, tail: '', stepCount: 0, pendingNote: null };
+      state.stepCount++;
+      overviewNoteState.set(key, state);
+      scheduleOverviewNote(clean.agent_id, clean.run_id, `#${state.stepCount} ${summarizeOverviewTool(payload)}`);
+    } else if (clean.type === 'thought') {
+      const state = overviewNoteState.get(key);
+      const steps = state?.stepCount ?? 0;
+      scheduleOverviewNote(clean.agent_id, clean.run_id, steps ? `#${steps} 深度思考中…` : '深度思考中…');
+    } else if (clean.type === 'text') {
+      const state = overviewNoteState.get(key) ?? { agentId: clean.agent_id, runId: clean.run_id, tail: '', stepCount: 0, pendingNote: null };
+      const chunk = typeof payload.text === 'string' ? payload.text : '';
+      state.tail = (payload.delta ? state.tail + chunk : chunk).slice(-240);
+      overviewNoteState.set(key, state);
+      const snippet = extractLastLineSnippet(state.tail, 34);
+      scheduleOverviewNote(clean.agent_id, clean.run_id, snippet ? '💬 ' + snippet : '正在输出回复…');
+    }
+  });
+
+  function sse(res, agentId, { overview = false } = {}) {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
     });
     res.write(': connected\n\n');
-    const unsubscribe = scheduler.subscribe(event => {
-      if (!res.writableEnded && (!agentId || event.agent_id === agentId)) {
-        res.write('id: ' + event.id + '\ndata: ' + JSON.stringify(event) + '\n\n');
-      }
-    });
+    const client = { res, agentId: agentId || null, overview: Boolean(overview), gapPending: false, gapRunIds: new Set() };
     const timer = setInterval(() => {
-      if (!res.writableEnded) res.write(': heartbeat\n\n');
+      if (!res.writableEnded && !res.destroyed) {
+        if ((res.writableLength ?? 0) > maxSseBufferedBytes) {
+          res.destroy();
+          return;
+        }
+        if (client.gapPending) flushSseGapNotice(client);
+        res.write(': heartbeat\n\n');
+      }
     }, heartbeatMs);
     streams.add(res);
+    sseClients.add(client);
     res.once('close', () => {
       clearInterval(timer);
-      unsubscribe();
+      sseClients.delete(client);
       streams.delete(res);
     });
   }
@@ -545,8 +810,8 @@ export function createHubServer({
     return run;
   }
 
-  function runEvents(runId) {
-    return db.listEvents(runId).map(event => ({ ...event, payload: JSON.parse(event.payload_json) }));
+  function runEvents(runId, { maxHydrateBytes = Infinity } = {}) {
+    return db.listEvents(runId, { maxHydrateBytes }).map(serializeEvent);
   }
 
   async function updateAgent(current, body, fields) {
@@ -1005,6 +1270,10 @@ export function createHubServer({
     const { name, arguments: args } = await readBody(req);
     const isReadOnlyHistory = name === 'search_history' || name === 'read_run';
     const { agent: caller, run } = coordinator.caller(callerId, runId, { allowWorker: isReadOnlyHistory });
+    if (run?.source === 'approval' && run?.session_mode === 'ephemeral' &&
+        !['list_pending_approvals', 'decide_approval', 'escalate_approval', 'read_run', 'read_agent'].includes(name)) {
+      throw new HubError(403, 'FORBIDDEN', '独立审批临时会话仅允许调用审批与只读回查工具');
+    }
     if (!args || typeof args !== 'object' || Array.isArray(args)) invalid('arguments');
     if (name === 'search_history') {
       if (args.agentId !== undefined && (typeof args.agentId !== 'string' || !args.agentId.trim())) invalid('agentId');
@@ -1101,7 +1370,7 @@ export function createHubServer({
         });
         return {
           run: targetRun,
-          events: page.items.map(event => ({ ...event, payload: JSON.parse(event.payload_json) })),
+          events: page.items.map(serializeEvent),
           totalEvents: page.total,
           eventOffset: page.offset,
           eventLimit: page.limit,
@@ -1260,8 +1529,7 @@ export function createHubServer({
     if (!remote.isAuthenticated(req)) {
       if (method === 'GET' && publicRemoteAssets.has(pathname)) {
         const [file, mime] = assets.get(pathname);
-        res.writeHead(200, { 'Content-Type': mime });
-        return res.end(readFileSync(new URL('public/' + file, import.meta.url)));
+        return serveStaticAsset(req, res, file, mime);
       }
       if (method === 'GET' && (pathname === '/' || pathname === '/index.html' || pathname === '/login')) {
         res.writeHead(200, {
@@ -1320,7 +1588,20 @@ export function createHubServer({
     const engineUpgrade = pathname.match(/^\/api\/engines\/([^/]+)\/upgrade$/);
     if (method === 'POST' && engineUpgrade) return reply(res, 200, await upgradeEngine(engineUpgrade[1]));
     if (method === 'GET') {
-      if (pathname === '/api/health') return reply(res, 200, { ok: true, active: scheduler.getActiveState() });
+      if (pathname === '/api/health') {
+        let version = null;
+        try { version = JSON.parse(readFileSync(resolve(root, 'VERSION.json'), 'utf8')); } catch {
+          try { version = { version: JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')).version }; } catch { /* ignore */ }
+        }
+        return reply(res, 200, {
+          ok: true,
+          pid: process.pid,
+          root,
+          dataDir,
+          version,
+          active: scheduler.getActiveState(),
+        });
+      }
       if (pathname === '/api/engines/versions') {
         return reply(res, 200, { engines: await cliManager.checkAll({ refresh: url.searchParams.get('refresh') === '1' }) });
       }
@@ -1354,6 +1635,9 @@ export function createHubServer({
       }
       if (pathname === '/api/fs/ssh-hosts') return reply(res, 200, { hosts: await listSshHosts(sshHome) });
       if (pathname === '/api/approvals') return reply(res, 200, db.listApprovals());
+      if (pathname === '/api/approval-rules') {
+        return reply(res, 200, db.listApprovalRules({ agentId: url.searchParams.get('agentId') }));
+      }
       if (pathname === '/api/decisions') {
         const status = url.searchParams.get('status') ?? 'all';
         if (!['pending', 'decided', 'cancelled', 'all'].includes(status)) invalid('status');
@@ -1399,23 +1683,32 @@ export function createHubServer({
         res.writeHead(200, headers);
         return pipeline(createReadStream(upload.path), res);
       }
-      if (pathname === '/api/events') return sse(res, url.searchParams.get('agentId'));
+      if (pathname === '/api/events') {
+        return sse(res, url.searchParams.get('agentId'), { overview: url.searchParams.get('scope') === 'overview' });
+      }
       if (pathname === '/api/agents') {
         const agents = db.listAgents(url.searchParams.get('includeArchived') === '1');
+        const allPending = scheduler.listPendingInteractions();
+        const interactionCounts = new Map();
+        for (const info of allPending) {
+          let entry = interactionCounts.get(info.agent_id);
+          if (!entry) { entry = { human: 0, internal: 0 }; interactionCounts.set(info.agent_id, entry); }
+          if (info.assignee_type === 'agent') entry.internal++;
+          else entry.human++;
+        }
         return reply(res, 200, agents.map(agent => {
-          const interactions = scheduler.listPendingInteractions(agent.id);
-          const internal = interactions.filter(info => info.assignee_type === 'agent').length;
+          const counts = interactionCounts.get(agent.id);
           return {
-            ...agent, pending_interactions: interactions.length - internal, internal_interactions: internal,
+            ...agent,
+            pending_interactions: counts?.human ?? 0,
+            internal_interactions: counts?.internal ?? 0,
             can_steer: scheduler.canSteer(agent.id),
           };
         }));
       }
       if (assets.has(pathname)) {
         const [file, mime] = assets.get(pathname);
-        const content = readFileSync(new URL('public/' + file, import.meta.url));
-        res.writeHead(200, { 'Content-Type': mime });
-        return res.end(content);
+        return serveStaticAsset(req, res, file, mime);
       }
       if (pathname === '/api/history/search') {
         const query = url.searchParams.get('q') ?? '';
@@ -1443,14 +1736,26 @@ export function createHubServer({
       }
       const runDetailId = pathname.match(/^\/api\/runs\/([^/]+)$/)?.[1];
       if (runDetailId) {
-        const run = getRun(runDetailId);
+        const run = db.attachReplyMeta(getRun(runDetailId));
         const owner = db.getAgent(run.agent_id);
-        return reply(res, 200, { ...run, agent_name: owner?.name ?? null, events: runEvents(runDetailId) });
+        const maxHydrateBytes = url.searchParams.get('hydrate') === '1' ? Infinity : 256 * 1024;
+        return reply(res, 200, { ...run, agent_name: owner?.name ?? null, events: runEvents(runDetailId, { maxHydrateBytes }) });
+      }
+      const runBlobMatch = pathname.match(/^\/api\/runs\/([^/]+)\/blobs\/([0-9a-f]{64})$/);
+      if (runBlobMatch) {
+        const [, blobRunId, hash] = runBlobMatch;
+        getRun(blobRunId);
+        if (!db.runHasBlob(blobRunId, hash)) throw new HubError(404, 'NOT_FOUND', '事件内容块不存在');
+        const text = db.getBlobText(hash);
+        if (text === null) throw new HubError(404, 'NOT_FOUND', '事件内容块不存在');
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'private, max-age=3600' });
+        return res.end(text);
       }
       const runId = pathname.match(/^\/api\/runs\/([^/]+)\/events$/)?.[1];
       if (runId) {
         getRun(runId);
-        return reply(res, 200, runEvents(runId));
+        const maxHydrateBytes = url.searchParams.get('hydrate') === '1' ? Infinity : 256 * 1024;
+        return reply(res, 200, runEvents(runId, { maxHydrateBytes }));
       }
     }
     if (method === 'POST' && pathname === '/api/stop-all') {
@@ -1521,9 +1826,50 @@ export function createHubServer({
       return reply(res, 201, db.createAgent(fields));
     }
 
+    if (method === 'POST' && pathname === '/api/approval-rules') {
+      const actor = requireApprovalAdmin(req);
+      const ruleInput = validateApprovalRuleInput(await readBody(req));
+      if (ruleInput.agent_id !== '*') getAgent(ruleInput.agent_id);
+      return reply(res, 201, db.createApprovalRule({ ...ruleInput, created_by: actor }));
+    }
+    const deleteRuleId = pathname.match(/^\/api\/approval-rules\/([^/]+)$/)?.[1];
+    if (method === 'DELETE' && deleteRuleId) {
+      requireApprovalAdmin(req);
+      if (!db.deleteApprovalRule(deleteRuleId)) throw new HubError(404, 'NOT_FOUND', '审批规则不存在');
+      res.writeHead(204);
+      return res.end();
+    }
+
     const respondId = pathname.match(/^\/api\/interactions\/([^/]+)\/respond$/)?.[1];
     if (method === 'POST' && respondId) {
-      return reply(res, 200, scheduler.respondInteraction(respondId, await readBody(req)));
+      const body = await readBody(req);
+      const { rememberRule, ...responsePayload } = body;
+      let actor = null;
+      let builtRule = null;
+      if (rememberRule) {
+        actor = requireApprovalAdmin(req);
+        if (rememberRule !== true && (typeof rememberRule !== 'object' || Array.isArray(rememberRule))) {
+          invalid('rememberRule');
+        }
+        const pendingInfo = scheduler.getPendingInteraction(respondId)?.info ?? null;
+        if (pendingInfo) {
+          const opts = typeof rememberRule === 'object' ? rememberRule : {};
+          builtRule = buildRuleFromInteraction(pendingInfo, responsePayload, opts);
+        }
+      }
+      const result = scheduler.respondInteraction(respondId, responsePayload);
+      if (builtRule) {
+        if (builtRule.ruleInput) {
+          try {
+            result.rule = db.createApprovalRule({ ...builtRule.ruleInput, created_by: actor });
+          } catch (error) {
+            result.ruleError = error?.message ?? '保存审批规则失败';
+          }
+        } else if (builtRule.skippedReason) {
+          result.ruleSkippedReason = builtRule.skippedReason;
+        }
+      }
+      return reply(res, 200, result);
     }
 
     if (method === 'POST' && pathname === '/api/decisions/decide-batch') {
@@ -1603,9 +1949,16 @@ export function createHubServer({
           if (!topic || topic.agent_id !== id) throw new HubError(404, 'NOT_FOUND', '持续议题不存在');
           topicId = topic.id;
         }
+        let replyToRunId = null;
+        if (body.replyToRunId !== undefined && body.replyToRunId !== null && body.replyToRunId !== '') {
+          if (typeof body.replyToRunId !== 'string' || !body.replyToRunId.trim()) invalid('replyToRunId');
+          const refRun = db.getRun(body.replyToRunId.trim());
+          if (!refRun || refRun.agent_id !== id) throw new HubError(404, 'NOT_FOUND', '引用的历史轮次不存在');
+          replyToRunId = refRun.id;
+        }
         if (body.interrupt !== undefined && typeof body.interrupt !== 'boolean') invalid('interrupt');
         const { prompt, ...options } = taskFields(body);
-        const compactMatch = !attachmentIds.length ? prompt.trim().match(/^\/compact(?:\s+([\s\S]+))?$/i) : null;
+        const compactMatch = !attachmentIds.length && !replyToRunId ? prompt.trim().match(/^\/compact(?:\s+([\s\S]+))?$/i) : null;
         if (compactMatch) {
           const { run } = scheduler.compactAgent(id, { instructions: compactMatch[1] ?? '' });
           return reply(res, 202, run);
@@ -1615,13 +1968,14 @@ export function createHubServer({
           ...options,
           queue: body.interrupt ? true : options.queue,
           priority: body.interrupt ? 10 : 5,
-          attachmentIds, topicId,
+          attachmentIds, topicId, replyToRunId,
         });
         if (topicId) db.updateTopic(topicId, { last_run_id: result.run.id });
         if (body.interrupt && !result.duplicate && prevRunId && prevRunId !== result.run.id) {
           await scheduler.stopAgent(id, prevRunId).catch(() => {});
         }
-        return reply(res, result.duplicate ? 200 : 202, db.getRun(result.run.id) ?? result.run);
+        const savedRun = db.attachReplyMeta(db.getRun(result.run.id) ?? result.run);
+        return reply(res, result.duplicate ? 200 : 202, savedRun);
       }
       if (method === 'POST' && action === 'handoff') return reply(res, 202, scheduler.handoffAgent(id).run);
       if (method === 'POST' && action === 'compact') {
@@ -1635,9 +1989,16 @@ export function createHubServer({
         return reply(res, 202, await scheduler.stopAgent(id, body.runId ?? null));
       }
       if (method === 'POST' && action === 'steer') {
-        const { prompt, attachments = [], runId } = await readBody(req);
+        const { prompt, attachments = [], runId, replyToRunId } = await readBody(req);
         taskFields({ prompt });
         if (runId !== undefined && (typeof runId !== 'string' || !runId.trim())) invalid('runId');
+        let validReplyTo = null;
+        if (replyToRunId !== undefined && replyToRunId !== null && replyToRunId !== '') {
+          if (typeof replyToRunId !== 'string' || !replyToRunId.trim()) invalid('replyToRunId');
+          const refRun = db.getRun(replyToRunId.trim());
+          if (!refRun || refRun.agent_id !== id) throw new HubError(404, 'NOT_FOUND', '引用的历史轮次不存在');
+          validReplyTo = refRun.id;
+        }
         if (!Array.isArray(attachments)) invalid('attachments');
         const attachmentIds = attachments.map(item => {
           const id = typeof item === 'string' ? item : item?.id;
@@ -1646,7 +2007,7 @@ export function createHubServer({
           }
           return id;
         });
-        return reply(res, 200, await scheduler.steerAgent(id, prompt, attachmentIds, runId ?? null));
+        return reply(res, 200, await scheduler.steerAgent(id, prompt, attachmentIds, runId ?? null, validReplyTo));
       }
       if (!action && method === 'PATCH') {
         const body = await readBody(req);
@@ -1690,6 +2051,10 @@ export function createHubServer({
     cron.stop();
     approvalRouter.close();
     coordinator.unsubscribe();
+    unsubscribeSse();
+    for (const timer of overviewNoteFlushTimers.values()) clearTimeout(timer);
+    overviewNoteFlushTimers.clear();
+    overviewNoteState.clear();
     picker?.abort();
     for (const stream of streams) stream.end();
     const stopped = new Promise((resolve, reject) => {
@@ -1697,13 +2062,13 @@ export function createHubServer({
     });
     server.closeIdleConnections?.();
     try {
-      await Promise.all([stopped, scheduler.close()]);
+      await Promise.all([stopped, scheduler.close(), cron.drain?.(3000)]);
     } finally {
       try { await keyProxy.close(); } finally { db.close(); }
     }
   }
 
-  return { server, scheduler, coordinator, approvalRouter, decisions: decisionService, cron, db, keyProxy, feishuBridge: feishu, remoteAccess: remote, close };
+  return { server, scheduler, coordinator, approvalRouter, decisions: decisionService, cron, db, keyProxy, feishuBridge: feishu, remoteAccess: remote, approvalAdminToken: resolvedApprovalAdminToken, close };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -308,8 +308,7 @@ export class HubCoordinator {
     // If this turn already sent a proactive report and did no further tool work before ending,
     // skip the redundant end-of-turn automatic callback.
     if (run.status === 'completed' && reportedAtSeq !== undefined) {
-      const laterEvents = this.db.listEvents(run.id).filter(event => event.seq > reportedAtSeq);
-      if (!laterEvents.some(event => event.type === 'tool_call')) return;
+      if (!this.db.hasEventAfterSeq(run.id, reportedAtSeq, 'tool_call')) return;
     }
 
     const idempotencyKey = 'callback:' + run.id;

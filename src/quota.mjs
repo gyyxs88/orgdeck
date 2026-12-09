@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { killProcessTree, readNdjson, spawnPiped } from './adapters/process-utils.mjs';
+import { buildAppServerArgs } from './adapters/codex-app-server.mjs';
 
 const execFileAsync = promisify(execFile);
 const defaultTimeoutMs = 8000;
@@ -77,8 +78,22 @@ export function normalizeCodexRateLimits(raw) {
   };
 }
 
-export async function probeCodexRateLimits({ command = 'codex', env = process.env, timeoutMs = defaultTimeoutMs } = {}) {
-  const child = spawnPiped(command, ['app-server', '--stdio'], { env });
+export async function probeCodexRateLimits({ command = 'codex', env = process.env, timeoutMs = defaultTimeoutMs, readFromLiveSession = null } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  if (typeof readFromLiveSession === 'function') {
+    try {
+      const liveBudget = Math.min(3000, Math.max(200, Math.floor(timeoutMs * 0.4)));
+      let liveTimer;
+      const live = await Promise.race([
+        Promise.resolve(readFromLiveSession({ timeoutMs: liveBudget })),
+        new Promise(resolve => { liveTimer = setTimeout(() => resolve(null), liveBudget); }),
+      ]).finally(() => clearTimeout(liveTimer));
+      if (live && typeof live === 'object') return normalizeCodexRateLimits(live);
+    } catch { /* fallback to one-shot probe */ }
+  }
+  const remainingTimeoutMs = Math.max(500, deadline - Date.now());
+  const probeArgs = buildAppServerArgs({ role: 'worker', extra_config_json: JSON.stringify({ disableApps: true }) }, { codexHome: env.CODEX_HOME });
+  const child = spawnPiped(command, probeArgs, { env });
   let stderr = '';
   let timer;
   let stopping;
@@ -97,7 +112,7 @@ export async function probeCodexRateLimits({ command = 'codex', env = process.en
       timer = setTimeout(() => {
         void cleanup();
         reject(new Error('查询 Codex 配额超时'));
-      }, timeoutMs);
+      }, remainingTimeoutMs);
 
       (async () => {
         try {
@@ -387,11 +402,13 @@ export async function probeAgyQuota({
 export function createQuotaService({
   dataDir = null,
   findLatestClaudeLog = null,
-  readCodexRateLimits = probeCodexRateLimits,
+  readLiveCodexRateLimits = null,
+  readCodexRateLimits = null,
   readAgyQuota = probeAgyQuota,
   readClaudeQuota = null,
   cacheTtlMs = defaultCacheTtlMs,
 } = {}) {
+  const codexReader = readCodexRateLimits ?? (() => probeCodexRateLimits({ readFromLiveSession: readLiveCodexRateLimits }));
   const claudeSnapshotPath = dataDir ? join(dataDir, 'claude-quota.json') : null;
   let claudeSnapshot = null;
 
@@ -429,7 +446,7 @@ export function createQuotaService({
     };
   }
 
-  const getCodexQuota = cachedProbe('codex', readCodexRateLimits);
+  const getCodexQuota = cachedProbe('codex', codexReader);
   const getAgyQuota = cachedProbe('agy', readAgyQuota);
   const resolveClaude = async () => {
     const reader = readClaudeQuota ?? (() => probeClaudeQuota({

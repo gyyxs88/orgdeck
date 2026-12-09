@@ -215,7 +215,14 @@ test('manager dispatch cannot self-approve, GM can decide or escalate, and GM di
   assert.equal(escalated.approval_assignee_id, null);
   assert.deepEqual(JSON.parse(escalated.escalation_trail_json), moved.escalation_trail);
 
-  const direct = await hub.mcp(gm, 'send_task', { agentId: worker.id, prompt: '总经理派发' });
+  assert.equal((await hub.mcp(gm, 'send_task', { agentId: worker.id, prompt: '审批轮越权派发' }, 403)).error, 'FORBIDDEN');
+  await hub.start(gm, '正常主线派发');
+  const mainGmCtx = hub.turns.get(gm.id).hubContext;
+  const direct = await hub.request('/internal/mcp', {
+    method: 'POST',
+    body: { name: 'send_task', arguments: { agentId: worker.id, prompt: '总经理派发' } },
+    headers: { 'x-hub-token': mainGmCtx.token, 'x-hub-caller-id': mainGmCtx.callerId, 'x-hub-caller-run-id': mainGmCtx.runId },
+  });
   const directEvent = hub.events.find(event => event.type === 'approval_required' && event.run_id === direct.runId);
   assert.deepEqual([direct.status, directEvent.payload.assignee_type, directEvent.payload.assignee_agent_id,
     directEvent.payload.assignee_name, directEvent.payload.assignee_role, directEvent.payload.escalation_trail],

@@ -169,7 +169,7 @@ export class ClaudeInteractiveAdapter {
         mcpDir = mkdtempSync(join(tmpdir(), 'agent-hub-claude-mcp-'));
         mcpConfig = join(mcpDir, 'mcp.json');
         writeFileSync(mcpConfig, JSON.stringify({
-          mcpServers: { agent_hub: { command: process.execPath, args: hubMcpArgsFor(turn.agent) } },
+          mcpServers: { agent_hub: { command: process.execPath, args: hubMcpArgsFor(turn.agent, turn.hubContext) } },
         }));
       }
       const env = hubEnvironment(turn.hubContext, { ...this.env, DISABLE_AUTOUPDATER: '1' });

@@ -160,7 +160,7 @@ export class AgyAcpAdapter {
         if (turn.stopping) return this.#interrupted(turn);
         const mcpServers = [
           ...(context ? [{
-            name: 'agent_hub', command: process.execPath, args: hubMcpArgsFor(agent),
+            name: 'agent_hub', command: process.execPath, args: hubMcpArgsFor(agent, context),
             env: Object.entries(hubEnv).map(([name, value]) => ({ name, value })),
           }] : []),
           ...extraMcpServers,

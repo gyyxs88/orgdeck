@@ -71,7 +71,9 @@ export class FlowCanvas {
     this.edgeFlashes = new Map();
     this.edges = [];
     this.nodeEls = new Map();
+    this.nodeKeys = new Map();
     this.edgeEls = new Map();
+    this.edgeKeys = new Map();
 
     this.tx = 60;
     this.ty = 40;
@@ -83,6 +85,10 @@ export class FlowCanvas {
     this.#bindViewportEvents();
   }
 
+  #latestAgent(agentId, fallback = null) {
+    return this.agents.find(a => a.id === agentId) ?? fallback;
+  }
+
   setAgents(agents) {
     if (this.interacting) {
       this.pendingAgents = agents;
@@ -92,7 +98,14 @@ export class FlowCanvas {
     const byId = new Map(agents.map(a => [a.id, a]));
     for (const id of [...this.liveNotes.keys()]) {
       const a = byId.get(id);
-      if (!a || (a.status !== 'running' && a.status !== 'stopping')) this.liveNotes.delete(id);
+      if (!a || (a.status !== 'running' && a.status !== 'stopping')) {
+        this.liveNotes.delete(id);
+        const card = this.nodeEls.get(id);
+        if (card && a) {
+          const noteEl = card.querySelector('.node-activity');
+          if (noteEl) noteEl.textContent = this.#defaultActivity(a);
+        }
+      }
     }
     this.#layoutAndRender();
     if (!this.hasFitted && agents.length) {
@@ -492,18 +505,47 @@ export class FlowCanvas {
     return `M ${x2} ${y2} C ${x2 - dx} ${y2}, ${x1 + dx} ${y1}, ${x1} ${y1}`;
   }
 
+  #nodeRenderKey(agent, descendantCount, pos) {
+    return JSON.stringify([
+      pos?.x ?? 100, pos?.y ?? 120, agent.name, agent.role, agent.engine, agent.status,
+      agent.archived ? 1 : 0, agent.require_approval ? 1 : 0, agent.cwd, agent.model ?? '',
+      agent.effort ?? '', agent.service_tier ?? '', agent.session_id ? 1 : 0, agent.last_error ?? '',
+      agent.pending_approvals ?? 0, agent.pending_interactions ?? 0, agent.pending_decisions ?? 0,
+      agent.queued_runs ?? 0, agent.active_schedules ?? 0, agent.active_started_at ?? '',
+      agent.total_tokens ?? 0, agent.input_tokens ?? 0, agent.output_tokens ?? 0,
+      descendantCount, this.collapsed.has(agent.id) ? 1 : 0,
+      agent.engine === 'opencode-ssh' ? (agent.extra_config_json ?? '') : '',
+    ]);
+  }
+
   #layoutAndRender() {
     const { descendantCounts, edges } = this.#computeTopology();
     this.edges = edges;
 
     const visible = this.#visibleAgents();
-    this.nodesLayer.replaceChildren();
-    this.nodeEls.clear();
+    const visibleIds = new Set(visible.map(a => a.id));
+
+    for (const [id, oldCard] of [...this.nodeEls]) {
+      if (!visibleIds.has(id)) {
+        oldCard.remove();
+        this.nodeEls.delete(id);
+        this.nodeKeys.delete(id);
+      }
+    }
 
     for (const agent of visible) {
-      const card = this.#buildNodeCard(agent, descendantCounts.get(agent.id) ?? 0);
-      this.nodesLayer.append(card);
+      const descCount = descendantCounts.get(agent.id) ?? 0;
+      const pos = this.positions.get(agent.id) ?? { x: 100, y: 120 };
+      const key = this.#nodeRenderKey(agent, descCount, pos);
+      const existing = this.nodeEls.get(agent.id);
+      if (existing && this.nodeKeys.get(agent.id) === key) {
+        continue;
+      }
+      const card = this.#buildNodeCard(agent, descCount);
+      if (existing) existing.replaceWith(card);
+      else this.nodesLayer.append(card);
       this.nodeEls.set(agent.id, card);
+      this.nodeKeys.set(agent.id, key);
     }
 
     this.#renderEdges();
@@ -511,16 +553,14 @@ export class FlowCanvas {
   }
 
   #renderEdges() {
-    const defs = this.edgesSvg.querySelector('defs');
-    this.edgesSvg.replaceChildren(defs);
-    this.edgeEls.clear();
-
     const byId = new Map(this.agents.map(a => [a.id, a]));
+    const nextEdgeKeys = new Set();
 
     for (const edge of this.edges) {
       const fromPos = this.positions.get(edge.from);
       const toPos = this.positions.get(edge.to);
       if (!fromPos || !toPos) continue;
+      nextEdgeKeys.add(edge.key);
 
       const d = this.#bezierPath(fromPos, toPos, false);
       const target = byId.get(edge.to);
@@ -530,22 +570,41 @@ export class FlowCanvas {
 
       const activeFlash = this.edgeFlashes.get(edge.key);
       const flashClasses = activeFlash && activeFlash.until > Date.now() ? ['edge-flash', activeFlash.flashCls] : [];
-      const g = svgEl('g', {
-        class: [
-          'flow-edge',
-          'tier-' + edge.tier,
-          active ? 'is-active' : '',
-          errored ? 'is-error' : '',
-          source?.status === 'running' ? 'source-active' : '',
-          ...flashClasses,
-        ].filter(Boolean).join(' '),
-      });
+      const cls = [
+        'flow-edge',
+        'tier-' + edge.tier,
+        active ? 'is-active' : '',
+        errored ? 'is-error' : '',
+        source?.status === 'running' ? 'source-active' : '',
+        ...flashClasses,
+      ].filter(Boolean).join(' ');
 
+      const sig = d + '|' + cls;
+      const existing = this.edgeEls.get(edge.key);
+      if (existing) {
+        if (this.edgeKeys.get(edge.key) !== sig) {
+          existing.setAttribute('class', cls);
+          for (const pathEl of existing.children) pathEl.setAttribute('d', d);
+          this.edgeKeys.set(edge.key, sig);
+        }
+        continue;
+      }
+
+      const g = svgEl('g', { class: cls });
       const base = svgEl('path', { d, class: 'edge-base' });
       const flow = svgEl('path', { d, class: 'edge-flow' });
       g.append(base, flow);
       this.edgesSvg.append(g);
       this.edgeEls.set(edge.key, g);
+      this.edgeKeys.set(edge.key, sig);
+    }
+
+    for (const [key, oldEdge] of [...this.edgeEls]) {
+      if (!nextEdgeKeys.has(key)) {
+        oldEdge.remove();
+        this.edgeEls.delete(key);
+        this.edgeKeys.delete(key);
+      }
     }
   }
 
@@ -598,7 +657,7 @@ export class FlowCanvas {
       const apprBtn = el('button', 'pill pill-approval', label);
       apprBtn.type = 'button';
       apprBtn.title = '点击打开审批与交互确认列表';
-      apprBtn.onclick = e => { e.stopPropagation(); this.callbacks.onOpenApprovals?.(agent); };
+      apprBtn.onclick = e => { e.stopPropagation(); this.callbacks.onOpenApprovals?.(this.#latestAgent(agent.id, agent)); };
       tags.append(apprBtn);
     } else if (agent.require_approval) {
       const guard = el('span', 'pill pill-guard', '审批');
@@ -611,7 +670,7 @@ export class FlowCanvas {
       cronBtn.title = `已启用 ${agent.active_schedules} 个定时任务（点击管理）`;
       cronBtn.innerHTML = '<svg class="pill-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>';
       cronBtn.append(document.createTextNode(String(agent.active_schedules)));
-      cronBtn.onclick = e => { e.stopPropagation(); this.callbacks.onOpenSchedules?.(agent); };
+      cronBtn.onclick = e => { e.stopPropagation(); this.callbacks.onOpenSchedules?.(this.#latestAgent(agent.id, agent)); };
       tags.append(cronBtn);
     }
     if (agent.queued_runs > 0) {
@@ -626,14 +685,14 @@ export class FlowCanvas {
       addBtn.type = 'button';
       addBtn.title = agent.role === 'gm' ? '在此总经理下新建项目主管' : '在此主管下新建下属（子主管或员工）';
       addBtn.innerHTML = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
-      addBtn.onclick = e => { e.stopPropagation(); this.callbacks.onAddSubordinate(agent); };
+      addBtn.onclick = e => { e.stopPropagation(); this.callbacks.onAddSubordinate(this.#latestAgent(agent.id, agent)); };
       actions.append(addBtn);
     }
     const cfgBtn = el('button', 'node-icon-btn');
     cfgBtn.type = 'button';
     cfgBtn.title = '角色设置';
     cfgBtn.innerHTML = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
-    cfgBtn.onclick = e => { e.stopPropagation(); this.callbacks.onEditAgent(agent); };
+    cfgBtn.onclick = e => { e.stopPropagation(); this.callbacks.onEditAgent(this.#latestAgent(agent.id, agent)); };
     actions.append(cfgBtn);
     head.append(tags, actions);
 
@@ -649,13 +708,13 @@ export class FlowCanvas {
       stopBtn.title = '停止当前运行';
       stopBtn.innerHTML = '<svg class="stop-icon" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>';
       stopBtn.append(document.createTextNode(agent.status === 'stopping' ? '停止中' : '停止'));
-      stopBtn.onclick = e => { e.stopPropagation(); this.callbacks.onStopAgent(agent); };
+      stopBtn.onclick = e => { e.stopPropagation(); this.callbacks.onStopAgent(this.#latestAgent(agent.id, agent)); };
       titleRow.append(stopBtn);
     } else if (agent.status === 'error' && this.callbacks.onClearError) {
       const clearBtn = el('button', 'node-reset-err-btn', '复位');
       clearBtn.type = 'button';
       clearBtn.title = '确认已处理，将异常状态复位为空闲';
-      clearBtn.onclick = e => { e.stopPropagation(); this.callbacks.onClearError(agent); };
+      clearBtn.onclick = e => { e.stopPropagation(); this.callbacks.onClearError(this.#latestAgent(agent.id, agent)); };
       titleRow.append(clearBtn);
     }
 
@@ -743,15 +802,17 @@ export class FlowCanvas {
   }
 
   #bindPortConnect(portEl, sourceAgent, direction) {
+    const sourceAgentId = sourceAgent.id;
     portEl.addEventListener('pointerdown', event => {
       if (event.button !== 0) return;
       event.stopPropagation();
       event.preventDefault();
 
-      const targets = this.#validConnectTargets(sourceAgent, direction);
+      const liveSource = this.#latestAgent(sourceAgentId, sourceAgent);
+      const targets = this.#validConnectTargets(liveSource, direction);
       if (!targets.length) return;
       const targetIds = new Set(targets.map(t => t.id));
-      const originPos = this.positions.get(sourceAgent.id);
+      const originPos = this.positions.get(liveSource.id);
       if (!originPos) return;
 
       const startX = direction === 'out' ? originPos.x + NODE_W : originPos.x;
@@ -760,7 +821,7 @@ export class FlowCanvas {
       this.interacting = true;
       this.viewport.classList.add('is-connecting');
       for (const [id, nodeEl] of this.nodeEls) {
-        if (id === sourceAgent.id) nodeEl.classList.add('is-connect-source');
+        if (id === liveSource.id) nodeEl.classList.add('is-connect-source');
         else if (targetIds.has(id)) nodeEl.classList.add('is-connect-target');
         else nodeEl.classList.add('is-connect-dim');
       }
@@ -836,8 +897,9 @@ export class FlowCanvas {
         const chosen = hitTestTarget(wx, wy);
         cleanup();
         if (!chosen) return;
-        const child = direction === 'in' ? sourceAgent : chosen;
-        const boss = direction === 'in' ? chosen : sourceAgent;
+        const liveSource = this.#latestAgent(sourceAgentId, sourceAgent);
+        const child = direction === 'in' ? liveSource : chosen;
+        const boss = direction === 'in' ? chosen : liveSource;
         this.callbacks.onReparent?.(child, boss);
       };
 
@@ -878,14 +940,18 @@ export class FlowCanvas {
         this.#renderEdges();
       };
 
+      let ended = false;
       const detach = () => {
         card.classList.remove('is-dragging');
         card.removeEventListener('pointermove', onMove);
         card.removeEventListener('pointerup', onUp);
         card.removeEventListener('pointercancel', onCancel);
+        card.removeEventListener('lostpointercapture', onCancel);
       };
 
       const onUp = () => {
+        if (ended) return;
+        ended = true;
         detach();
         if (moved) {
           localStorage.setItem(POS_KEY, JSON.stringify(Object.fromEntries(this.manualPositions)));
@@ -896,6 +962,8 @@ export class FlowCanvas {
       };
 
       const onCancel = () => {
+        if (ended) return;
+        ended = true;
         detach();
         if (moved) {
           localStorage.setItem(POS_KEY, JSON.stringify(Object.fromEntries(this.manualPositions)));
@@ -906,6 +974,7 @@ export class FlowCanvas {
       card.addEventListener('pointermove', onMove);
       card.addEventListener('pointerup', onUp);
       card.addEventListener('pointercancel', onCancel);
+      card.addEventListener('lostpointercapture', onCancel);
     });
   }
 

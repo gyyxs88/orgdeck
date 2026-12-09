@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { matchApprovalRule } from './approval-policy.mjs';
 import { HubError } from './hub-error.mjs';
 
 const reviewerRoles = new Set(['manager', 'gm']);
@@ -39,6 +40,18 @@ export class ApprovalRouter {
       resolveInteractionAssignee: (agent, kind, params) => {
         if (kind === 'mcp_elicitation' && typeof params?.url === 'string' && params.url.trim()) return null;
         return this.#findReviewer(agent);
+      },
+      tryAutoApproveInteraction: (agent, kind, params, validateResponse) => {
+        const rules = this.db.listApprovalRules({ agentId: agent.id, enabledOnly: true, kind });
+        const hit = matchApprovalRule(rules, agent, kind, params);
+        if (!hit) return null;
+        try {
+          if (validateResponse) validateResponse(hit.response);
+        } catch {
+          return null;
+        }
+        this.db.recordApprovalRuleHit(hit.rule.id);
+        return hit;
       },
       onInteractionRegistered: info => this.#startReview('interaction', info.id),
       onDispatchRegistered: run => this.#startReview('dispatch', run.id),
