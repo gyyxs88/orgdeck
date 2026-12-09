@@ -625,7 +625,7 @@ export class HubDatabase {
     const refIds = [...new Set(list.map(r => r?.reply_to_run_id).filter(Boolean))];
     if (!refIds.length) return runsOrRun;
     const refRows = this.#stmt(`
-      SELECT id, source, created_at, finished_at,
+      SELECT id, agent_id, source, created_at, finished_at,
         substr(coalesce(nullif(trim(final_text), ''), prompt), 1, 200) AS preview
       FROM runs WHERE id IN (SELECT value FROM json_each(?))
     `).all(JSON.stringify(refIds));
@@ -633,7 +633,7 @@ export class HubDatabase {
     const enriched = list.map(row => {
       if (!row?.reply_to_run_id) return row;
       const ref = byId.get(row.reply_to_run_id);
-      if (!ref) return row;
+      if (!ref || ref.agent_id !== row.agent_id) return row;
       return {
         ...row,
         reply_to_source: ref.source,

@@ -33,7 +33,7 @@
 | 环境 | 默认目录 | 端口 | 数据目录 | 启动方式 |
 | :--- | :--- | :--- | :--- | :--- |
 | **开发 / 排障** | `<dev-dir>`（当前仓库） | `18801` | `<dev-dir>/data` | `npm run dev` |
-| **正式运行** | `D:\orgdeck` | `18800` | `D:\orgdeck\data` | 双击 `Start-OrgDeck.cmd` |
+| **正式运行（示例）** | `D:\orgdeck`（可通过 `-TargetDir` 自定义） | `18800` | `<target-dir>/data` | 双击 `Start-OrgDeck.cmd` |
 
 ### 日常开发与测试
 
@@ -74,4 +74,5 @@ npm test
 ## 安全与隐私说明
 
 - 默认仅监听本机回环地址 `127.0.0.1` 并校验 `Host` / `Origin`。
-- 运行时数据库（`data/`）、备份（`backups/`）、本地环境配置（`.env` / `config.cmd`）均已加入 `.gitignore`，严禁提交至 Git 仓库。
+- **信任边界声明**：OrgDeck 定位为**单用户本机桌面工作台**——来自 `127.0.0.1` 直连的普通控制台接口默认免登录（方便本地浏览器直接使用），而远程访问（反向隧道 / Tailscale Serve）强制经由飞书验证码或备用密码登录，自动审批规则管理接口额外要求独立管理员凭证 `X-OrgDeck-Admin-Token`。请勿在未做 OS 用户或容器隔离的环境中运行不可信的多租户 Agent。
+- 运行时数据库（`data/`）、备份（`backups/`）、本地环境配置（`.env` / `config.cmd`）与本地协作规范（`AGENTS.md`）均已加入 `.gitignore`，严禁提交至 Git 仓库。

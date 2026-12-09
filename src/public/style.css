@@ -1606,6 +1606,13 @@ details.trace-item pre {
   25% { box-shadow: 0 0 0 5px rgba(99, 102, 241, 0.25); border-color: rgba(129, 140, 248, 0.85); }
   100% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0); }
 }
+@media (prefers-reduced-motion: reduce) {
+  .turn.is-reply-target > .turn-assistant-block .answer-card,
+  .turn.is-reply-target > .turn-user-block .prompt-bubble {
+    animation: none;
+    outline: 2px solid rgba(129, 140, 248, 0.75);
+  }
+}
 
 :root[data-theme="light"] .answer-reply-btn:hover {
   color: #4f46e5;

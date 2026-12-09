@@ -1311,8 +1311,7 @@ function jumpToRunInHistory(runId) {
   if (!runId) return;
   const history = $('history');
   if (!history) return;
-  const selector = `article.turn[data-run-id="${typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(runId) : runId}"]`;
-  const target = history.querySelector(selector);
+  const target = [...history.querySelectorAll('article.turn[data-run-id]')].find(el => el.dataset.runId === runId);
   if (!target) {
     report({ message: '引用的消息在更早历史中，可向上滚动加载或点击顶部搜索查看' }, 'notice', 'info');
     setTimeout(() => { if ($('notice').textContent.includes('引用的消息在更早历史中')) report(); }, 2800);
@@ -1481,7 +1480,9 @@ function terminalTurnCacheSignature(run, status, recordCount, eventRev, hasLoade
   if (!isTerminalRunStatus(status) || hasInteraction) return null;
   return [
     run.id, status, run.finished_at ?? '', run.final_text?.length ?? 0, run.error_message ?? '',
-    run.total_tokens ?? 0, run.has_trace ? 1 : 0, run.reply_to_run_id ?? '', recordCount, eventRev,
+    run.total_tokens ?? 0, run.has_trace ? 1 : 0,
+    run.reply_to_run_id ?? '', run.reply_to_source ?? '', run.reply_to_created_at ?? '', run.reply_to_preview?.length ?? 0,
+    recordCount, eventRev,
     hasLoadedEvents ? 1 : 0, isLoadingEvents ? 1 : 0, isRetrying ? 1 : 0,
   ].join('|');
 }

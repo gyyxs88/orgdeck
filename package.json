@@ -1,6 +1,7 @@
 {
   "name": "orgdeck",
   "version": "1.0.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "description": "OrgDeck — Local multi-CLI virtual AI company orchestration platform (GM -> Manager -> Worker)",

@@ -1453,6 +1453,10 @@ export function createHubServer({
       }
     }
     if (!isAbsolute(candidate)) invalid('path');
+    // Reject UNC network shares (\\server\share, //server/share) and Windows device paths (\\?\ , \\.\) BEFORE any fs access.
+    if (/^(?:\\\\|\/\/)/.test(candidate)) {
+      throw new HubError(403, 'FORBIDDEN', '不允许访问网络共享或设备路径');
+    }
     let realPath;
     let stat;
     try {

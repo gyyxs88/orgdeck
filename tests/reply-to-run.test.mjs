@@ -92,6 +92,21 @@ test('replyToRunId persists cleanly, injects quoted context for the agent, enfor
     replyToRunId: run2.id,
     idempotencyKey: 'reply-key-1',
   }, 409);
+
+  // retryRun preserves reply_to_run_id when retrying a failed run
+  const failedRun = hub.db.createRun({ agent_id: a1.id, prompt: '需要重试的引用追问', status: 'failed', reply_to_run_id: run1.id });
+  const retried = await apiJson(hub.url, `/runs/${failedRun.id}/retry`, 'POST', {}, 202);
+  assert.equal(retried.reply_to_run_id, run1.id);
+  await until(() => hub.turns.get(a1.id)?.prompt?.includes('需要重试的引用追问'));
+  assert.ok(hub.turns.get(a1.id).prompt.includes(run1.id));
+  hub.finish(a1.id, { text: '重试成功' });
+  await until(() => hub.db.getRun(retried.id).status === 'completed');
+
+  // UNC / SMB paths are rejected with 403 before touching the filesystem
+  const uncRes = await fetch(`${hub.url}/api/fs/file?path=${encodeURIComponent('\\\\attacker.example\\share\\secret.txt')}`);
+  assert.equal(uncRes.status, 403);
+  const uncSlashRes = await fetch(`${hub.url}/api/fs/file?path=${encodeURIComponent('//attacker.example/share/secret.txt')}`);
+  assert.equal(uncSlashRes.status, 403);
 });
 
 test('POST /api/agents/:id/steer supports replyToRunId and records quoted metadata in steer event', async t => {
