@@ -191,6 +191,11 @@ test('settings validation is atomic and rejects invalid fields', async t => {
   assert.equal(raised.status, 200);
   assert.equal(raised.body.settings.max_chain_depth, 200);
   assert.equal(hub.coordinator.maxChainDepth, 200);
+
+  // Reopening with persisted max_chain_depth > 30 must succeed cleanly.
+  const reopened = await fixture.open({ maxChainDepth: 4 });
+  assert.equal((await reopened.request('/settings')).body.settings.max_chain_depth, 200);
+  assert.equal(reopened.coordinator.maxChainDepth, 200);
 });
 
 test('engine versions use a cache, support forced refresh, and isolate npm lookup failures', async t => {

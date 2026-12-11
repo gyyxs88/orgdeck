@@ -66,7 +66,7 @@ test('a busy GM receives the callback from its queue after the current turn', as
     ['queued', 'running', 'completed']);
 });
 
-test('a callback over the limit records a warning in the ledger and SSE', { timeout: 10000 }, async t => {
+test('a callback over the limit records a warning in the ledger, emits SSE, and notifies superior once without cascading', { timeout: 10000 }, async t => {
   const hub = await testHub(t, { maxChainDepth: 1 });
   const { db, scheduler, turns, finish } = hub;
   const [gm] = db.listAgents();
@@ -77,7 +77,7 @@ test('a callback over the limit records a warning in the ledger and SSE', { time
   const root = db.createRun({ agent_id: gm.id, prompt: '根轮次', status: 'completed' });
   const task = scheduler.sendTask(manager.id, '工作', { source: 'gm', parentRunId: root.id, chainDepth: 1 }).run;
   await until(() => turns.get(manager.id));
-  finish(manager.id);
+  finish(manager.id, { text: '主管产出摘要' });
 
   let streamed = '';
   const decoder = new TextDecoder();
@@ -90,8 +90,20 @@ test('a callback over the limit records a warning in the ledger and SSE', { time
   assert.equal(warning.type, 'error');
   assert.match(JSON.parse(warning.payload_json).message, /2 超过上限 1/);
   assert.ok(streamed.includes('"run_id":"' + task.id + '"'));
-  assert.deepEqual(db.listRuns(gm.id).map(run => run.id), [root.id]);
   assert.equal(db.getRun(task.id).status, 'completed');
+
+  // Superior (GM) receives exactly one terminal system notice carrying the subordinate's result.
+  const gmTurn = await until(() => turns.get(gm.id));
+  const alertRun = db.findRunByKey('chain_limit:' + task.id);
+  assert.ok(alertRun);
+  assert.deepEqual([alertRun.agent_id, alertRun.source, alertRun.chain_depth, alertRun.parent_run_id],
+    [gm.id, 'system', 1, task.id]);
+  assert.match(gmTurn.prompt, /自动调度链深熔断通知/);
+  assert.match(gmTurn.prompt, new RegExp(task.id));
+  assert.match(gmTurn.prompt, /主管产出摘要/);
+  finish(gm.id, { text: '总经理已记录' });
+  await until(() => db.getRun(alertRun.id).status === 'completed');
+  assert.deepEqual(db.listRuns(gm.id).map(run => run.id), [root.id, alertRun.id]);
 });
 
 test('callbacks skip null, missing, archived and self targets', async t => {
@@ -314,4 +326,87 @@ test('PATCH /api/agents/:id supports manual clearError reset', async t => {
   const updated = await ok.json();
   assert.equal(updated.status, 'idle');
   assert.equal(updated.last_error, '测试错误');
+});
+
+test('chain limit alerts coalesce on busy manager, prevent re-dispatch/cascading to GM, and deduplicate on dispatch blocks', { timeout: 10000 }, async t => {
+  const hub = await testHub(t, { maxChainDepth: 2 });
+  const { db, scheduler, coordinator, turns, finish } = hub;
+  const [gm] = db.listAgents();
+  const manager = addManager(hub, gm);
+  const w1 = db.createAgent({
+    name: '编辑甲', role: 'worker', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: manager.id, auto_report_to: manager.id,
+  });
+  const w2 = db.createAgent({
+    name: '编辑乙', role: 'worker', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: manager.id, auto_report_to: manager.id,
+  });
+
+  // Keep manager busy while two workers both hit chain depth limit (2 -> 3 > 2).
+  const mgrBusy = scheduler.sendTask(manager.id, '主管巡检', { source: 'user' }).run;
+  await until(() => turns.get(manager.id));
+  const r1 = scheduler.sendTask(w1.id, '核校 1', { source: 'manager', parentRunId: mgrBusy.id, chainDepth: 2 }).run;
+  const r2 = scheduler.sendTask(w2.id, '核校 2', { source: 'manager', parentRunId: mgrBusy.id, chainDepth: 2 }).run;
+  await until(() => turns.get(w1.id) && turns.get(w2.id));
+
+  finish(w1.id, { text: '甲核校完成' });
+  await until(() => db.findRunByKey('chain_limit:' + r1.id));
+  finish(w2.id, { text: '乙核校完成' });
+  await until(() => db.getRun(r2.id).status === 'completed');
+
+  // Both worker alerts coalesced into one queued system run on manager.
+  const alertRun = db.findRunByKey('chain_limit:' + r1.id);
+  assert.equal(db.findRunByKey('chain_limit:' + r2.id), undefined);
+  assert.equal(alertRun.status, 'queued');
+  assert.equal(alertRun.chain_depth, 2);
+
+  finish(manager.id, { text: '巡检完毕' });
+  const alertTurn = await until(() => turns.get(manager.id));
+  assert.match(alertTurn.prompt, /已合并 2 条/);
+  assert.match(alertTurn.prompt, /甲核校完成/);
+  assert.match(alertTurn.prompt, /乙核校完成/);
+  // Drain the normal callback from mgrBusy (chainDepth 0 -> 1) before verifying alertRun does not cascade.
+  const mgrBusyCb = await until(() => turns.get(gm.id));
+  assert.match(mgrBusyCb.prompt, /巡检完毕/);
+  finish(gm.id, { text: '已知悉巡检' });
+  await until(() => !turns.get(gm.id));
+  const gmCountBeforeAlert = db.listRuns(gm.id).length;
+
+  // Attempting to dispatch from inside the system alert run is still blocked AND must NOT cascade to GM.
+  const liveAlert = db.getRun(alertRun.id);
+  assert.throws(
+    () => coordinator.send(manager, liveAlert, w1, { prompt: '偷跑续派' }),
+    err => err.code === 'CHAIN_DEPTH_EXCEEDED',
+  );
+  assert.equal(db.listRuns(gm.id).length, gmCountBeforeAlert);
+
+  finish(manager.id, { text: '收尾完成' });
+  await until(() => db.getRun(alertRun.id).status === 'completed');
+  // Finishing a system alert must NOT auto-report or cascade to GM.
+  assert.equal(db.listRuns(gm.id).length, gmCountBeforeAlert);
+
+  // Now simulate manager itself hitting CHAIN_DEPTH_EXCEEDED while calling send twice on a normal run -> GM notified ONCE.
+  const deepMgr = scheduler.sendTask(manager.id, '深度已满任务', { source: 'gm', chainDepth: 2 }).run;
+  await until(() => turns.get(manager.id));
+  const liveDeep = db.getRun(deepMgr.id);
+  assert.throws(() => coordinator.send(manager, liveDeep, w1, { prompt: '越界派活 1' }), err => err.code === 'CHAIN_DEPTH_EXCEEDED');
+  assert.throws(() => coordinator.send(manager, liveDeep, w2, { prompt: '越界派活 2' }), err => err.code === 'CHAIN_DEPTH_EXCEEDED');
+  const gmAlertTurn = await until(() => turns.get(gm.id));
+  const gmAlertRun = db.findRunByKey('chain_limit:' + deepMgr.id);
+  assert.ok(gmAlertRun);
+  assert.equal(gmAlertRun.source, 'system');
+  assert.equal(gmAlertRun.chain_depth, 2);
+  assert.match(gmAlertTurn.prompt, /create_decision/);
+  finish(manager.id, { text: '停止派发' });
+  finish(gm.id, { text: '总经理已收悉' });
+  await until(() => db.getRun(deepMgr.id).status === 'completed' && db.getRun(gmAlertRun.id).status === 'completed');
+  assert.equal(db.listRuns(gm.id).length, gmCountBeforeAlert + 1);
+
+  // When maxChainDepth is 0 (hard kill-switch), no automatic superior alert is created.
+  coordinator.maxChainDepth = 0;
+  const zeroRun = scheduler.sendTask(w1.id, '零上限测试', { source: 'user', chainDepth: 0 }).run;
+  await until(() => turns.get(w1.id));
+  finish(w1.id, { text: '完成' });
+  await until(() => db.getRun(zeroRun.id).status === 'completed');
+  assert.equal(db.findRunByKey('chain_limit:' + zeroRun.id), undefined);
 });

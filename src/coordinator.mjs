@@ -179,11 +179,66 @@ export class HubCoordinator {
     return { runId: retried.id, status: retried.status };
   }
 
+  #findSuperior(agent) {
+    const targetId = agent?.auto_report_to || agent?.parent_agent_id;
+    if (!targetId || targetId === agent.id) return null;
+    const target = this.db.getAgent(targetId);
+    return target && !target.archived ? target : null;
+  }
+
+  #rememberMerged(key) {
+    this.#mergedCallbacks.add(key);
+    if (this.#mergedCallbacks.size > 500) {
+      const oldest = this.#mergedCallbacks.values().next().value;
+      this.#mergedCallbacks.delete(oldest);
+    }
+  }
+
+  #notifySuperiorChainLimit(agent, triggerRun, { action, attemptedDepth, target = null, includeOutput = false, summary = null }) {
+    if (!agent || !triggerRun || this.maxChainDepth <= 0) return null;
+    if (triggerRun.source === 'system' || triggerRun.idempotency_key?.startsWith('chain_limit:')) return null;
+    const superior = (target && !target.archived && target.id !== agent.id) ? target : this.#findSuperior(agent);
+    if (!superior) return null;
+    const idempotencyKey = 'chain_limit:' + triggerRun.id;
+    if (this.#mergedCallbacks.has(idempotencyKey) || this.db.findRunByKey(idempotencyKey)) return null;
+
+    const payload = {
+      agent_name: agent.name, agent_id: agent.id, role: agent.role, cwd: agent.cwd, engine: agent.engine,
+      run_id: triggerRun.id, status: triggerRun.status, action,
+      chain_depth: triggerRun.chain_depth, attempted_depth: attemptedDepth, max_chain_depth: this.maxChainDepth,
+      ...(includeOutput && {
+        final_text: summarize(triggerRun.final_text, 2000),
+        error_message: summarize(triggerRun.error_message),
+        log_path: triggerRun.log_path,
+      }),
+      ...(summary ? { summary: summarize(summary.trim(), 2000) } : {}),
+    };
+    const notice = JSON.stringify(payload, null, 2);
+    const header = superior.role === 'gm'
+      ? `【自动调度链深熔断通知】下属触及平台链深上限（${this.maxChainDepth}），为防死循环已暂停自动链路。本轮已锁定链深上限不可继续自动派发；请核查下属产出与状态，若需继续长流水线或调整上限，请直接回复老板或调用 create_decision 请老板拍板复位。`
+      : `【自动调度链深熔断通知】下属触及平台链深上限（${this.maxChainDepth}），自动汇报已被熔断拦截。本轮已锁定链深上限不可再自动派发下属任务；请仅验收/记录下属已完成成果并做收尾总结，等待老板或上级手动介入复位。`;
+
+    const coalesced = this.db.mergeQueuedSystemNotice(superior.id, {
+      notice, runId: triggerRun.id, chainDepth: this.maxChainDepth, keyPrefix: 'chain_limit:', header,
+    });
+    if (coalesced) {
+      this.#rememberMerged(idempotencyKey);
+      return coalesced.merged;
+    }
+
+    const { run } = this.scheduler.sendTask(superior.id, header + '\n' + notice, {
+      source: 'system', queue: true, priority: 2,
+      idempotencyKey, parentRunId: triggerRun.id, chainDepth: this.maxChainDepth,
+    });
+    return run;
+  }
+
   #dispatchOptions(caller, parent) {
     const chainDepth = parent.chain_depth + 1;
     if (chainDepth > this.maxChainDepth) {
       const message = this.depthMessage(chainDepth);
       this.onChainDepthExceeded?.(parent, message);
+      this.#notifySuperiorChainLimit(caller, parent, { action: 'dispatch', attemptedDepth: chainDepth });
       throw new HubError(409, 'CHAIN_DEPTH_EXCEEDED', message);
     }
     return { source: caller.role, parentRunId: parent.id, chainDepth };
@@ -226,6 +281,9 @@ export class HubCoordinator {
     if (chainDepth > this.maxChainDepth) {
       const message = this.depthMessage(chainDepth);
       this.onChainDepthExceeded?.(parentRun, message);
+      this.#notifySuperiorChainLimit(caller, parentRun, {
+        action: 'proactive_report', attemptedDepth: chainDepth, target, summary,
+      });
       throw new HubError(409, 'CHAIN_DEPTH_EXCEEDED', message);
     }
 
@@ -291,7 +349,7 @@ export class HubCoordinator {
   }
 
   report(run) {
-    if (run.source === 'approval' || run.source === 'handoff' || run.source === 'compact') return;
+    if (run.source === 'approval' || run.source === 'handoff' || run.source === 'compact' || run.source === 'system') return;
     if (run.source === 'callback' && run.status === 'completed') this.#acknowledgeHandledFailures(run);
     const agent = this.db.getAgent(run.agent_id);
     if (!agent?.auto_report_to || agent.auto_report_to === agent.id) return;
@@ -318,6 +376,9 @@ export class HubCoordinator {
       const message = this.depthMessage(chainDepth);
       this.scheduler.warnRun(run, 'CHAIN_DEPTH_EXCEEDED', message);
       this.onChainDepthExceeded?.(run, message);
+      this.#notifySuperiorChainLimit(agent, run, {
+        action: 'auto_report', attemptedDepth: chainDepth, target, includeOutput: true,
+      });
       return;
     }
     const report = JSON.stringify({
@@ -328,11 +389,7 @@ export class HubCoordinator {
 
     const coalesced = this.db.mergeQueuedCallback(target.id, { report, runId: run.id, chainDepth });
     if (coalesced) {
-      this.#mergedCallbacks.add(idempotencyKey);
-      if (this.#mergedCallbacks.size > 500) {
-        const oldest = this.#mergedCallbacks.values().next().value;
-        this.#mergedCallbacks.delete(oldest);
-      }
+      this.#rememberMerged(idempotencyKey);
       return;
     }
 

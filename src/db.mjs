@@ -870,7 +870,7 @@ export class HubDatabase {
         AND child.id != ?
         AND child.auto_report_to = ?
         AND run.status IN ('running', 'queued', 'pending_approval')
-        AND run.source NOT IN ('approval', 'handoff')
+        AND run.source NOT IN ('approval', 'handoff', 'system')
       LIMIT 1
     `).get(agentId, agentId));
   }
@@ -891,6 +891,29 @@ export class HubDatabase {
       const mergedPrompt = `收到 ${count + 1} 条下属轮次的自动汇报（已自动合并），请统一验收或决定后续安排。\n${body}\n\n---\n${report}`;
       const merged = this.sqlite.prepare(`
         UPDATE runs SET prompt = ?, chain_depth = min(chain_depth, ?)
+        WHERE id = ? AND status = 'queued' RETURNING *
+      `).get(mergedPrompt, chainDepth, existing.id);
+      return merged ? { merged, duplicate: false } : null;
+    });
+  }
+
+  mergeQueuedSystemNotice(agentId, { notice, runId, chainDepth, keyPrefix = 'chain_limit:', header = '', maxBatch = 10 }) {
+    return this.transaction(() => {
+      const existing = this.sqlite.prepare(`
+        SELECT * FROM runs
+        WHERE agent_id = ? AND status = 'queued' AND source = 'system' AND idempotency_key LIKE ?
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+      `).get(agentId, keyPrefix + '%');
+      if (!existing) return null;
+      if (existing.prompt.includes(`"run_id": "${runId}"`)) return { merged: existing, duplicate: true };
+      const count = (existing.prompt.match(/"run_id": "/g) ?? []).length;
+      if (count >= maxBatch) return null;
+      const splitAt = existing.prompt.indexOf('\n');
+      const body = splitAt >= 0 ? existing.prompt.slice(splitAt + 1) : existing.prompt;
+      const mergedHeader = `${header || '【系统通知】'}（已合并 ${count + 1} 条）`;
+      const mergedPrompt = `${mergedHeader}\n${body}\n\n---\n${notice}`;
+      const merged = this.sqlite.prepare(`
+        UPDATE runs SET prompt = ?, chain_depth = max(chain_depth, ?)
         WHERE id = ? AND status = 'queued' RETURNING *
       `).get(mergedPrompt, chainDepth, existing.id);
       return merged ? { merged, duplicate: false } : null;

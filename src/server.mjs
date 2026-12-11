@@ -188,10 +188,12 @@ function settingDirectory(value) {
   return resolve(value);
 }
 
+const MAX_CHAIN_DEPTH_LIMIT = 200;
+
 function settingsPatch(body) {
   const patch = {};
   for (const [key, value] of Object.entries(body)) {
-    if (key === 'max_chain_depth') patch[key] = settingInteger(key, value, 0, 200);
+    if (key === 'max_chain_depth') patch[key] = settingInteger(key, value, 0, MAX_CHAIN_DEPTH_LIMIT);
     else if (key === 'idle_session_minutes') patch[key] = settingInteger(key, value, 1, 120);
     else if (key === 'approval_escalation_minutes') patch[key] = settingInteger(key, value, 0, 120);
     else if (key === 'auto_handoff_tokens') patch[key] = settingInteger(key, value, 0, 2000000);
@@ -371,7 +373,7 @@ export function createHubServer({
   applyAutoHandoffSettings();
   const cron = new CronService(db, scheduler, { intervalMs: cronIntervalMs, enabled: enableCron });
   const coordinator = new HubCoordinator(db, scheduler, {
-    maxChainDepth: settingInteger('max_chain_depth', settings.max_chain_depth, 0, 30),
+    maxChainDepth: settingInteger('max_chain_depth', settings.max_chain_depth, 0, MAX_CHAIN_DEPTH_LIMIT),
   });
   const approvalRouter = new ApprovalRouter(db, scheduler, {
     escalationTimeoutMs: settings.approval_escalation_minutes * 60 * 1000,
