@@ -66,7 +66,8 @@ test('CronService script sentinel skips silent runs, notifies on output, support
   assert.equal(afterNotify.last_check_status, 'notified');
   assert.equal(afterNotify.last_run_id, 'run-1');
 
-  // 3. Non-zero exit -> records error without waking agent
+  // 3. Non-zero exit -> records error without waking agent on transient 1st/2nd failure,
+  //    then alerts once on 3rd consecutive failure and resets after recovery
   writeFileSync(flagFile, 'fail');
   clock = new Date('2026-12-02T10:11:00.000Z');
   await cron.tick(clock);
@@ -74,6 +75,31 @@ test('CronService script sentinel skips silent runs, notifies on output, support
   const afterError = db.getSchedule(sentinel.id);
   assert.equal(afterError.last_check_status, 'error');
   assert.match(afterError.last_error, /退出码 2.*API 503/);
+
+  // 2nd consecutive failure -> still silent
+  clock = new Date('2026-12-02T10:16:00.000Z');
+  await cron.tick(clock);
+  assert.equal(dispatched.length, 1);
+
+  // 3rd consecutive failure -> wakes target agent once with error alert
+  clock = new Date('2026-12-02T10:21:00.000Z');
+  await cron.tick(clock);
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[1].agentId, gm.id);
+  assert.match(dispatched[1].prompt, /定时巡检脚本连续失败告警/);
+  assert.match(dispatched[1].prompt, /连续失败 3 次/);
+
+  // 4th consecutive failure -> no duplicate spam
+  clock = new Date('2026-12-02T10:26:00.000Z');
+  await cron.tick(clock);
+  assert.equal(dispatched.length, 2);
+
+  // Recovery resets counter; next 3 failures will alert again
+  writeFileSync(flagFile, '');
+  clock = new Date('2026-12-02T10:31:00.000Z');
+  await cron.tick(clock);
+  assert.equal(dispatched.length, 2);
+  assert.equal(db.getSchedule(sentinel.id).last_check_status, 'skipped');
 
   // 4. Pure script mode (notify_on_output = 0) -> runs script without waking agent even with stdout
   writeFileSync(flagFile, 'new');
@@ -85,7 +111,7 @@ test('CronService script sentinel skips silent runs, notifies on output, support
   const pureRes = await cron.triggerNow(pure.id);
   assert.equal(pureRes.checkStatus, 'ok');
   assert.equal(pureRes.run, null);
-  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched.length, 2);
   assert.equal(db.getSchedule(pure.id).last_check_status, 'ok');
 
   // 5. Custom {{output}} template replacement

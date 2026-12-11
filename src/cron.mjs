@@ -167,9 +167,11 @@ export class CronService {
   #stopped = false;
   #runningChecks = new Set();
   #inFlightChecks = new Set();
+  #consecutiveCheckErrors = new Map();
 
   constructor(db, scheduler, {
-    intervalMs = 15000, now = () => new Date(), enabled = true, runCheck = runCheckCommand, maxConcurrentChecks = 8,
+    intervalMs = 15000, now = () => new Date(), enabled = true, runCheck = runCheckCommand,
+    maxConcurrentChecks = 8, checkErrorAlertThreshold = 3,
   } = {}) {
     this.db = db;
     this.scheduler = scheduler;
@@ -178,6 +180,7 @@ export class CronService {
     this.enabled = enabled;
     this.runCheck = runCheck;
     this.maxConcurrentChecks = Math.max(1, maxConcurrentChecks);
+    this.checkErrorAlertThreshold = Math.max(0, Number(checkErrorAlertThreshold) || 0);
   }
 
   start() {
@@ -213,7 +216,42 @@ export class CronService {
     return agent?.cwd || process.cwd();
   }
 
-  async #runCheckSchedule(schedule, { idempotencyKey, extraFields = {} } = {}) {
+  #resolveAlertTarget(agentId) {
+    const seen = new Set();
+    const queue = [agentId];
+    while (queue.length) {
+      const id = queue.shift();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const agent = this.db.getAgent(id);
+      if (!agent) continue;
+      if (!agent.archived) return agent;
+      if (agent.auto_report_to) queue.push(agent.auto_report_to);
+      if (agent.parent_agent_id) queue.push(agent.parent_agent_id);
+    }
+    return null;
+  }
+
+  #notifyCheckError(schedule, message, count, last_run_at) {
+    if (!this.checkErrorAlertThreshold || count !== this.checkErrorAlertThreshold) return;
+    const target = this.#resolveAlertTarget(schedule.agent_id);
+    if (!target) return;
+    const prompt = [
+      '【定时巡检脚本连续失败告警】',
+      `定时任务「${schedule.name}」（ID: ${schedule.id}）的脚本哨兵已连续失败 ${count} 次，请排查脚本、依赖或网络故障（同类持续失败仅在达到阈值时提醒一次，脚本恢复成功后才会重新计数）：`,
+      `命令：${schedule.check_command}`,
+      `最新错误：${message}`,
+    ].join('\n');
+    try {
+      this.scheduler.sendTask(target.id, prompt, {
+        source: 'cron', queue: true,
+        idempotencyKey: `cron_err:${schedule.id}:${Math.floor(Date.parse(last_run_at) / 1000)}`,
+        sessionMode: 'ephemeral',
+      });
+    } catch { /* ignore if target unavailable */ }
+  }
+
+  async #runCheckSchedule(schedule, { idempotencyKey, extraFields = {}, notifyOnError = false } = {}) {
     if (this.#runningChecks.has(schedule.id)) {
       throw new HubError(409, 'BUSY', '该巡检脚本正在运行中，请稍候');
     }
@@ -227,6 +265,7 @@ export class CronService {
           timeoutMs: timeoutSec * 1000,
         });
         if (this.#stopped) return { schedule, run: null, checkStatus: 'stopped', output: stdout };
+        this.#consecutiveCheckErrors.delete(schedule.id);
         const notify = schedule.notify_on_output !== 0;
         if (notify && stdout) {
           const prompt = formatCheckPrompt(schedule, stdout);
@@ -254,6 +293,11 @@ export class CronService {
           ...extraFields,
           last_run_at, last_check_status: 'error', last_error: message,
         });
+        if (notifyOnError) {
+          const nextCount = (this.#consecutiveCheckErrors.get(schedule.id) ?? 0) + 1;
+          this.#consecutiveCheckErrors.set(schedule.id, nextCount);
+          this.#notifyCheckError(schedule, message, nextCount, last_run_at);
+        }
         throw error;
       } finally {
         this.#runningChecks.delete(schedule.id);
@@ -351,7 +395,7 @@ export class CronService {
             if (latest.updated_at !== item.expectedUpdatedAt) continue;
             this.db.updateSchedule(latest.id, item.claimFields);
             try {
-              await this.#runCheckSchedule(latest, { idempotencyKey: item.idempotencyKey });
+              await this.#runCheckSchedule(latest, { idempotencyKey: item.idempotencyKey, notifyOnError: true });
             } catch { /* error persisted to schedule.last_error */ }
           }
         }));

@@ -410,3 +410,66 @@ test('chain limit alerts coalesce on busy manager, prevent re-dispatch/cascading
   await until(() => db.getRun(zeroRun.id).status === 'completed');
   assert.equal(db.findRunByKey('chain_limit:' + zeroRun.id), undefined);
 });
+
+test('failed chain-limit alert escalates upward from manager to GM without looping, and failed runs fall back to parent_agent_id', { timeout: 10000 }, async t => {
+  const hub = await testHub(t, { maxChainDepth: 2 });
+  const { db, scheduler, turns, finish } = hub;
+  const [gm] = db.listAgents();
+  const manager = addManager(hub, gm);
+  const worker = db.createAgent({
+    name: '一线编辑', role: 'worker', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: manager.id, auto_report_to: manager.id,
+  });
+
+  // 1. Worker hits chain limit -> notifies manager -> manager FAILS handling the alert -> auto-escalates to GM!
+  const wRun = scheduler.sendTask(worker.id, '核校章节', { source: 'manager', chainDepth: 2 }).run;
+  await until(() => turns.get(worker.id));
+  finish(worker.id, { text: '核校成果已完成' });
+
+  const mgrAlertTurn = await until(() => turns.get(manager.id));
+  const mgrAlertRun = db.findRunByKey('chain_limit:' + wRun.id);
+  assert.ok(mgrAlertRun);
+  assert.match(mgrAlertTurn.prompt, /自动调度链深熔断通知/);
+
+  // Manager fails (e.g. 5h rate limit) while handling the chain-limit alert.
+  finish(manager.id, { error: 'You hit your 5-hour limit' });
+  await until(() => db.getRun(mgrAlertRun.id).status === 'failed');
+
+  const gmEscTurn = await until(() => turns.get(gm.id));
+  const gmEscRun = db.findRunByKey('chain_limit:esc:' + mgrAlertRun.id);
+  assert.ok(gmEscRun);
+  assert.deepEqual([gmEscRun.agent_id, gmEscRun.source, gmEscRun.chain_depth, gmEscRun.parent_run_id],
+    [gm.id, 'system', 2, mgrAlertRun.id]);
+  assert.match(gmEscTurn.prompt, /自动调度链深熔断升级告警/);
+  assert.match(gmEscTurn.prompt, /5-hour limit/);
+  assert.match(gmEscTurn.prompt, /核校成果已完成/);
+
+  // Even if GM also fails, it terminates cleanly at the top (no loop or bounce back).
+  finish(gm.id, { error: 'GM temporary outage' });
+  await until(() => db.getRun(gmEscRun.id).status === 'failed');
+  assert.equal(db.listRuns(gm.id).length, 1);
+  assert.equal(db.listRuns(manager.id).length, 1);
+
+  // 2. Normal failed run on a worker with auto_report_to=null falls back to parent_agent_id (and skips archived manager to GM).
+  const silentWorker = db.createAgent({
+    name: '未配汇报员', role: 'worker', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: manager.id, auto_report_to: null,
+  });
+  // Completed run stays silent when auto_report_to is null.
+  const okRun = scheduler.sendTask(silentWorker.id, '安静完成', { source: 'user' }).run;
+  await until(() => turns.get(silentWorker.id));
+  finish(silentWorker.id, { text: 'ok' });
+  await until(() => db.getRun(okRun.id).status === 'completed');
+  assert.equal(db.findRunByKey('callback:' + okRun.id), undefined);
+
+  // Failed run falls back to parent_agent_id (manager); if manager is archived, walks up to GM.
+  db.updateAgent(manager.id, { archived: 1 });
+  const failRun = scheduler.sendTask(silentWorker.id, '意外崩溃', { source: 'user' }).run;
+  await until(() => turns.get(silentWorker.id));
+  finish(silentWorker.id, { error: 'CLI crashed' });
+  const gmFailCb = await until(() => turns.get(gm.id));
+  assert.match(gmFailCb.prompt, /CLI crashed/);
+  assert.match(gmFailCb.prompt, /未配汇报员/);
+  finish(gm.id, { text: '已兜底接管' });
+  await until(() => !turns.get(gm.id));
+});

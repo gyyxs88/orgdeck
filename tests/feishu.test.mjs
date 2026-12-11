@@ -537,3 +537,26 @@ test('REST /api/feishu validates input, masks secret, and preserves secret on pa
   assert.equal(patched.notifyAllAgents, true);
   assert.equal(patched.allowedOpenId, 'ou_valid_owner123');
 });
+
+test('FeishuBridge pushes deduplicated orange alert card on CHAIN_DEPTH_EXCEEDED error event', async t => {
+  const { hub, bridge, env } = await setupFeishuHub(t);
+  const gm = hub.db.listAgents(false).find(a => a.role === 'gm');
+  const worker = hub.db.createAgent({
+    name: '中文编辑', role: 'worker', engine: 'codex', cwd: hub.cwd,
+    parent_agent_id: gm.id, auto_report_to: gm.id,
+  });
+  bridge.saveConfig({
+    enabled: true, appId: 'cli_test_app', appSecret: 'sec_test_1234', allowedOpenId: 'ou_boss_123456',
+  });
+  await until(() => bridge.getStatus().state === 'connected');
+
+  const run = hub.db.createRun({ agent_id: worker.id, source: 'manager', prompt: '核校', status: 'completed', chain_depth: 30 });
+  hub.scheduler.warnRun(run, 'CHAIN_DEPTH_EXCEEDED', '自动调度链深度 31 超过上限 30，请人工介入。');
+  hub.scheduler.warnRun(run, 'CHAIN_DEPTH_EXCEEDED', '自动调度链深度 31 超过上限 30，请人工介入。');
+  await until(() => env.sentMessages().some(m => m.body.content.includes('自动调度链深熔断')));
+  await new Promise(r => setTimeout(r, 40));
+  const cards = env.sentMessages().filter(m => m.body.content.includes('自动调度链深熔断'));
+  assert.equal(cards.length, 1);
+  assert.match(cards[0].body.content, /中文编辑/);
+  assert.match(cards[0].body.content, /超过上限 30/);
+});

@@ -107,6 +107,7 @@ export class FeishuBridge {
   #unsubFinished = null;
   #seenEvents = new Set();
   #feishuInitiatedRuns = new Set();
+  #sentChainLimitAlerts = new Map();
   #targetAgentId = null;
   #pairingCode = randomBytes(3).toString('hex').toUpperCase();
 
@@ -616,7 +617,32 @@ export class FeishuBridge {
       }
     } else if (event.type === 'decision_created' && payload.decision) {
       await this.#pushDecisionCard(payload.decision);
+    } else if (event.type === 'error' && payload.code === 'CHAIN_DEPTH_EXCEEDED') {
+      await this.#pushChainDepthCard(event, payload);
     }
+  }
+
+  async #pushChainDepthCard(event, payload) {
+    const now = Date.now();
+    const dedupKey = event.run_id ? `run:${event.run_id}` : `agent:${event.agent_id ?? 'unknown'}`;
+    const prev = this.#sentChainLimitAlerts.get(dedupKey);
+    if (prev && (event.run_id || now - prev < 15_000)) return;
+    this.#sentChainLimitAlerts.set(dedupKey, now);
+    if (this.#sentChainLimitAlerts.size > 200) {
+      const oldest = this.#sentChainLimitAlerts.keys().next().value;
+      this.#sentChainLimitAlerts.delete(oldest);
+    }
+    const agent = event.agent_id ? this.#db.getAgent(event.agent_id) : null;
+    const agentLabel = agent ? `${agent.name} (${agent.engine})` : '角色';
+    const hint = agent?.role === 'gm'
+      ? '总经理已触及自动调度链深上限，请人工介入或调大平台上限。'
+      : '平台已自动通知其直属上级做成果收尾（若上级执行失败会自动继续向上升级），如需恢复长流水线请人工介入或调大上限。';
+    await this.#api.sendCard(this.#config.allowedOpenId, buildCard({
+      title: `⚠️ 自动调度链深熔断 · ${agent?.name || '角色'}`,
+      template: 'orange',
+      markdown: `**触发角色**：${agentLabel}\n**告警详情**：${truncate(payload.message || '自动调度链深度超过上限', 800)}\n\n> ${hint}`,
+      note: 'OrgDeck 链深熔断告警',
+    }));
   }
 
   async #pushDecisionCard(decision) {

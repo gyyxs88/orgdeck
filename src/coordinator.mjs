@@ -179,11 +179,26 @@ export class HubCoordinator {
     return { runId: retried.id, status: retried.status };
   }
 
+  #findActiveSuperior(agent, visited = new Set()) {
+    if (!agent) return null;
+    const seen = new Set(visited);
+    seen.add(agent.id);
+    const queue = [agent.auto_report_to, agent.parent_agent_id].filter(Boolean);
+    while (queue.length) {
+      const nextId = queue.shift();
+      if (!nextId || seen.has(nextId)) continue;
+      seen.add(nextId);
+      const candidate = this.db.getAgent(nextId);
+      if (!candidate) continue;
+      if (!candidate.archived) return candidate;
+      if (candidate.auto_report_to) queue.push(candidate.auto_report_to);
+      if (candidate.parent_agent_id) queue.push(candidate.parent_agent_id);
+    }
+    return null;
+  }
+
   #findSuperior(agent) {
-    const targetId = agent?.auto_report_to || agent?.parent_agent_id;
-    if (!targetId || targetId === agent.id) return null;
-    const target = this.db.getAgent(targetId);
-    return target && !target.archived ? target : null;
+    return this.#findActiveSuperior(agent);
   }
 
   #rememberMerged(key) {
@@ -229,6 +244,52 @@ export class HubCoordinator {
     const { run } = this.scheduler.sendTask(superior.id, header + '\n' + notice, {
       source: 'system', queue: true, priority: 2,
       idempotencyKey, parentRunId: triggerRun.id, chainDepth: this.maxChainDepth,
+    });
+    return run;
+  }
+
+  #escalateFailedChainLimitAlert(failedSuperior, failedAlertRun) {
+    if (!failedSuperior || !failedAlertRun || this.maxChainDepth <= 0) return null;
+    const visited = new Set([failedSuperior.id]);
+    let cursorId = failedAlertRun.parent_run_id;
+    for (let depth = 0; cursorId && depth < 8; depth++) {
+      const ancestorRun = this.db.getRun(cursorId);
+      if (!ancestorRun) break;
+      visited.add(ancestorRun.agent_id);
+      cursorId = ancestorRun.parent_run_id;
+    }
+    const nextSuperior = this.#findActiveSuperior(failedSuperior, visited);
+    if (!nextSuperior) return null;
+    const idempotencyKey = 'chain_limit:esc:' + failedAlertRun.id;
+    if (this.#mergedCallbacks.has(idempotencyKey) || this.db.findRunByKey(idempotencyKey)) return null;
+
+    const payload = {
+      escalated_from_agent_name: failedSuperior.name,
+      escalated_from_agent_id: failedSuperior.id,
+      escalated_from_role: failedSuperior.role,
+      failed_alert_run_id: failedAlertRun.id,
+      run_id: failedAlertRun.id,
+      status: failedAlertRun.status,
+      error_message: summarize(failedAlertRun.error_message, 1000),
+      original_run_id: failedAlertRun.parent_run_id,
+      original_notice: summarize(failedAlertRun.prompt, 1500),
+    };
+    const notice = JSON.stringify(payload, null, 2);
+    const header = nextSuperior.role === 'gm'
+      ? `【自动调度链深熔断升级告警】下级「${failedSuperior.name}」在处理链深熔断通知时执行失败，已自动升级给你。本轮已锁定链深上限不可自动派发；请核查故障原因与原始下属产出，必要时直接回复老板或调用 create_decision 请老板拍板复位。`
+      : `【自动调度链深熔断升级告警】下级「${failedSuperior.name}」在处理链深熔断通知时执行失败，已自动升级给你。本轮已锁定链深上限不可自动派发；请核查并做好收尾记录，等待上级或老板介入。`;
+
+    const coalesced = this.db.mergeQueuedSystemNotice(nextSuperior.id, {
+      notice, runId: failedAlertRun.id, chainDepth: this.maxChainDepth, keyPrefix: 'chain_limit:', header,
+    });
+    if (coalesced) {
+      this.#rememberMerged(idempotencyKey);
+      return coalesced.merged;
+    }
+
+    const { run } = this.scheduler.sendTask(nextSuperior.id, header + '\n' + notice, {
+      source: 'system', queue: true, priority: 2,
+      idempotencyKey, parentRunId: failedAlertRun.id, chainDepth: this.maxChainDepth,
     });
     return run;
   }
@@ -349,12 +410,26 @@ export class HubCoordinator {
   }
 
   report(run) {
-    if (run.source === 'approval' || run.source === 'handoff' || run.source === 'compact' || run.source === 'system') return;
+    if (run.source === 'approval' || run.source === 'handoff' || run.source === 'compact') return;
+    if (run.source === 'system') {
+      if (run.status === 'failed' && run.idempotency_key?.startsWith('chain_limit:')) {
+        const failedAgent = this.db.getAgent(run.agent_id);
+        if (failedAgent) this.#escalateFailedChainLimitAlert(failedAgent, run);
+      }
+      return;
+    }
     if (run.source === 'callback' && run.status === 'completed') this.#acknowledgeHandledFailures(run);
     const agent = this.db.getAgent(run.agent_id);
-    if (!agent?.auto_report_to || agent.auto_report_to === agent.id) return;
-    const target = this.db.getAgent(agent.auto_report_to);
-    if (!target || target.archived) return;
+    if (!agent) return;
+    let target = null;
+    if (agent.auto_report_to && agent.auto_report_to !== agent.id) {
+      const configured = this.db.getAgent(agent.auto_report_to);
+      if (configured && !configured.archived) target = configured;
+    }
+    if (!target && run.status === 'failed') {
+      target = this.#findActiveSuperior(agent);
+    }
+    if (!target) return;
 
     const reportedAtSeq = this.#proactiveReportedSeq.get(run.id);
     this.#proactiveReportedSeq.delete(run.id);
