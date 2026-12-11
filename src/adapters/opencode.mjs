@@ -1,5 +1,5 @@
 import { HubError } from '../hub-error.mjs';
-import { isKeyProxyProvider } from '../key-proxy.mjs';
+import { isKeyProxyKeyId, isKeyProxyProvider } from '../key-proxy.mjs';
 import { hubEnvironment, hubMcpArgsFor, spawnWithPrompt } from './process-utils.mjs';
 
 const protocolNpmMap = {
@@ -43,20 +43,24 @@ export function localOpenCodeProxyConfig(agent, keyProxy = null) {
   if (extra.keyProxyProvider !== undefined && !isKeyProxyProvider(extra.keyProxyProvider)) {
     throw new HubError(400, 'INVALID_INPUT', 'keyProxyProvider 无效');
   }
-  if (extra.useKeyProxy === false) return { use: false, provider: null };
+  if (extra.keyProxyKeyId !== undefined && extra.keyProxyKeyId !== null && !isKeyProxyKeyId(extra.keyProxyKeyId)) {
+    throw new HubError(400, 'INVALID_INPUT', 'keyProxyKeyId 无效');
+  }
+  const keyProxyKeyId = isKeyProxyKeyId(extra.keyProxyKeyId) ? extra.keyProxyKeyId.trim() : null;
+  if (extra.useKeyProxy === false) return { use: false, provider: null, keyProxyKeyId: null };
   const modelProvider = typeof agent.model === 'string' && agent.model.includes('/')
     ? agent.model.split('/')[0].trim()
     : null;
   if (extra.useKeyProxy === true) {
     const provider = extra.keyProxyProvider ?? (isKeyProxyProvider(modelProvider) ? modelProvider : 'opencode-go');
-    return { use: true, provider };
+    return { use: true, provider, keyProxyKeyId };
   }
   const provider = extra.keyProxyProvider ?? (isKeyProxyProvider(modelProvider) ? modelProvider : null);
   if (provider && (keyProxy?.hasUsableKeys?.(provider) ||
       (provider !== 'opencode-go' && keyProxy?.hasProvider?.(provider)))) {
-    return { use: true, provider };
+    return { use: true, provider, keyProxyKeyId };
   }
-  return { use: false, provider: null };
+  return { use: false, provider: null, keyProxyKeyId: null };
 }
 
 export function openCodeArguments(agent, attachments = []) {
@@ -90,12 +94,15 @@ export class OpenCodeAdapter {
 
   start(agent, prompt, { hubContext, attachments = [], runId } = {}) {
     let env = { ...this.env, OPENCODE_DISABLE_AUTOUPDATE: 'true' };
-    const { use, provider } = localOpenCodeProxyConfig(agent, this.keyProxy);
+    const { use, provider, keyProxyKeyId } = localOpenCodeProxyConfig(agent, this.keyProxy);
     let auth = null;
     if (use) {
       if (!this.keyProxy) throw new HubError(400, 'KEY_PROXY_NOT_CONFIGURED', '未配置本机密钥代理');
       if (!this.keyProxy.port) throw new HubError(503, 'KEY_PROXY_NOT_RUNNING', '本机密钥代理尚未启动');
-      auth = this.keyProxy.issueToken({ agentId: agent.id, runId, provider });
+      auth = this.keyProxy.issueToken({
+        agentId: agent.id, runId, provider,
+        ...(keyProxyKeyId ? { preferredKeyId: keyProxyKeyId } : {}),
+      });
     }
     let released = false;
     const cleanup = () => {

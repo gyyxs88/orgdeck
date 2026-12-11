@@ -16,7 +16,8 @@ const configFields = {
   extra_config_json: {
     type: ['object', 'null'],
     description: 'opencode-ssh 需要 sshHost，可选 remoteBin、useKeyProxy（启用本机密钥代理）、' +
-      'keyProxyProvider（默认按模型前缀推断，否则 opencode-go）、standaloneCli（启用 OpenCode v2 独立运行模式）；本机 opencode 引擎使用 opencode-go 或已配置的第三方供应商模型时自动接入本机密钥代理池（可设 useKeyProxy: false 关闭）。',
+      'keyProxyProvider（默认按模型前缀推断，否则 opencode-go）、keyProxyKeyId（可选：指定该角色优先使用的密钥 ID，429 或停用时仍自动回退）、' +
+      'standaloneCli（启用 OpenCode v2 独立运行模式）；本机 opencode 引擎使用 opencode-go 或已配置的第三方供应商模型时自动接入本机密钥代理池（可设 useKeyProxy: false 关闭，或用 keyProxyKeyId 指定单角色优先密钥）。',
   },
 };
 const scheduleFields = {
@@ -179,6 +180,20 @@ const tools = [
     status: { enum: ['open', 'resolved', 'all'], default: 'open' },
     limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
   }),
+  tool('list_key_proxy_status', '【总经理专用】查看本机密钥代理池各服务商与每把密钥的脱敏状态（ID、标签、脱敏尾号、启停、冷却剩余时间、请求与限流次数，不暴露明文 Key），便于结合剩余额度指定或轮换密钥。', {
+    provider: { type: 'string', description: '可选：仅查询指定服务商名称（如 "opencode-go"）；不传则返回全部服务商' },
+  }),
+  tool('manage_key_proxy', '【总经理专用】调整密钥代理池中的密钥优先级、启停状态或清除 429 冷却（仅操作既有密钥，不暴露或修改明文 Key 与上游地址）。修改后对下一次请求立即生效且持久化。', {
+    provider: { type: 'string', description: '必填：服务商名称（如 "opencode-go"），可先调 list_key_proxy_status 查看' },
+    action: {
+      enum: ['prioritize', 'reorder', 'set_enabled', 'clear_cooldown'],
+      description: 'prioritize 将指定 keyId 置顶为默认首选（默认同时启用，用满 429 自动回退其余密钥）；reorder 按 keyIds 重排全部密钥顺序；set_enabled 启用或暂停单把密钥；clear_cooldown 清除单把或全部密钥的 429 冷却',
+    },
+    keyId: { type: 'string', description: 'prioritize / set_enabled 必填；clear_cooldown 可选（不传则清除该服务商全部密钥冷却）' },
+    keyIds: { type: 'array', items: string, description: 'reorder 必填：包含该服务商全部既有密钥 ID 的新优先级顺序数组' },
+    enabled: { type: 'boolean', description: 'set_enabled 必填：true 启用 / false 暂停' },
+    enable: { type: 'boolean', default: true, description: 'prioritize 可选：置顶时是否顺带确保该密钥为启用状态（默认 true）' },
+  }, ['provider', 'action']),
 ];
 const isApprovalScope = process.argv.includes('--approval') || process.env.AGENT_HUB_CALLER_SCOPE === 'approval';
 const isWorkerRole = !isApprovalScope && (process.argv.includes('--worker') || process.env.AGENT_HUB_CALLER_ROLE === 'worker');
@@ -203,7 +218,7 @@ const instructions = '总经理负责派发、验收与决定后续安排，项�
   '创建 opencode-ssh 远端员工前，先调用 probe_remote_opencode 检查远端是否已安装 OpenCode 及可执行路径；未安装可调用 bootstrap_remote_opencode 一键安装；创建或更新时在 extra_config_json 中一并配置 sshHost、remoteBin、useKeyProxy: true 和 standaloneCli: true（沿用既有 opencode-orgdeck 包装脚本的旧任务除外）。若需远端员工在任务结束后保留预览或测试服务，要求其使用 setsid 或 nohup ... </dev/null >/path/to/app.log 2>&1 & 彻底脱离终端与父脚本管道（脚本含 exec > >(tee ...) 或外层接 | tail 时，禁止在 ( cd ... && cmd & ) 子 shell 中遗留指向管道的句柄，以免脚本已跑完但 | tail 永久卡死）。' +
   '当你名下仍有并行子任务未结束时，系统会暂缓常规自动汇报以防刷屏；若某项紧急任务已先完成、或中途发现需立刻同步/拍板的事项，请主动调用 report_to_superior 立即上报上级（紧急传 urgent: true），报完仍可继续推进其余工作。' +
   '下属任务异常失败后平台会自动回调通知你；你完成该回调处理后平台会自动将其异常红灯复位为空闲（若是一次性/临时性出错工位且决定弃用，请及时调用 update_agent(archived: true) 或 delete_agent 回收清理）。' +
-  '调用 run_command 运行可能转入后台的长命令或测试命令时，必须设置 NotificationTimeoutSeconds（如 120~180 秒），避免无超时后台命令拖死主会话；需要调用 opencode-go 等受密钥池管控的模型时，统一派给 OrgDeck 纳管的 opencode 或 opencode-ssh 角色（自动接入密钥代理池轮换与 3 分钟上游超时），切勿在本地 shell 裸敲 opencode run。' +
+  '调用 run_command 运行可能转入后台的长命令或测试命令时，必须设置 NotificationTimeoutSeconds（如 120~180 秒），避免无超时后台命令拖死主会话；需要调用 opencode-go 等受密钥池管控的模型时，统一派给 OrgDeck 纳管的 opencode 或 opencode-ssh 角色（自动接入密钥代理池轮换与 3 分钟上游超时），切勿在本地 shell 裸敲 opencode run。总经理可随时调用 list_key_proxy_status 查看密钥代理池各把密钥的脱敏状态，调用 manage_key_proxy 置顶优先密钥（prioritize，用满 429 仍自动回退）、重排顺序（reorder）、启停单把密钥（set_enabled）或清除冷却（clear_cooldown）；如需仅对单个角色指定优先密钥，可在该角色的 extra_config_json 中设置 keyProxyKeyId。' +
   '设置循环巡检或一次性延迟提醒一律使用 create_schedule（循环传 cron_expr，一次性传 run_at 或 delay_seconds），严禁调用 CLI 自带的 schedule 定时器工具（会阻塞当前会话且重启丢失）。需要高频监控外部系统（如 Todoist 新增任务、邮箱、服务状态）时，优先编写本机轻量脚本并通过 create_schedule 的 check_command 挂为「脚本哨兵」：无变化时 stdout 留空（0 Token 静默跳过），发现新增或异常时将精简摘要打印到 stdout，平台会自动唤醒目标角色处理。' +
   '收到逐级审批（独立临时会话）时，常规安全操作可直接拍板，需要核对项目前因后果时再按提示里的 runId/agentId 调用 read_run 或 read_agent 按需查阅。' +
   '收到逐级审批任务时，能自行决断的直接调用 decide_approval 放行或驳回；涉及高风险或拿不准的，附清晰建议调用 escalate_approval 升级给上级，处理完立即结束本轮。';

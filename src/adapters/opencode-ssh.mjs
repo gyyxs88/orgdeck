@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import { HubError } from '../hub-error.mjs';
-import { isKeyProxyProvider } from '../key-proxy.mjs';
+import { isKeyProxyKeyId, isKeyProxyProvider } from '../key-proxy.mjs';
 import { buildOpenCodeProviderConfig, OpenCodeAdapter, openCodeArguments } from './opencode.mjs';
 import { spawnWithPrompt } from './process-utils.mjs';
 
@@ -31,8 +31,12 @@ export function remoteOpenCodeConfig({ cwd, model, extra_config_json }) {
   validateRemoteBin(remoteBin);
   if (typeof useKeyProxy !== 'boolean') throw new HubError(400, 'INVALID_INPUT', 'useKeyProxy 必须为布尔值');
   if (!isKeyProxyProvider(keyProxyProvider)) throw new HubError(400, 'INVALID_INPUT', 'keyProxyProvider 无效');
+  if (extra.keyProxyKeyId !== undefined && extra.keyProxyKeyId !== null && !isKeyProxyKeyId(extra.keyProxyKeyId)) {
+    throw new HubError(400, 'INVALID_INPUT', 'keyProxyKeyId 无效');
+  }
+  const keyProxyKeyId = isKeyProxyKeyId(extra.keyProxyKeyId) ? extra.keyProxyKeyId.trim() : null;
   if (typeof standaloneCli !== 'boolean') throw new HubError(400, 'INVALID_INPUT', 'standaloneCli 必须为布尔值');
-  return { sshHost, remoteBin, useKeyProxy, keyProxyProvider, standaloneCli };
+  return { sshHost, remoteBin, useKeyProxy, keyProxyProvider, keyProxyKeyId, standaloneCli };
 }
 
 export const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -92,7 +96,7 @@ export class OpenCodeSshAdapter extends OpenCodeAdapter {
   }
 
   start(agent, prompt, { attachments = [], runId } = {}) {
-    const { sshHost, useKeyProxy, keyProxyProvider } = remoteOpenCodeConfig(agent);
+    const { sshHost, useKeyProxy, keyProxyProvider, keyProxyKeyId } = remoteOpenCodeConfig(agent);
     const launch = tunnel => spawnWithPrompt(this.command, this.buildArgs(agent, { attachments, tunnel }),
       { input: prompt, env: this.env });
     if (!useKeyProxy || attachments.length) return launch();
@@ -115,7 +119,10 @@ export class OpenCodeSshAdapter extends OpenCodeAdapter {
       if (!ports.size) this.#ports.delete(sshHost);
     };
     try {
-      auth = this.keyProxy.issueToken({ agentId: agent.id, runId, provider: keyProxyProvider });
+      auth = this.keyProxy.issueToken({
+        agentId: agent.id, runId, provider: keyProxyProvider,
+        ...(keyProxyKeyId ? { preferredKeyId: keyProxyKeyId } : {}),
+      });
       const child = launch({ ...auth, remotePort });
       child.once('close', cleanup);
       child.once('error', cleanup);

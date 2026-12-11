@@ -709,3 +709,156 @@ test('hub REST merges custom key-proxy models into OpenCode engine options and e
   assert.deepEqual(opts['opencode-ssh'].models[0], { id: 'deepseek/deepseek-chat', label: '[DeepSeek 官方] DeepSeek V3' });
   assert.ok(opts.opencode.models.some(m => m.id === 'opencode-go/deepseek-v4-pro'));
 });
+
+test('manageKeys prioritizes, reorders, toggles, clears cooldown, and preferredKeyId pins per-agent traffic with 429 failover', async t => {
+  let clock = 10_000;
+  const usedAuths = [];
+  let failKey = null;
+  const dir = temp(t);
+  const proxy = new LocalKeyProxy({
+    dataDir: dir,
+    now: () => clock,
+    fetchImpl: async (_url, init) => {
+      const auth = init.headers.authorization;
+      usedAuths.push(auth);
+      if (failKey && auth === 'Bearer ' + failKey) {
+        return new Response('limited', { status: 429, headers: { 'retry-after': '120' } });
+      }
+      return new Response('ok');
+    },
+  });
+  t.after(() => proxy.close());
+  proxy.saveProviders({
+    [go]: provider(
+      { id: 'primary', label: 'Primary', apiKey: 'sk-secret-primary-1111', enabled: true },
+      { id: 'backup', label: 'Backup', apiKey: 'sk-secret-backup-2222', enabled: true },
+      { id: 'reserve', label: 'Reserve', apiKey: 'sk-secret-reserve-3333', enabled: false },
+    ),
+  });
+  const port = await proxy.ensureStarted();
+
+  // Default order picks primary first.
+  const tokDefault = proxy.issueToken({ agentId: 'a1' });
+  assert.equal((await request(port, route, tokDefault.token)).status, 200);
+  assert.equal(usedAuths.at(-1), 'Bearer sk-secret-primary-1111');
+
+  // Prioritize disabled reserve -> moves to index 0 and auto-enables, immediately routing next request to reserve.
+  const pri = proxy.manageKeys({ provider: go, action: 'prioritize', keyId: 'reserve' });
+  assert.equal(pri.ok, true);
+  assert.deepEqual(pri.status.keys.map(k => [k.id, k.enabled]), [['reserve', true], ['primary', true], ['backup', true]]);
+  assert.equal((await request(port, route, tokDefault.token)).status, 200);
+  assert.equal(usedAuths.at(-1), 'Bearer sk-secret-reserve-3333');
+
+  // Per-agent preferredKeyId routes specifically to backup without altering global pool order.
+  const tokPinned = proxy.issueToken({ agentId: 'a2', preferredKeyId: 'backup' });
+  assert.equal((await request(port, route, tokPinned.token)).status, 200);
+  assert.equal(usedAuths.at(-1), 'Bearer sk-secret-backup-2222');
+
+  // If pinned key hits 429, automatically fails over to pool leader (reserve) and enters cooldown.
+  failKey = 'sk-secret-backup-2222';
+  assert.equal((await request(port, route, tokPinned.token)).status, 200);
+  assert.deepEqual(usedAuths.slice(-2), ['Bearer sk-secret-backup-2222', 'Bearer sk-secret-reserve-3333']);
+  assert.equal(proxy.getStatus().providers[go].keys.find(k => k.id === 'backup').status, 'cooldown');
+
+  // clear_cooldown restores backup to active immediately.
+  failKey = null;
+  const cleared = proxy.manageKeys({ provider: go, action: 'clear_cooldown', keyId: 'backup' });
+  assert.equal(cleared.status.keys.find(k => k.id === 'backup').status, 'active');
+  assert.equal((await request(port, route, tokPinned.token)).status, 200);
+  assert.equal(usedAuths.at(-1), 'Bearer sk-secret-backup-2222');
+
+  // reorder validates exact permutation and persists across reload without corrupting raw apiKeys.
+  assert.throws(() => proxy.manageKeys({ provider: go, action: 'reorder', keyIds: ['reserve', 'primary'] }), err => err.code === 'INVALID_INPUT');
+  proxy.manageKeys({ provider: go, action: 'reorder', keyIds: ['backup', 'reserve', 'primary'] });
+  proxy.manageKeys({ provider: go, action: 'set_enabled', keyId: 'primary', enabled: false });
+
+  const reloaded = new LocalKeyProxy({ dataDir: dir });
+  assert.deepEqual(reloaded.getConfig().providers[go].keys.map(k => [k.id, k.apiKey, k.enabled]), [
+    ['backup', 'sk-secret-backup-2222', true],
+    ['reserve', 'sk-secret-reserve-3333', true],
+    ['primary', 'sk-secret-primary-1111', false],
+  ]);
+
+  // OpenCodeAdapter & OpenCodeSshAdapter forward extra_config_json.keyProxyKeyId into issueToken.
+  const spawned = [];
+  mockSpawn(t, (_command, args, options) => {
+    const child = fakeChild();
+    spawned.push({ args, options, child });
+    return child;
+  });
+  const localAdapter = new OpenCodeAdapter({ command: 'opencode', keyProxy: proxy });
+  const localChild = localAdapter.start({
+    id: 'a-local', cwd: process.cwd(), model: 'opencode-go/deepseek-v4-pro',
+    extra_config_json: JSON.stringify({ keyProxyKeyId: 'reserve' }),
+  }, 'hi');
+  const localToken = JSON.parse(spawned[0].options.env.OPENCODE_CONFIG_CONTENT).provider[go].options.apiKey;
+  assert.equal((await request(port, route, localToken)).status, 200);
+  assert.equal(usedAuths.at(-1), 'Bearer sk-secret-reserve-3333');
+  localChild.emit('close', 0);
+
+  const sshAdapter = new OpenCodeSshAdapter({ keyProxy: proxy });
+  const sshChild = sshAdapter.start({
+    id: 'a-ssh', cwd: '/srv/app', model: 'opencode-go/deepseek-v4-pro',
+    extra_config_json: JSON.stringify({ sshHost: 'compute', useKeyProxy: true, keyProxyKeyId: 'reserve' }),
+  }, 'hi');
+  const sshToken = tunnelArgs(spawned[1].args).config.provider[go].options.apiKey;
+  assert.equal((await request(port, route, sshToken)).status, 200);
+  assert.equal(usedAuths.at(-1), 'Bearer sk-secret-reserve-3333');
+  sshChild.emit('close', 0);
+});
+
+test('GM can inspect and manage key-proxy pool via MCP without exposing raw API keys, while managers are forbidden', async t => {
+  const kp = new LocalKeyProxy({ dataDir: temp(t), fetchImpl: async () => new Response('ok') });
+  kp.saveProviders({
+    [go]: provider(
+      { id: 'primary', label: 'Primary', apiKey: 'sk-top-secret-aaaa', enabled: true },
+      { id: 'reserve', label: 'Reserve', apiKey: 'sk-top-secret-bbbb', enabled: true },
+    ),
+  });
+  const hub = await testHub(t, { keyProxy: kp });
+  const [gm] = hub.db.listAgents();
+  const manager = hub.db.createAgent({
+    name: '主管', role: 'manager', engine: 'codex', cwd: hub.cwd, parent_agent_id: gm.id, auto_report_to: gm.id,
+  });
+
+  const { context: gmCtx, run: gmRun } = await turn(hub, gm);
+  const gmMcp = client(t, gmCtx);
+  const { tools } = await gmMcp.request('tools/list');
+  assert.ok(tools.some(item => item.name === 'list_key_proxy_status'));
+  assert.ok(tools.some(item => item.name === 'manage_key_proxy'));
+
+  const listed = await gmMcp.tool('list_key_proxy_status', { provider: go });
+  assert.equal(listed.isError, false);
+  assert.deepEqual(listed.value.providers[go].keys.map(k => [k.id, k.maskedKey]), [
+    ['primary', '****aaaa'],
+    ['reserve', '****bbbb'],
+  ]);
+  assert.equal(JSON.stringify(listed.value).includes('sk-top-secret'), false);
+
+  const prioritized = await gmMcp.tool('manage_key_proxy', { provider: go, action: 'prioritize', keyId: 'reserve' });
+  assert.equal(prioritized.isError, false);
+  assert.deepEqual(prioritized.value.status.keys.map(k => k.id), ['reserve', 'primary']);
+  assert.equal(JSON.stringify(prioritized.value).includes('sk-top-secret'), false);
+  hub.finish(gm.id);
+  await until(() => hub.db.getRun(gmRun.id).status === 'completed');
+
+  const { context: mgrCtx, run: mgrRun } = await turn(hub, manager);
+  const mgrMcp = client(t, mgrCtx);
+  const mgrList = await mgrMcp.tool('list_key_proxy_status', {});
+  assert.deepEqual([mgrList.isError, mgrList.value.status], [true, 403]);
+  const mgrManage = await mgrMcp.tool('manage_key_proxy', { provider: go, action: 'prioritize', keyId: 'primary' });
+  assert.deepEqual([mgrManage.isError, mgrManage.value.status], [true, 403]);
+  hub.finish(manager.id);
+  await until(() => hub.db.getRun(mgrRun.id).status === 'completed');
+
+  // REST validation rejects invalid keyProxyKeyId on opencode / opencode-ssh agents.
+  const badKeyRes = await fetch(hub.url + '/api/agents', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: '翻译', role: 'worker', engine: 'opencode', cwd: hub.cwd,
+      extra_config_json: { keyProxyKeyId: '   ' },
+    }),
+  });
+  assert.equal(badKeyRes.status, 400);
+});

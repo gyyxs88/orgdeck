@@ -1343,6 +1343,35 @@ export function createHubServer({
     if (['list_topics', 'manage_topic'].includes(name)) {
       return callTopicMcp(caller, name, args, run);
     }
+    if (name === 'list_key_proxy_status') {
+      if (caller.role !== 'gm') throw new HubError(403, 'FORBIDDEN', '仅总经理可以查看密钥代理池状态');
+      const status = keyProxy.getStatus();
+      if (args.provider !== undefined) {
+        if (typeof args.provider !== 'string' || !args.provider.trim()) invalid('provider');
+        const providerName = args.provider.trim();
+        if (!Object.hasOwn(status.providers, providerName)) {
+          throw new HubError(404, 'NOT_FOUND', '未找到密钥代理服务商：' + providerName);
+        }
+        return {
+          running: status.running,
+          port: status.port,
+          activeTunnels: status.activeTunnels,
+          providers: { [providerName]: status.providers[providerName] },
+        };
+      }
+      return status;
+    }
+    if (name === 'manage_key_proxy') {
+      if (caller.role !== 'gm') throw new HubError(403, 'FORBIDDEN', '仅总经理可以管理密钥代理池');
+      return keyProxy.manageKeys({
+        provider: typeof args.provider === 'string' ? args.provider.trim() : args.provider,
+        action: args.action,
+        keyId: args.keyId,
+        keyIds: args.keyIds,
+        enabled: args.enabled,
+        enable: args.enable,
+      });
+    }
     if (name === 'read_run' || name === 'retry_run') {
       if (typeof args.runId !== 'string' || !args.runId.trim()) invalid('runId');
       const targetRun = getRun(args.runId);

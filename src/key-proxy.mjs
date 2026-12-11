@@ -17,6 +17,7 @@ const hopHeaders = [
   'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
 ];
 export const isKeyProxyProvider = name => typeof name === 'string' && /^[a-zA-Z0-9._-]+$/.test(name);
+export const isKeyProxyKeyId = value => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 80 && !/[\0\r\n]/.test(value);
 export const keyProxyProtocols = ['openai-compatible', 'anthropic', 'openai'];
 const validModelId = /^[\w./:@+-]+$/;
 const isObject = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -186,6 +187,71 @@ export class LocalKeyProxy {
       rmSync(tmp, { force: true });
     }
     this.#setProviders(providers);
+  }
+
+  manageKeys({ provider, action, keyId, keyIds, enabled, enable = true } = {}) {
+    if (!isKeyProxyProvider(provider) || !Object.hasOwn(this.#providers, provider)) {
+      throw new HubError(404, 'NOT_FOUND', '未找到密钥代理服务商：' + String(provider ?? ''));
+    }
+    const allowedActions = ['prioritize', 'reorder', 'set_enabled', 'clear_cooldown'];
+    if (!allowedActions.includes(action)) invalid('action');
+
+    const current = this.#providers[provider];
+    const findKeyIndex = id => {
+      if (typeof id !== 'string' || !id.trim()) invalid('keyId');
+      const idx = current.keys.findIndex(k => k.id === id.trim());
+      if (idx < 0) throw new HubError(404, 'NOT_FOUND', `服务商 ${provider} 下未找到密钥：${id}`);
+      return idx;
+    };
+
+    if (action === 'clear_cooldown') {
+      const statsMap = this.#stats.get(provider);
+      if (keyId !== undefined && keyId !== null) {
+        const idx = findKeyIndex(keyId);
+        const st = statsMap?.get(current.keys[idx].id);
+        if (st) st.cooldownUntil = null;
+      } else {
+        for (const st of statsMap?.values() ?? []) st.cooldownUntil = null;
+      }
+      const status = this.getStatus().providers[provider];
+      return { ok: true, provider, action, status };
+    }
+
+    const nextProviders = structuredClone(this.#providers);
+    const targetProvider = nextProviders[provider];
+    if (action === 'prioritize') {
+      if (enable !== undefined && typeof enable !== 'boolean') invalid('enable');
+      const idx = findKeyIndex(keyId);
+      const [picked] = targetProvider.keys.splice(idx, 1);
+      if (enable !== false) picked.enabled = true;
+      targetProvider.keys.unshift(picked);
+    } else if (action === 'reorder') {
+      if (!Array.isArray(keyIds) || keyIds.length !== targetProvider.keys.length) invalid('keyIds');
+      const byId = new Map(targetProvider.keys.map(k => [k.id, k]));
+      const seen = new Set();
+      const reordered = [];
+      for (const rawId of keyIds) {
+        if (typeof rawId !== 'string' || !byId.has(rawId) || seen.has(rawId)) invalid('keyIds');
+        seen.add(rawId);
+        reordered.push(byId.get(rawId));
+      }
+      targetProvider.keys = reordered;
+    } else if (action === 'set_enabled') {
+      if (typeof enabled !== 'boolean') invalid('enabled');
+      const idx = findKeyIndex(keyId);
+      targetProvider.keys[idx].enabled = enabled;
+    }
+
+    this.saveProviders(nextProviders);
+    const status = this.getStatus().providers[provider];
+    const hasEnabled = status.keys.some(k => k.enabled);
+    return {
+      ok: true,
+      provider,
+      action,
+      status,
+      ...(!hasEnabled ? { warning: `服务商 ${provider} 当前已无启用的密钥，请及时启用至少一把密钥` } : {}),
+    };
   }
 
   get port() {
@@ -358,16 +424,17 @@ export class LocalKeyProxy {
       this.#providers[provider].keys.some(key => key.enabled && key.apiKey));
   }
 
-  issueToken({ agentId, runId, provider = 'opencode-go' }) {
+  issueToken({ agentId, runId, provider = 'opencode-go', preferredKeyId = null }) {
     if (!this.hasUsableKeys(provider)) {
       throw new HubError(400, 'KEY_PROXY_NOT_CONFIGURED', '代理服务商未配置可用密钥');
     }
     const port = this.port;
     if (!port || this.#closing) throw new HubError(503, 'KEY_PROXY_NOT_RUNNING', '本机密钥代理尚未启动');
+    const cleanPreferredKeyId = isKeyProxyKeyId(preferredKeyId) ? preferredKeyId.trim() : null;
     const bytes = randomBytes(32);
     const token = bytes.toString('hex');
-    this.#tokens.set(token, { bytes, agentId, runId, provider });
-    return { token, provider, port, revoke: () => { this.#tokens.delete(token); } };
+    this.#tokens.set(token, { bytes, agentId, runId, provider, preferredKeyId: cleanPreferredKeyId });
+    return { token, provider, port, preferredKeyId: cleanPreferredKeyId, revoke: () => { this.#tokens.delete(token); } };
   }
 
   async #forward(req, res) {
@@ -379,21 +446,31 @@ export class LocalKeyProxy {
       ? req.headers['x-api-key'].trim().match(/^([0-9a-f]{64})$/i)?.[1]
       : null;
     const incomingToken = bearer || xApiKey;
-    let authorized = false;
+    let matchedEntry = null;
     if (incomingToken) {
       const bytes = Buffer.from(incomingToken, 'hex');
       for (const entry of this.#tokens.values()) {
-        if (timingSafeEqual(entry.bytes, bytes) && entry.provider === name) authorized = true;
+        if (timingSafeEqual(entry.bytes, bytes) && entry.provider === name) matchedEntry = entry;
       }
     }
-    if (!authorized) throw new HubError(401, 'UNAUTHORIZED', '代理凭证无效');
+    if (!matchedEntry) throw new HubError(401, 'UNAUTHORIZED', '代理凭证无效');
     const body = await readBody(req);
     if (res.destroyed) return;
     const provider = Object.hasOwn(this.#providers, name) && this.#providers[name];
     const now = this.now();
+    const preferredKeyId = matchedEntry.preferredKeyId ?? null;
     const candidates = (provider?.keys ?? []).filter(key => key.enabled && key.apiKey)
-      .map(key => ({ key, stats: this.#stats.get(name).get(key.id) }))
-      .sort((a, b) => remainingCooldown(a.stats, now) - remainingCooldown(b.stats, now));
+      .map((key, idx) => ({ key, idx, stats: this.#stats.get(name).get(key.id) }))
+      .sort((a, b) => {
+        const cdDiff = remainingCooldown(a.stats, now) - remainingCooldown(b.stats, now);
+        if (cdDiff !== 0) return cdDiff;
+        if (preferredKeyId) {
+          const aPref = a.key.id === preferredKeyId ? 0 : 1;
+          const bPref = b.key.id === preferredKeyId ? 0 : 1;
+          if (aPref !== bPref) return aPref - bPref;
+        }
+        return a.idx - b.idx;
+      });
     if (!candidates.length) throw new HubError(400, 'KEY_PROXY_NOT_CONFIGURED', '代理服务商未配置可用密钥');
 
     const headers = filteredHeaders(new Headers(req.headers), ['host', 'authorization', 'x-api-key']);

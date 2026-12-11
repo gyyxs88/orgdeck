@@ -63,7 +63,7 @@ async function queryMcpHandshake(extraArgs = []) {
 test('MCP --approval scope exposes only the 5 approval/read tools and shrinks payload >80%', async () => {
   const full = await queryMcpHandshake([]);
   const approval = await queryMcpHandshake(['--approval']);
-  assert.equal(full.tools.length, 31);
+  assert.equal(full.tools.length, 33);
   assert.deepEqual(
     approval.tools.map(t => t.name).sort(),
     ['decide_approval', 'escalate_approval', 'list_pending_approvals', 'read_agent', 'read_run']
