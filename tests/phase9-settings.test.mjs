@@ -174,7 +174,7 @@ test('settings validation is atomic and rejects invalid fields', async t => {
   const hub = await fixture.open({ maxChainDepth: 4 });
   assert.equal((await hub.request('/settings')).body.settings.max_chain_depth, 4);
   for (const patch of [
-    { max_chain_depth: 31 }, { max_chain_depth: -1 }, { max_chain_depth: '6' },
+    { max_chain_depth: 201 }, { max_chain_depth: -1 }, { max_chain_depth: '6' },
     { idle_session_minutes: 0 }, { idle_session_minutes: 121 }, { idle_session_minutes: 10.5 },
     { default_cwd: join(fixture.dataDir, 'absent') }, { default_cwd: 'relative' },
     { default_cwd: join(fixture.dataDir, 'hub.sqlite') },
@@ -186,6 +186,11 @@ test('settings validation is atomic and rejects invalid fields', async t => {
   }
   assert.deepEqual(hub.db.getSettings(), {});
   assert.equal(hub.coordinator.maxChainDepth, 4);
+
+  const raised = await hub.request('/settings', 'PATCH', { max_chain_depth: 200 });
+  assert.equal(raised.status, 200);
+  assert.equal(raised.body.settings.max_chain_depth, 200);
+  assert.equal(hub.coordinator.maxChainDepth, 200);
 });
 
 test('engine versions use a cache, support forced refresh, and isolate npm lookup failures', async t => {

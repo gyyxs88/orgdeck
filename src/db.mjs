@@ -890,7 +890,7 @@ export class HubDatabase {
       const body = splitAt >= 0 ? existing.prompt.slice(splitAt + 1) : existing.prompt;
       const mergedPrompt = `收到 ${count + 1} 条下属轮次的自动汇报（已自动合并），请统一验收或决定后续安排。\n${body}\n\n---\n${report}`;
       const merged = this.sqlite.prepare(`
-        UPDATE runs SET prompt = ?, chain_depth = max(chain_depth, ?)
+        UPDATE runs SET prompt = ?, chain_depth = min(chain_depth, ?)
         WHERE id = ? AND status = 'queued' RETURNING *
       `).get(mergedPrompt, chainDepth, existing.id);
       return merged ? { merged, duplicate: false } : null;

@@ -191,7 +191,7 @@ function settingDirectory(value) {
 function settingsPatch(body) {
   const patch = {};
   for (const [key, value] of Object.entries(body)) {
-    if (key === 'max_chain_depth') patch[key] = settingInteger(key, value, 0, 30);
+    if (key === 'max_chain_depth') patch[key] = settingInteger(key, value, 0, 200);
     else if (key === 'idle_session_minutes') patch[key] = settingInteger(key, value, 1, 120);
     else if (key === 'approval_escalation_minutes') patch[key] = settingInteger(key, value, 0, 120);
     else if (key === 'auto_handoff_tokens') patch[key] = settingInteger(key, value, 0, 2000000);

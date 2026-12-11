@@ -143,3 +143,23 @@ test('listRuns supports before cursor pagination without duplicates and reports 
   assert.deepEqual(page4, []);
   assert.deepEqual(db.listRuns(agent.id, 2, { before: 'nonexistent' }), []);
 });
+
+test('mergeQueuedCallback takes minimum chain_depth so deep branches do not infect shallow branches', t => {
+  const db = database(t)();
+  const mgr = db.createAgent({ name: '主管', role: 'manager', cwd, engine: 'codex' });
+  const deepReport = JSON.stringify({ run_id: 'deep-1', summary: 'deep' }, null, 2);
+  const queued = db.createRun({
+    agent_id: mgr.id, source: 'callback', status: 'queued', chain_depth: 25,
+    idempotency_key: 'callback:deep-1',
+    prompt: '收到下属轮次的自动汇报，请验收或决定后续安排。\n' + deepReport,
+  });
+  const shallowReport = JSON.stringify({ run_id: 'shallow-1', summary: 'shallow' }, null, 2);
+  const res1 = db.mergeQueuedCallback(mgr.id, { report: shallowReport, runId: 'shallow-1', chainDepth: 7 });
+  assert.equal(res1.duplicate, false);
+  assert.equal(res1.merged.id, queued.id);
+  assert.equal(res1.merged.chain_depth, 7);
+
+  const deepReport2 = JSON.stringify({ run_id: 'deep-2', summary: 'deep2' }, null, 2);
+  const res2 = db.mergeQueuedCallback(mgr.id, { report: deepReport2, runId: 'deep-2', chainDepth: 28 });
+  assert.equal(res2.merged.chain_depth, 7);
+});
